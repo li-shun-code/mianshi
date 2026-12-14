@@ -77,6 +77,9 @@ fn candidate_bin_dirs() -> Vec<PathBuf> {
         if let Ok(appdata) = std::env::var("APPDATA") {
             dirs_list.push(PathBuf::from(&appdata).join("npm"));
         }
+        if let Ok(program_files) = std::env::var("ProgramFiles") {
+            dirs_list.push(PathBuf::from(&program_files).join("nodejs"));
+        }
         if let Ok(local_appdata) = std::env::var("LOCALAPPDATA") {
             dirs_list.push(PathBuf::from(&local_appdata).join("Programs"));
             dirs_list.push(PathBuf::from(&local_appdata).join("pnpm"));
@@ -106,49 +109,105 @@ pub fn resolve_executable(cmd: &str) -> Option<PathBuf> {
         return None;
     }
     let direct = Path::new(trimmed);
-    if direct.is_absolute() && direct.exists() {
-        return Some(direct.to_path_buf());
-    }
 
     #[cfg(target_os = "windows")]
-    let exts = ["", ".exe", ".cmd", ".bat"];
-    #[cfg(not(target_os = "windows"))]
-    let exts = [""];
+    {
+        let win_exts = [".exe", ".cmd", ".bat", ".com"];
+        if direct.is_absolute() {
+            // 若传入的是无后缀的 npm POSIX shim（如 C:\Program Files\nodejs\claude），优先改用同目录 .exe/.cmd/.bat
+            if direct.extension().is_none() {
+                for ext in win_exts {
+                    let with_ext = PathBuf::from(format!("{trimmed}{ext}"));
+                    if with_ext.is_file() {
+                        return Some(with_ext);
+                    }
+                }
+            }
+            if direct.is_file() {
+                return Some(direct.to_path_buf());
+            }
+            return None;
+        }
 
-    for dir in candidate_bin_dirs() {
-        for ext in exts {
-            let candidate = dir.join(format!("{trimmed}{ext}"));
+        let lower = trimmed.to_ascii_lowercase();
+        let has_win_ext = win_exts.iter().any(|e| lower.ends_with(e));
+        for dir in candidate_bin_dirs() {
+            if has_win_ext {
+                let candidate = dir.join(trimmed);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            } else {
+                for ext in win_exts {
+                    let candidate = dir.join(format!("{trimmed}{ext}"));
+                    if candidate.is_file() {
+                        return Some(candidate);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        if direct.is_absolute() && direct.is_file() {
+            return Some(direct.to_path_buf());
+        }
+        for dir in candidate_bin_dirs() {
+            let candidate = dir.join(trimmed);
             if candidate.is_file() {
                 return Some(candidate);
             }
         }
+        None
     }
-    None
 }
 
-fn configure_command(program: &Path) -> Command {
+fn build_cli_command(program: &Path, args: &[String]) -> Command {
     #[cfg(target_os = "windows")]
     {
+        use std::os::windows::process::CommandExt;
         let ext = program
             .extension()
             .and_then(|s| s.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
-        let mut cmd = if ext == "cmd" || ext == "bat" {
-            let mut c = Command::new("cmd");
-            c.arg("/C").arg(program);
-            c
+        if ext == "cmd" || ext == "bat" {
+            // 使用 cmd /D /S /C + 外层引号包裹，安全处理含空格路径（如 C:\Program Files\nodejs\claude.cmd）与任意参数
+            let mut std_cmd = std::process::Command::new("cmd");
+            std_cmd.arg("/D").arg("/S").arg("/C");
+            let mut raw = String::from("\"");
+            raw.push('"');
+            raw.push_str(&program.to_string_lossy().replace('"', "\"\""));
+            raw.push('"');
+            for a in args {
+                raw.push(' ');
+                if a.is_empty() || a.contains([' ', '\t', '"', '&', '|', '<', '>', '^']) {
+                    raw.push('"');
+                    raw.push_str(&a.replace('"', "\"\""));
+                    raw.push('"');
+                } else {
+                    raw.push_str(a);
+                }
+            }
+            raw.push('"');
+            std_cmd.raw_arg(raw);
+            // CREATE_NO_WINDOW (0x08000000): Windows 下避免闪出黑框命令行窗口
+            std_cmd.creation_flags(0x08000000);
+            Command::from(std_cmd)
         } else {
-            Command::new(program)
-        };
-        // CREATE_NO_WINDOW (0x08000000): Windows 下避免闪出黑框命令行窗口
-        cmd.creation_flags(0x08000000);
-        cmd
+            let mut cmd = Command::new(program);
+            cmd.args(args);
+            cmd.creation_flags(0x08000000);
+            cmd
+        }
     }
 
     #[cfg(not(target_os = "windows"))]
     {
         let mut cmd = Command::new(program);
+        cmd.args(args);
         // 补充常见 PATH，确保 macOS GUI App 启动时能找到 node / npm / homebrew 依赖
         let mut paths = candidate_bin_dirs();
         paths.dedup();
@@ -160,9 +219,8 @@ fn configure_command(program: &Path) -> Command {
 }
 
 async fn probe_cli_version(program: &Path) -> String {
-    let mut cmd = configure_command(program);
-    cmd.arg("--version")
-        .stdout(Stdio::piped())
+    let mut cmd = build_cli_command(program, &[String::from("--version")]);
+    cmd.stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let fut = cmd.output();
     match tokio::time::timeout(Duration::from_secs(5), fut).await {
@@ -406,42 +464,42 @@ where
     let extra = parse_extra_args(&provider.cli_args);
     let model = provider.model_name.trim();
 
-    let mut cmd = configure_command(&resolved);
+    let mut args: Vec<String> = Vec::new();
     let mut use_stdin = true;
 
     match provider.provider_type.as_str() {
         "claude_code" => {
             // claude -p --output-format text [--model ...] (reads prompt from stdin cleanly across macOS & Windows)
-            cmd.arg("-p").arg("--output-format").arg("text");
+            args.push("-p".to_string());
+            args.push("--output-format".to_string());
+            args.push("text".to_string());
             if !model.is_empty() {
-                cmd.arg("--model").arg(model);
+                args.push("--model".to_string());
+                args.push(model.to_string());
             }
-            for a in extra {
-                cmd.arg(a);
-            }
+            args.extend(extra);
         }
         "codex" => {
             // codex exec [-m model] - (reads prompt from stdin)
-            cmd.arg("exec");
+            args.push("exec".to_string());
             if !model.is_empty() {
-                cmd.arg("-m").arg(model);
+                args.push("-m".to_string());
+                args.push(model.to_string());
             }
-            for a in extra {
-                cmd.arg(a);
-            }
-            cmd.arg("-");
+            args.extend(extra);
+            args.push("-".to_string());
         }
         "pi" => {
-            // pi -p [--model model] [extra...] (or pipes prompt via stdin)
-            cmd.arg("-p");
+            // pi -p [--model model] [extra...] (Windows 统一走 stdin，避免 .cmd 参数被换行/特殊字符截断)
+            args.push("-p".to_string());
             if !model.is_empty() {
-                cmd.arg("--model").arg(model);
+                args.push("--model".to_string());
+                args.push(model.to_string());
             }
-            for a in extra {
-                cmd.arg(a);
-            }
+            args.extend(extra);
+            #[cfg(not(target_os = "windows"))]
             if prompt.len() < 4000 {
-                cmd.arg(&prompt);
+                args.push(prompt.clone());
                 use_stdin = false;
             }
         }
@@ -450,15 +508,17 @@ where
             let mut substituted = false;
             for a in extra {
                 if a.contains("{prompt}") {
-                    cmd.arg(a.replace("{prompt}", &prompt));
+                    args.push(a.replace("{prompt}", &prompt));
                     substituted = true;
                 } else {
-                    cmd.arg(a);
+                    args.push(a);
                 }
             }
             use_stdin = !substituted;
         }
     }
+
+    let mut cmd = build_cli_command(&resolved, &args);
 
     if !provider.working_dir.trim().is_empty() {
         let wd = Path::new(provider.working_dir.trim());
