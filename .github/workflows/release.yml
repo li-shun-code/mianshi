@@ -54,6 +54,6 @@ jobs:
           tagName: v__VERSION__
           releaseName: '智面 AI 桌面版 v__VERSION__'
           releaseBody: '纯客户端跨平台桌面版（支持 macOS Apple Silicon / Intel 与 Windows x64）。'
-          releaseDraft: true
+          releaseDraft: false
           prerelease: false
           args: ${{ matrix.args }}
