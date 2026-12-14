@@ -2,6 +2,7 @@
 import { markRaw, onBeforeUnmount, onMounted, ref, type Component } from 'vue';
 import { ElMessage } from 'element-plus';
 import {
+  ArrowDown,
   House, Reading, Suitcase, TrendCharts,
   Cpu,
   DataAnalysis,
@@ -9,6 +10,7 @@ import {
   EditPen,
   FolderOpened,
   Microphone,
+  Notebook,
   Refresh,
   User,
 } from '@element-plus/icons-vue';
@@ -28,12 +30,15 @@ import HallView from './views/HallView.vue';
 import InterviewView from './views/InterviewView.vue';
 import InterviewersView from './views/InterviewersView.vue';
 import KnowledgeView from './views/KnowledgeView.vue';
+import ProjectsView from './views/ProjectsView.vue';
 import ResumeView from './views/ResumeView.vue';
 import QuizView from './views/QuizView.vue';
 import HistoryView from './views/HistoryView.vue';
 import AiSettingsView from './views/AiSettingsView.vue';
 
-type TabKey = 'jobs' | 'library' | 'growth' | 'today' | 'practice' | 'hall' | 'interview' | 'interviewers' | 'knowledge' | 'resume' | 'quiz' | 'history' | 'ai-settings';
+type TabKey = 'jobs' | 'library' | 'growth' | 'today' | 'practice' | 'projects' | 'hall' | 'interview' | 'interviewers' | 'knowledge' | 'resume' | 'quiz' | 'history' | 'ai-settings';
+
+const configGroupOpen = ref(false);
 
 const focused = ref(false);
 const activeTab = ref<TabKey>('today');
@@ -59,10 +64,11 @@ let unlistenProgress: UnlistenFn | null = null;
 
 const primaryNavItems: Array<{ key: TabKey; label: string; icon: Component }> = [
   { key: 'today', label: '今日备战', icon: markRaw(House) },
-  { key: 'library', label: '面试题库', icon: markRaw(Reading) },
-  { key: 'practice', label: '背题训练', icon: markRaw(EditPen) },
+  { key: 'projects', label: '项目管理', icon: markRaw(Notebook) },
   { key: 'resume', label: '简历中心', icon: markRaw(Document) },
   { key: 'hall', label: '模拟面试', icon: markRaw(Microphone) },
+  { key: 'library', label: '面试题库', icon: markRaw(Reading) },
+  { key: 'practice', label: '背题训练', icon: markRaw(EditPen) },
   { key: 'jobs', label: '求职管理', icon: markRaw(Suitcase) },
   { key: 'growth', label: '成长分析', icon: markRaw(TrendCharts) },
   { key: 'history', label: '复盘历史', icon: markRaw(DataAnalysis) },
@@ -202,24 +208,24 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="h-screen w-screen flex overflow-hidden bg-[#f4f6fa] text-slate-900 select-none">
+  <div class="h-screen w-screen flex overflow-hidden bg-blue-mesh text-slate-900 select-none">
     <!-- 左侧纯白极简桌面导航栏 -->
-    <aside v-show="!focused || activeTab !== 'practice'" class="w-48 xl:w-56 shrink-0 bg-white border-r border-slate-200/80 flex flex-col h-full">
+    <aside v-show="!focused || activeTab !== 'practice'" class="w-52 xl:w-56 shrink-0 bg-white/95 backdrop-blur border-r border-slate-200/80 flex flex-col h-full">
       <!-- Brand -->
       <div class="px-4 py-4 border-b border-slate-100 flex items-center gap-3 shrink-0">
-        <div class="w-8 h-8 rounded-xl bg-indigo-600 -rotate-6 text-white flex items-center justify-center font-bold text-sm shadow-sm shadow-blue-600/20">
+        <div class="w-8 h-8 rounded-xl bg-gradient-to-br from-blue-600 to-sky-500 text-white flex items-center justify-center font-bold text-sm shadow-sm shadow-blue-600/25">
           智
         </div>
         <div class="min-w-0">
           <div class="font-bold text-slate-900 text-[14px] leading-tight tracking-tight">智面 AI</div>
-          <div class="text-[11px] text-slate-500 mt-0.5">个人面试教练</div>
+          <div class="text-[11px] text-slate-500 mt-0.5">个人面试与项目教练</div>
         </div>
       </div>
 
       <!-- Navigation -->
       <nav class="flex-1 min-h-0 overflow-y-auto p-2.5 space-y-4">
-        <div class="space-y-1">
-          <div class="px-3 pb-1 text-[10px] font-semibold uppercase tracking-wider text-slate-500">
+        <div class="space-y-0.5">
+          <div class="px-3 pb-1.5 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
             备战工作台
           </div>
           <button
@@ -227,10 +233,10 @@ onBeforeUnmount(() => {
             :key="item.key"
             type="button"
             @click="activeTab = item.key"
-            class="relative w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-sm transition-colors cursor-pointer"
+            class="relative w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-[13.5px] transition-all cursor-pointer"
             :class="
               activeTab === item.key
-                ? 'bg-indigo-50 text-indigo-700 font-semibold'
+                ? 'bg-blue-50 text-blue-700 font-semibold shadow-2xs'
                 : 'text-slate-600 font-medium hover:bg-slate-50 hover:text-slate-900'
             "
           >
@@ -238,7 +244,7 @@ onBeforeUnmount(() => {
               v-if="activeTab === item.key"
               class="absolute left-0 top-2 bottom-2 w-[3px] rounded-r-full bg-blue-600"
             />
-            <el-icon :size="15" :class="activeTab === item.key ? 'text-blue-600' : 'text-slate-500'">
+            <el-icon :size="15" :class="activeTab === item.key ? 'text-blue-600' : 'text-slate-400'">
               <component :is="item.icon" />
             </el-icon>
             <span>{{ item.label }}</span>
@@ -248,7 +254,7 @@ onBeforeUnmount(() => {
             v-if="activeSessionId"
             type="button"
             @click="activeTab = 'interview'"
-            class="relative w-full flex items-center justify-between gap-2 px-3 py-2.5 rounded-xl text-sm transition-colors cursor-pointer mt-1.5 border"
+            class="relative w-full flex items-center justify-between gap-2 px-3 py-2.5 rounded-xl text-[13.5px] transition-colors cursor-pointer mt-1.5 border"
             :class="
               activeTab === 'interview'
                 ? 'bg-blue-50 text-blue-700 border-blue-200 font-semibold'
@@ -263,30 +269,45 @@ onBeforeUnmount(() => {
           </button>
         </div>
 
-        <details class="space-y-1" :open="configNavItems.some(item => item.key === activeTab)">
-          <summary class="px-3 py-2 text-sm cursor-pointer text-slate-500">资源与设置</summary>
+        <div class="space-y-0.5 pt-2 border-t border-slate-100">
           <button
-            v-for="item in configNavItems"
-            :key="item.key"
             type="button"
-            @click="activeTab = item.key"
-            class="relative w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-sm transition-colors cursor-pointer"
-            :class="
-              activeTab === item.key
-                ? 'bg-indigo-50 text-indigo-700 font-semibold'
-                : 'text-slate-600 font-medium hover:bg-slate-50 hover:text-slate-900'
-            "
+            class="w-full flex items-center justify-between px-3 py-1.5 text-[11px] font-semibold uppercase tracking-wider text-slate-400 hover:text-slate-600 transition cursor-pointer"
+            @click="configGroupOpen = !configGroupOpen"
           >
-            <span
-              v-if="activeTab === item.key"
-              class="absolute left-0 top-2 bottom-2 w-[3px] rounded-r-full bg-blue-600"
-            />
-            <el-icon :size="15" :class="activeTab === item.key ? 'text-blue-600' : 'text-slate-500'">
-              <component :is="item.icon" />
+            <span>资源与设置</span>
+            <el-icon
+              :size="12"
+              class="transition-transform duration-200"
+              :class="configGroupOpen || configNavItems.some(item => item.key === activeTab) ? 'rotate-180' : ''"
+            >
+              <ArrowDown />
             </el-icon>
-            <span>{{ item.label }}</span>
           </button>
-        </details>
+          <div v-show="configGroupOpen || configNavItems.some(item => item.key === activeTab)" class="space-y-0.5">
+            <button
+              v-for="item in configNavItems"
+              :key="item.key"
+              type="button"
+              @click="activeTab = item.key"
+              class="relative w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-[13.5px] transition-all cursor-pointer"
+              :class="
+                activeTab === item.key
+                  ? 'bg-blue-50 text-blue-700 font-semibold shadow-2xs'
+                  : 'text-slate-600 font-medium hover:bg-slate-50 hover:text-slate-900'
+              "
+            >
+              <span
+                v-if="activeTab === item.key"
+                class="absolute left-0 top-2 bottom-2 w-[3px] rounded-r-full bg-blue-600"
+              />
+              <el-icon :size="15" :class="activeTab === item.key ? 'text-blue-600' : 'text-slate-400'">
+                <component :is="item.icon" />
+              </el-icon>
+              <span>{{ item.label }}</span>
+            </button>
+          </div>
+        </div>
       </nav>
 
       <!-- 底部 AI 引擎状态卡 + 版本与更新检查 -->
@@ -361,6 +382,7 @@ onBeforeUnmount(() => {
           @open-session="openSession"
           @go-tab="(t) => (activeTab = t)"
         />
+        <ProjectsView v-else-if="activeTab === 'projects'" />
         <InterviewersView v-else-if="activeTab === 'interviewers'" />
         <KnowledgeView v-else-if="activeTab === 'knowledge'" />
         <ResumeView v-else-if="activeTab === 'resume'" @launch-interview="launchFromResume" />

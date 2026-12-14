@@ -1,0 +1,30 @@
+{
+  "active_feature": "resume-chat-history-and-ui-polish",
+  "phase": "DONE",
+  "spec_approved": true,
+  "red_verified": true,
+  "green_verified": true,
+  "updated_at": "2026-12-15T02:11:00+08:00",
+  "history": [
+    {
+      "phase": "SPEC_REVIEW",
+      "action": "approved",
+      "at": "2026-12-15T02:05:00+08:00"
+    },
+    {
+      "phase": "TDD_RED",
+      "action": "red_verified",
+      "at": "2026-12-15T02:06:00+08:00"
+    },
+    {
+      "phase": "TDD_GREEN",
+      "action": "green_verified",
+      "at": "2026-12-15T02:10:00+08:00"
+    },
+    {
+      "feature": "resume-chat-history-and-ui-polish",
+      "completed_at": "2026-12-15T02:11:00+08:00",
+      "status": "DONE"
+    }
+  ]
+}

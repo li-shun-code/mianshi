@@ -155,12 +155,12 @@ onActivated(loadData);
     </header>
     <section class="app-card p-5">
       <h2 class="font-semibold mb-4">这次想练什么？</h2>
-      <div class="grid grid-cols-4 gap-3">
+      <div class="grid grid-cols-2 lg:grid-cols-4 gap-3">
         <button v-for="[name, desc] in modes" :key="name" :aria-label="name" :aria-pressed="name === mode"
-          class="flex flex-col p-3 rounded-xl border text-left hover:border-indigo-400"
-          :class="name === mode ? 'bg-indigo-50 border-indigo-500 text-indigo-800' : 'border-slate-200'"
+          class="flex flex-col p-3.5 rounded-xl border text-left transition cursor-pointer hover:border-blue-400"
+          :class="name === mode ? 'bg-blue-50 border-blue-500 text-blue-800 shadow-2xs' : 'bg-white border-slate-200 hover:bg-slate-50/70'"
           @click="mode = name">
-          <strong>{{ name }}</strong>
+          <strong class="text-sm">{{ name }}</strong>
           <span class="block text-xs text-slate-500 leading-5 mt-1">{{ desc }}</span>
         </button>
       </div>

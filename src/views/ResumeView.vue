@@ -18,6 +18,7 @@ import {
   FolderOpened,
   MagicStick,
   Microphone,
+  Notebook,
   Paperclip,
   Plus,
   Printer,
@@ -36,6 +37,20 @@ import {
   type SimpleChatTurn,
 } from '../api/tauri';
 import { renderResumeHtml, resumeToPlainText, type ResumeContent } from '../utils/resumeTemplates';
+import {
+  createChatSession,
+  deleteChatSession,
+  loadChatSessions,
+  renameChatSession,
+  upsertSessionMessages,
+  type ChatSessionRecord,
+} from '../utils/resumeChatHistory';
+import {
+  loadProjects,
+  markProjectLinkedResume,
+  mergeProjectIntoResumeContent,
+  type ProjectRecord,
+} from '../utils/projectStore';
 import ModelSwitcher from '../components/ModelSwitcher.vue';
 import ToolActivityTimeline from '../components/ToolActivityTimeline.vue';
 
@@ -215,13 +230,135 @@ const modalPreviewHtml = computed(() =>
   renderResumeHtml(modalPreviewContent.value, modalTemplateCode.value, modalThemeColor.value),
 );
 
-// 右侧 AI 助手状态
+// 右侧 AI 助手状态与历史对话抽屉
 const initialAssistantGreeting: CoPilotMessage = {
   role: 'assistant',
   content:
-    '你好！我是你的 **AI 简历助手**。我可以直接：\n- **扫描指定项目生成简历**：在左侧项目经历中关联本机目录，点击「生成简历」，我会自动读取源码并提炼 STAR 亮点；\n- **分析与改写简历**：评估岗位匹配度、按 STAR 法则润色并一键同步到左侧表单；\n- **解析上传文件**：上传旧简历、JD 或参考文档，快速整理填充。',
+    '你好！我是你的 **AI 简历助手**。我可以直接：\n- **扫描指定项目生成简历**：在左侧项目经历中关联本机目录，点击「生成简历」，我会自动读取源码并提炼 STAR 亮点；\n- **润色与匹配岗位**：告诉我你的目标岗位或需求，我按 STAR 法则润色并一键同步到左侧表单；\n- **解析上传文件**：上传旧简历、JD 或参考文档，快速整理填充。',
 };
+const chatHistoryDrawerVisible = ref(false);
+const chatSessions = ref<ChatSessionRecord[]>([]);
+const activeChatSessionId = ref('');
 const chatMessages = ref<CoPilotMessage[]>([{ ...initialAssistantGreeting }]);
+
+// 从项目库导入弹窗
+const projectImportDialogVisible = ref(false);
+const availableProjects = ref<ProjectRecord[]>([]);
+
+function chatNamespaceForResume(resumeId: number): string {
+  return `resume:${resumeId}`;
+}
+
+function formatHistoryTime(iso: string): string {
+  if (!iso) return '';
+  return iso.replace('T', ' ').slice(0, 16);
+}
+
+function loadResumeChatHistory(resumeId: number) {
+  const state = loadChatSessions(chatNamespaceForResume(resumeId), initialAssistantGreeting);
+  chatSessions.value = state.sessions;
+  activeChatSessionId.value = state.activeSessionId;
+  const current = state.sessions.find((s) => s.id === state.activeSessionId) || state.sessions[0];
+  chatMessages.value = current ? current.messages.map((m) => ({ ...m })) : [{ ...initialAssistantGreeting }];
+}
+
+function persistCurrentResumeChat() {
+  if (!activeResumeId.value || !activeChatSessionId.value) return;
+  const state = upsertSessionMessages(
+    chatNamespaceForResume(activeResumeId.value),
+    activeChatSessionId.value,
+    chatMessages.value,
+    initialAssistantGreeting,
+  );
+  chatSessions.value = state.sessions;
+  activeChatSessionId.value = state.activeSessionId;
+}
+
+function handleCreateChatSession() {
+  if (!activeResumeId.value) return;
+  if (chatSending.value) {
+    ElMessage.warning('AI 助手正在生成中，请先停止当前任务再新建对话');
+    return;
+  }
+  const state = createChatSession(chatNamespaceForResume(activeResumeId.value), initialAssistantGreeting);
+  chatSessions.value = state.sessions;
+  activeChatSessionId.value = state.activeSessionId;
+  chatMessages.value = [{ ...initialAssistantGreeting }];
+  chatHistoryDrawerVisible.value = false;
+  scrollChatToBottom();
+}
+
+function handleSwitchChatSession(session: ChatSessionRecord) {
+  if (chatSending.value) {
+    ElMessage.warning('AI 助手正在生成中，请先停止当前任务再切换对话');
+    return;
+  }
+  activeChatSessionId.value = session.id;
+  chatMessages.value = session.messages.map((m) => ({ ...m }));
+  chatHistoryDrawerVisible.value = false;
+  scrollChatToBottom();
+}
+
+async function handleRenameChatSession(session: ChatSessionRecord) {
+  if (!activeResumeId.value) return;
+  try {
+    const { value } = await ElMessageBox.prompt('请输入新的对话标题', '重命名对话', {
+      inputValue: session.title,
+      confirmButtonText: '保存',
+      cancelButtonText: '取消',
+    });
+    const state = renameChatSession(
+      chatNamespaceForResume(activeResumeId.value),
+      session.id,
+      value,
+      initialAssistantGreeting,
+    );
+    chatSessions.value = state.sessions;
+  } catch {
+    // cancelled
+  }
+}
+
+async function handleDeleteChatSession(session: ChatSessionRecord) {
+  if (!activeResumeId.value) return;
+  if (chatSending.value && session.id === activeChatSessionId.value) {
+    ElMessage.warning('当前对话正在生成中，请先停止后再删除');
+    return;
+  }
+  try {
+    await ElMessageBox.confirm(`确认删除历史对话「${session.title}」吗？`, '删除历史对话', {
+      type: 'warning',
+      confirmButtonText: '确认删除',
+      cancelButtonText: '取消',
+      confirmButtonClass: 'el-button--danger',
+    });
+    const state = deleteChatSession(
+      chatNamespaceForResume(activeResumeId.value),
+      session.id,
+      initialAssistantGreeting,
+    );
+    chatSessions.value = state.sessions;
+    activeChatSessionId.value = state.activeSessionId;
+    const current = state.sessions.find((s) => s.id === state.activeSessionId) || state.sessions[0];
+    chatMessages.value = current ? current.messages.map((m) => ({ ...m })) : [{ ...initialAssistantGreeting }];
+  } catch {
+    // cancelled
+  }
+}
+
+function openProjectImportDialog() {
+  availableProjects.value = loadProjects();
+  projectImportDialogVisible.value = true;
+}
+
+function importProjectToCurrentResume(project: ProjectRecord) {
+  content.value = mergeProjectIntoResumeContent(content.value, project);
+  if (activeResumeId.value) {
+    markProjectLinkedResume(project.id, activeResumeId.value);
+  }
+  projectImportDialogVisible.value = false;
+  ElMessage.success(`已从项目库导入「${project.name}」到当前简历`);
+}
 const chatInput = ref('');
 const chatSending = ref(false);
 const chatStreaming = ref('');
@@ -349,14 +486,17 @@ function hydrateDetail(r: ResumeSummary, resetChat = false) {
   editingSection.value = null;
   autoSaveState.value = 'idle';
   if (resetChat) {
-    chatMessages.value = [{ ...initialAssistantGreeting }];
+    loadResumeChatHistory(r.id);
     chatInput.value = '';
     chatAttachments.value = [];
     chatCustomDirs.value = [];
     chatStreaming.value = '';
     chatActivities.value = [];
     lastAppliedBackup.value = null;
-    void nextTick(() => autoResizeChatInput());
+    void nextTick(() => {
+      autoResizeChatInput();
+      scrollChatToBottom();
+    });
   }
   nextTick(() => {
     isHydratingResume = false;
@@ -824,20 +964,6 @@ async function retryLastResumeChat() {
   await sendResumeChat({ presetMessage: lastUser.content });
 }
 
-async function quickAnalyzeResume() {
-  await sendResumeChat({
-    presetMessage:
-      '请全面分析我当前左侧表单中的简历：1）信息完整度与亮点评估；2）与目标岗位要求的匹配度和关键缺失技术关键词；3）具体逐段可执行的优化建议（本次先分析，暂不强制输出更新 JSON）。',
-  });
-}
-
-async function quickRewriteResume() {
-  await sendResumeChat({
-    presetMessage:
-      '请结合我的目标岗位与已关联的本地项目目录，用 STAR 法则帮我整体润色升级当前简历的工作经历、个人简介和项目亮点（严禁编造虚构技术），并在回复末尾输出完整 ```resume_json。',
-  });
-}
-
 async function sendResumeChat(options?: {
   presetMessage?: string;
   extraAttachments?: ChatAttachmentInput[];
@@ -864,6 +990,7 @@ async function sendResumeChat(options?: {
     attachments: pendingAtts.map((a) => a.name),
     projectDirs: dirsSnapshot.length ? dirsSnapshot : undefined,
   });
+  persistCurrentResumeChat();
 
   if (!options?.presetMessage) {
     chatInput.value = '';
@@ -898,6 +1025,7 @@ async function sendResumeChat(options?: {
     if (options?.autoApplyResult && res.updatedResumeJson) {
       applyChatResumeUpdate(msgObj, true);
     }
+    persistCurrentResumeChat();
     scrollChatToBottom();
   } catch (e: unknown) {
     if (isStreamCancelled(e)) {
@@ -908,6 +1036,7 @@ async function sendResumeChat(options?: {
         activities: chatActivities.value.length ? [...chatActivities.value] : undefined,
         cancelled: true,
       });
+      persistCurrentResumeChat();
       scrollChatToBottom();
     } else {
       ElMessage.error(String(e));
@@ -941,6 +1070,7 @@ function applyChatResumeUpdate(msg: CoPilotMessage, isAuto = false) {
     content.value = normalized;
     msg.applied = true;
     msg.autoApplied = isAuto;
+    persistCurrentResumeChat();
     if (isAuto) {
       if (autoSaveTimer) {
         window.clearTimeout(autoSaveTimer);
@@ -1435,26 +1565,31 @@ onBeforeUnmount(() => {
                     <span class="text-[13px] font-bold text-slate-900">项目经历</span>
                     <span class="text-[11px] text-slate-400 hidden sm:inline">点击单条项目修改 · 关联目录可由 AI 扫描生成</span>
                   </div>
-                  <el-button
-                    size="small"
-                    type="primary"
-                    text
-                    :icon="Plus"
-                    @click="
-                      content.projectExperiences.push({
-                        name: '',
-                        role: '',
-                        period: '',
-                        techStack: '',
-                        projectDir: '',
-                        description: '',
-                        highlights: [''],
-                      });
-                      openEditSection('project-' + (content.projectExperiences.length - 1));
-                    "
-                  >
-                    添加项目
-                  </el-button>
+                  <div class="flex items-center gap-1">
+                    <el-button size="small" type="primary" plain :icon="Notebook" @click="openProjectImportDialog">
+                      从项目库导入
+                    </el-button>
+                    <el-button
+                      size="small"
+                      type="primary"
+                      text
+                      :icon="Plus"
+                      @click="
+                        content.projectExperiences.push({
+                          name: '',
+                          role: '',
+                          period: '',
+                          techStack: '',
+                          projectDir: '',
+                          description: '',
+                          highlights: [''],
+                        });
+                        openEditSection('project-' + (content.projectExperiences.length - 1));
+                      "
+                    >
+                      添加项目
+                    </el-button>
+                  </div>
                 </div>
 
                 <div v-if="content.projectExperiences.length === 0" class="rounded-xl border border-dashed border-slate-200 p-4 text-center text-slate-400">
@@ -1956,27 +2091,24 @@ onBeforeUnmount(() => {
           </div>
         </div>
 
-        <!-- 右侧常驻区：AI 助手（分析 / 改写 / 上传文件 / 主动扫描用户提供目录） -->
-        <div class="lg:col-span-5 app-card p-3.5 flex flex-col gap-3 min-h-0 overflow-hidden">
-          <div class="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-100 shrink-0">
-            <div class="flex items-center gap-2 min-w-[112px] flex-1">
-              <div class="w-7 h-7 rounded-lg bg-blue-600 text-white flex items-center justify-center shrink-0">
+        <!-- 右侧常驻区：AI 助手（历史对话 / 上传文件 / 主动扫描用户提供目录） -->
+        <div class="lg:col-span-5 app-card p-4 flex flex-col gap-3 min-h-0 overflow-hidden">
+          <div class="flex items-center justify-between gap-2 pb-2.5 border-b border-slate-100 shrink-0">
+            <div class="flex items-center gap-2.5 min-w-0 flex-1">
+              <div class="w-8 h-8 rounded-xl bg-gradient-to-br from-blue-600 to-sky-500 text-white flex items-center justify-center shrink-0 shadow-sm">
                 <ChatDotRound class="w-4 h-4" />
               </div>
               <div class="min-w-0">
                 <div class="text-sm font-bold whitespace-nowrap text-slate-900">AI 简历助手</div>
                 <div class="hidden xl:block text-[11px] text-slate-500 truncate">
-                  支持分析简历、改写润色、上传文件及主动扫描本机目录
+                  对话式简历润色、文件解析与本机项目源码查阅
                 </div>
               </div>
             </div>
 
-            <div class="flex items-center gap-1 shrink-0">
-              <el-button size="small" plain :icon="Search" :disabled="chatSending" @click="quickAnalyzeResume">
-                分析简历
-              </el-button>
-              <el-button size="small" type="primary" plain :icon="MagicStick" :disabled="chatSending" @click="quickRewriteResume">
-                改写简历
+            <div class="flex items-center gap-1.5 shrink-0">
+              <el-button size="small" plain :icon="Clock" @click="chatHistoryDrawerVisible = true">
+                历史对话 ({{ chatSessions.length }})
               </el-button>
             </div>
           </div>
@@ -2392,6 +2524,74 @@ onBeforeUnmount(() => {
               class="w-[794px] h-[1123px] bg-white shadow-lg rounded-sm border border-slate-200"
             />
           </div>
+        </div>
+      </div>
+    </el-dialog>
+
+    <!-- 左侧弹出：AI 简历助手历史对话抽屉 -->
+    <el-drawer
+      v-model="chatHistoryDrawerVisible"
+      title="历史对话"
+      direction="ltr"
+      size="340px"
+    >
+      <div class="h-full flex flex-col gap-3">
+        <el-button type="primary" :icon="Plus" class="w-full" :disabled="chatSending" @click="handleCreateChatSession">
+          新建对话
+        </el-button>
+
+        <div class="flex-1 min-h-0 overflow-y-auto space-y-2 pr-0.5">
+          <div
+            v-for="s in chatSessions"
+            :key="s.id"
+            class="group rounded-xl p-3 border transition cursor-pointer"
+            :class="
+              s.id === activeChatSessionId
+                ? 'bg-blue-50/85 border-blue-300 text-blue-900'
+                : 'bg-white border-slate-200/80 hover:border-blue-200 hover:bg-slate-50/70'
+            "
+            @click="handleSwitchChatSession(s)"
+          >
+            <div class="flex items-start justify-between gap-2">
+              <div class="font-semibold text-xs truncate flex-1">{{ s.title }}</div>
+              <div class="flex items-center gap-0.5 opacity-80 group-hover:opacity-100 shrink-0" @click.stop>
+                <el-button size="small" text type="primary" :icon="EditPen" title="重命名" @click="handleRenameChatSession(s)" />
+                <el-button size="small" text type="danger" :icon="Delete" title="删除" @click="handleDeleteChatSession(s)" />
+              </div>
+            </div>
+            <div class="mt-1 flex items-center justify-between text-[11px] text-slate-400">
+              <span>{{ Math.max(0, s.messages.length - 1) }} 条记录</span>
+              <span class="font-mono">{{ formatHistoryTime(s.updatedAt) }}</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </el-drawer>
+
+    <!-- 从项目库导入项目经历弹窗 -->
+    <el-dialog v-model="projectImportDialogVisible" title="从项目库导入项目经历" width="560px">
+      <div v-if="availableProjects.length === 0" class="py-8 text-center space-y-2">
+        <div class="text-sm font-semibold text-slate-700">项目库中还没有项目</div>
+        <p class="text-xs text-slate-500">请先在左侧菜单「项目管理」中新建并梳理项目，再回到这里一键导入。</p>
+      </div>
+      <div v-else class="space-y-2.5 max-h-[55vh] overflow-y-auto pr-1">
+        <div
+          v-for="proj in availableProjects"
+          :key="proj.id"
+          class="p-3.5 rounded-xl border border-slate-200/85 hover:border-blue-300 hover:bg-blue-50/30 transition flex items-start justify-between gap-3"
+        >
+          <div class="min-w-0 space-y-1">
+            <div class="flex items-center gap-2 flex-wrap">
+              <span class="font-bold text-sm text-slate-900">{{ proj.name }}</span>
+              <span v-if="proj.role" class="text-xs text-blue-700 font-medium">{{ proj.role }}</span>
+              <span v-if="proj.period" class="text-[11px] font-mono text-slate-400">{{ proj.period }}</span>
+            </div>
+            <div v-if="proj.techStack" class="text-[11px] text-slate-600 truncate">技术栈：{{ proj.techStack }}</div>
+            <div v-if="proj.projectDir" class="text-[11px] font-mono text-blue-600 truncate">📁 {{ proj.projectDir }}</div>
+          </div>
+          <el-button size="small" type="primary" plain class="shrink-0" @click="importProjectToCurrentResume(proj)">
+            导入
+          </el-button>
         </div>
       </div>
     </el-dialog>

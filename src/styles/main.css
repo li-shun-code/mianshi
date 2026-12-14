@@ -137,6 +137,24 @@ button:focus-visible,
   border-top: 1px solid #f1f5f9;
 }
 
+.el-drawer {
+  box-shadow: 0 20px 50px rgba(15, 23, 42, 0.14) !important;
+  border-right: 1px solid #e2e8f0;
+}
+
+.el-drawer__header {
+  margin-bottom: 0 !important;
+  padding: 16px 18px !important;
+  border-bottom: 1px solid #f1f5f9;
+  font-weight: 700 !important;
+  font-size: 15px !important;
+  color: #0f172a !important;
+}
+
+.el-drawer__body {
+  padding: 14px 16px !important;
+}
+
 .el-table {
   --el-table-header-bg-color: #f8fafd !important;
   --el-table-header-text-color: #475569 !important;
