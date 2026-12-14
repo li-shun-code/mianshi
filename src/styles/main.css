@@ -1,0 +1,63 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --el-color-primary: #2563eb;
+  --el-color-primary-light-3: #60a5fa;
+  --el-color-primary-light-5: #93c5fd;
+  --el-color-primary-light-7: #bfdbfe;
+  --el-color-primary-light-8: #dbeafe;
+  --el-color-primary-light-9: #eff6ff;
+  --el-color-primary-dark-2: #1d4ed8;
+  --el-border-radius-base: 10px;
+  --el-border-radius-small: 8px;
+}
+
+body {
+  margin: 0;
+  font-family: -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Segoe UI', 'Microsoft YaHei', sans-serif;
+  background-color: #f4f8fd;
+  color: #0f172a;
+}
+
+.bg-blue-mesh {
+  background-color: #f4f8fd;
+  background-image:
+    radial-gradient(at 0% 0%, rgba(37, 99, 235, 0.08) 0px, transparent 50%),
+    radial-gradient(at 100% 0%, rgba(14, 165, 233, 0.08) 0px, transparent 48%);
+}
+
+.canvas-dots {
+  background-color: #eaf2fb;
+  background-image: radial-gradient(#bfdbfe 1.1px, transparent 1.1px);
+  background-size: 16px 16px;
+}
+
+.md-body p { margin-bottom: 0.5rem; }
+.md-body p:last-child { margin-bottom: 0; }
+.md-body ul, .md-body ol { padding-left: 1.25rem; margin-bottom: 0.5rem; }
+.md-body ul { list-style-type: disc; }
+.md-body ol { list-style-type: decimal; }
+.md-body pre {
+  background: #0f172a;
+  color: #e2e8f0;
+  padding: 0.75rem 1rem;
+  border-radius: 0.75rem;
+  overflow-x: auto;
+  font-size: 12px;
+  margin: 0.5rem 0;
+}
+.md-body code {
+  background: #eff6ff;
+  color: #1d4ed8;
+  padding: 0.1rem 0.35rem;
+  border-radius: 0.3rem;
+  font-size: 12px;
+}
+.md-body pre code { background: transparent; color: inherit; padding: 0; }
+
+::-webkit-scrollbar { width: 6px; height: 6px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: #cbd5e1; border-radius: 9999px; }
+::-webkit-scrollbar-thumb:hover { background: #93c5fd; }

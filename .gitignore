@@ -1,11 +1,24 @@
-target/
+# Node / Vite
+node_modules/
+dist/
+*.local
+
+# Rust / Tauri
+src-tauri/target/
+src-tauri/gen/
+
+# Local runtime data & secrets
 data/
 *.db
 *.db-wal
 *.db-shm
-.idea/
-*.iml
-.DS_Store
-.venv-tts/
 .env
+.venv-tts/
 src/main/resources/application-local.yml
+
+# OS & IDE
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.iml

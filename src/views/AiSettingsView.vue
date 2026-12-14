@@ -1,0 +1,415 @@
+<script setup lang="ts">
+import { onMounted, ref } from 'vue';
+import { ElMessage, ElMessageBox } from 'element-plus';
+import {
+  tauriApi,
+  type AiProviderView,
+  type LocalCliStatus,
+  type ProviderTestResult,
+} from '../api/tauri';
+
+const emit = defineEmits<{ (e: 'updated'): void }>();
+
+const loading = ref(true);
+const scanning = ref(false);
+const providers = ref<AiProviderView[]>([]);
+const localClis = ref<LocalCliStatus[]>([]);
+const testingId = ref<number | null>(null);
+
+const dialogVisible = ref(false);
+const saving = ref(false);
+const testingForm = ref(false);
+const formTestResult = ref<ProviderTestResult | null>(null);
+
+const form = ref({
+  id: null as number | null,
+  name: '',
+  providerType: 'openai_api' as AiProviderView['providerType'],
+  baseUrl: 'https://api.openai.com/v1',
+  apiKey: '',
+  apiKeyMasked: '',
+  modelName: 'agnes-3.0-flash',
+  cliCommand: '',
+  cliArgs: '',
+  workingDir: '',
+  timeoutSeconds: 120,
+  active: true,
+});
+
+const providerTypeOptions = [
+  { value: 'claude_code', label: 'Claude Code（本地 CLI）' },
+  { value: 'codex', label: 'OpenAI Codex（本地 CLI）' },
+  { value: 'pi', label: 'Pi Coding Agent（本地 CLI）' },
+  { value: 'custom_cli', label: '其他自定义本地 CLI' },
+  { value: 'openai_api', label: '自定义 OpenAI 兼容 API（AES-256-GCM 加密）' },
+];
+
+async function loadAll() {
+  loading.value = true;
+  try {
+    const [pList, cliList] = await Promise.all([
+      tauriApi.listAiProviders(),
+      tauriApi.detectLocalClis(),
+    ]);
+    providers.value = pList;
+    localClis.value = cliList;
+  } catch (e: unknown) {
+    ElMessage.error(String(e));
+  } finally {
+    loading.value = false;
+  }
+}
+
+async function rescanClis() {
+  scanning.value = true;
+  try {
+    localClis.value = await tauriApi.detectLocalClis();
+    ElMessage.success('已完成本机 CLI 环境扫描');
+  } finally {
+    scanning.value = false;
+  }
+}
+
+function openCreate(presetType: AiProviderView['providerType'] = 'openai_api', cli?: LocalCliStatus) {
+  formTestResult.value = null;
+  const isApi = presetType === 'openai_api';
+  form.value = {
+    id: null,
+    name: cli ? cli.label : isApi ? '自定义文本大模型' : '本地 AI CLI',
+    providerType: presetType,
+    baseUrl: isApi ? 'https://api.openai.com/v1' : '',
+    apiKey: '',
+    apiKeyMasked: '',
+    modelName: isApi ? 'agnes-3.0-flash' : '',
+    cliCommand: cli?.resolvedPath || (isApi ? '' : cli?.command || ''),
+    cliArgs: '',
+    workingDir: '',
+    timeoutSeconds: 120,
+    active: true,
+  };
+  dialogVisible.value = true;
+}
+
+function openEdit(item: AiProviderView) {
+  formTestResult.value = null;
+  form.value = {
+    id: item.id,
+    name: item.name,
+    providerType: item.providerType,
+    baseUrl: item.baseUrl,
+    apiKey: '',
+    apiKeyMasked: item.apiKeyMasked,
+    modelName: item.modelName,
+    cliCommand: item.cliCommand,
+    cliArgs: item.cliArgs,
+    workingDir: item.workingDir,
+    timeoutSeconds: item.timeoutSeconds || 120,
+    active: item.active,
+  };
+  dialogVisible.value = true;
+}
+
+async function saveForm() {
+  if (!form.value.name.trim()) {
+    ElMessage.warning('请填写配置名称');
+    return;
+  }
+  if (form.value.providerType === 'openai_api') {
+    if (!form.value.baseUrl.trim() || !form.value.modelName.trim()) {
+      ElMessage.warning('请填写 API Base URL 和模型名称');
+      return;
+    }
+    if (!form.value.id && !form.value.apiKey.trim()) {
+      ElMessage.warning('新建自定义 API 配置必须填写 API Key');
+      return;
+    }
+  }
+  saving.value = true;
+  try {
+    await tauriApi.saveAiProvider({ ...form.value });
+    dialogVisible.value = false;
+    await loadAll();
+    emit('updated');
+    ElMessage.success('AI 引擎配置已保存并生效');
+  } catch (e: unknown) {
+    ElMessage.error(String(e));
+  } finally {
+    saving.value = false;
+  }
+}
+
+async function activate(id: number) {
+  try {
+    await tauriApi.activateAiProvider(id);
+    await loadAll();
+    emit('updated');
+    ElMessage.success('已热切换当前 AI 引擎');
+  } catch (e: unknown) {
+    ElMessage.error(String(e));
+  }
+}
+
+async function remove(item: AiProviderView) {
+  try {
+    await ElMessageBox.confirm(`确认删除 AI 引擎配置「${item.name}」吗？删除后无法恢复。`, '删除确认', {
+      type: 'warning',
+      confirmButtonText: '确认删除',
+      cancelButtonText: '取消',
+      confirmButtonClass: 'el-button--danger',
+    });
+    await tauriApi.deleteAiProvider(item.id);
+    await loadAll();
+    emit('updated');
+    ElMessage.success('已删除配置');
+  } catch {
+    // cancelled
+  }
+}
+
+async function testSaved(item: AiProviderView) {
+  testingId.value = item.id;
+  try {
+    const res = await tauriApi.testAiProvider({ id: item.id, providerType: item.providerType });
+    if (res.success) {
+      ElMessage.success(`[${item.name}] ${res.message}（回复：${res.reply}）`);
+    } else {
+      ElMessage.error(`[${item.name}] ${res.message}`);
+    }
+  } catch (e: unknown) {
+    ElMessage.error(String(e));
+  } finally {
+    testingId.value = null;
+  }
+}
+
+async function testForm() {
+  testingForm.value = true;
+  formTestResult.value = null;
+  try {
+    formTestResult.value = await tauriApi.testAiProvider({ ...form.value });
+  } catch (e: unknown) {
+    formTestResult.value = { success: false, elapsedMs: 0, reply: '', message: String(e) };
+  } finally {
+    testingForm.value = false;
+  }
+}
+
+function typeBadge(t: string): string {
+  const m: Record<string, string> = {
+    openai_api: '自定义加密 API',
+    claude_code: 'Claude Code 本地',
+    codex: 'Codex 本地',
+    pi: 'Pi 本地',
+    custom_cli: '自定义本地 CLI',
+  };
+  return m[t] || t;
+}
+
+onMounted(loadAll);
+</script>
+
+<template>
+  <div class="max-w-6xl mx-auto px-6 py-7 space-y-6">
+    <!-- 顶部标题 -->
+    <div class="flex flex-wrap items-center justify-between gap-4">
+      <div>
+        <h1 class="text-2xl font-bold text-slate-900">AI 引擎与本地 CLI 配置中心</h1>
+        <p class="text-xs text-slate-500 mt-1">
+          纯本地运行：支持接入本机已登录的 <strong>Claude Code / Codex / Pi</strong>，也支持任意 OpenAI 兼容模型（API Key 使用 AES-256-GCM 加密存库）
+        </p>
+      </div>
+      <div class="flex items-center gap-2.5">
+        <el-button :loading="scanning" @click="rescanClis">重新检测本机 CLI</el-button>
+        <el-button type="primary" @click="openCreate('openai_api')">+ 新增模型 / CLI</el-button>
+      </div>
+    </div>
+
+    <!-- 本机 AI CLI 自动探测卡片 -->
+    <div class="bg-white rounded-2xl border border-blue-100 p-5 shadow-xs">
+      <div class="flex items-center justify-between mb-4">
+        <div class="flex items-center gap-2">
+          <span class="w-1.5 h-5 rounded-full bg-blue-600" />
+          <h2 class="font-bold text-slate-900 text-base">本机本地 AI 工具探测（macOS &amp; Windows）</h2>
+        </div>
+        <span class="text-xs text-slate-400">检测到即可一键免密接入，直接复用本机登录态</span>
+      </div>
+
+      <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-3.5">
+        <div
+          v-for="cli in localClis"
+          :key="cli.id"
+          class="rounded-2xl border p-4 flex flex-col justify-between transition"
+          :class="cli.installed ? 'border-blue-200 bg-blue-50/35' : 'border-slate-200 bg-slate-50/60'"
+        >
+          <div>
+            <div class="flex items-center justify-between gap-2">
+              <span class="font-bold text-sm text-slate-900">{{ cli.label }}</span>
+              <el-tag :type="cli.installed ? 'success' : 'info'" size="small" round>
+                {{ cli.installed ? '已安装' : '未检测到' }}
+              </el-tag>
+            </div>
+            <div v-if="cli.installed" class="mt-2 space-y-1 text-[11px] text-slate-600">
+              <div class="font-mono text-blue-700 truncate" :title="cli.resolvedPath">{{ cli.resolvedPath }}</div>
+              <div class="text-slate-500 truncate">{{ cli.version }}</div>
+            </div>
+            <div v-else class="mt-2 text-[11px] text-slate-500">
+              安装命令：<code class="block mt-1 bg-white border border-slate-200 rounded-lg px-2 py-1 text-[10px] text-slate-700 break-all">{{ cli.installHint }}</code>
+            </div>
+          </div>
+          <div class="mt-3 pt-2.5 border-t border-slate-200/70">
+            <el-button
+              v-if="cli.providerType !== 'edge_tts'"
+              size="small"
+              :type="cli.installed ? 'primary' : 'default'"
+              class="w-full"
+              @click="openCreate(cli.providerType as AiProviderView['providerType'], cli)"
+            >
+              {{ cli.installed ? '⚡ 一键接入此本地 AI' : '手动指定路径接入' }}
+            </el-button>
+            <div v-else class="text-[11px] text-center text-slate-500 py-1">
+              {{ cli.installed ? '语音播报引擎已就绪' : '未安装时自动降级系统朗读' }}
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 已保存的 AI 引擎配置列表 -->
+    <div class="bg-white rounded-2xl border border-blue-100 p-5 shadow-xs">
+      <div class="flex items-center justify-between mb-4">
+        <div class="flex items-center gap-2">
+          <span class="w-1.5 h-5 rounded-full bg-sky-500" />
+          <h2 class="font-bold text-slate-900 text-base">已配置的 AI 引擎（支持随时热切换）</h2>
+        </div>
+        <span class="text-xs text-slate-400">共 {{ providers.length }} 个配置</span>
+      </div>
+
+      <el-empty v-if="!loading && providers.length === 0" description="尚未配置任何 AI 引擎，可点击上方一键接入本机 Claude Code / Codex / Pi，或新增自定义 API 模型" />
+
+      <div v-else class="grid grid-cols-1 md:grid-cols-2 gap-4">
+        <div
+          v-for="item in providers"
+          :key="item.id"
+          class="rounded-2xl border overflow-hidden transition flex flex-col justify-between bg-white"
+          :class="item.active ? 'border-blue-500 ring-2 ring-blue-500/15 shadow-sm' : 'border-slate-200'"
+        >
+          <div class="h-1.5" :class="item.active ? 'bg-gradient-to-r from-blue-600 to-sky-400' : 'bg-slate-200'" />
+          <div class="p-4 space-y-3">
+            <div class="flex items-start justify-between gap-2">
+              <div>
+                <div class="flex items-center gap-2">
+                  <span class="font-bold text-slate-900 text-base">{{ item.name }}</span>
+                  <el-tag v-if="item.active" type="success" size="small" effect="light" round>✓ 当前启用</el-tag>
+                </div>
+                <div class="text-xs font-mono text-slate-500 mt-1 break-all">
+                  {{ item.providerType === 'openai_api' ? item.baseUrl : (item.cliCommand || item.providerType) }}
+                </div>
+              </div>
+              <el-tag type="primary" size="small" effect="plain">{{ typeBadge(item.providerType) }}</el-tag>
+            </div>
+
+            <div class="rounded-xl bg-blue-50/40 border border-blue-100 px-3 py-2 flex items-center justify-between text-xs">
+              <span v-if="item.providerType === 'openai_api'" class="font-mono text-slate-700">
+                🔒 {{ item.apiKeyMasked }} · {{ item.modelName }}
+              </span>
+              <span v-else class="font-mono text-slate-700">
+                💻 {{ item.modelName ? `模型: ${item.modelName}` : '使用本地 CLI 默认模型' }}
+              </span>
+              <span class="text-[11px] text-slate-400">{{ item.timeoutSeconds }}s</span>
+            </div>
+
+            <div class="pt-2 border-t border-slate-100 flex items-center justify-between gap-2">
+              <el-button size="small" :loading="testingId === item.id" @click="testSaved(item)">
+                ⚡ 测试连通性
+              </el-button>
+              <div class="flex items-center gap-1.5">
+                <el-button v-if="!item.active" size="small" type="success" plain @click="activate(item.id)">
+                  设为启用
+                </el-button>
+                <el-button size="small" type="primary" text @click="openEdit(item)">编辑</el-button>
+                <el-button size="small" type="danger" text @click="remove(item)">删除</el-button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 新增/编辑弹窗（Element Plus Dialog） -->
+    <el-dialog v-model="dialogVisible" :title="form.id ? '编辑 AI 引擎配置' : '新增 AI 引擎配置'" width="600px" destroy-on-close>
+      <el-form label-position="top" size="default" class="space-y-1">
+        <div class="grid grid-cols-2 gap-4">
+          <el-form-item label="引擎类型">
+            <el-select v-model="form.providerType" class="w-full">
+              <el-option v-for="o in providerTypeOptions" :key="o.value" :label="o.label" :value="o.value" />
+            </el-select>
+          </el-form-item>
+          <el-form-item label="显示名称">
+            <el-input v-model="form.name" placeholder="例如：Claude Code / Agnes AI" />
+          </el-form-item>
+        </div>
+
+        <template v-if="form.providerType === 'openai_api'">
+          <el-form-item label="API Base URL">
+            <el-input v-model="form.baseUrl" placeholder="https://api.openai.com/v1" />
+          </el-form-item>
+          <div class="grid grid-cols-2 gap-4">
+            <el-form-item label="模型名称 (Model)">
+              <el-input v-model="form.modelName" placeholder="agnes-3.0-flash / deepseek-chat" />
+            </el-form-item>
+            <el-form-item :label="form.id ? 'API Key（留空保持原加密密钥）' : 'API Key（AES-256-GCM 加密存库）'">
+              <el-input
+                v-model="form.apiKey"
+                type="password"
+                show-password
+                :placeholder="form.id ? `当前：${form.apiKeyMasked}` : 'sk-...'"
+              />
+            </el-form-item>
+          </div>
+        </template>
+
+        <template v-else>
+          <div class="grid grid-cols-2 gap-4">
+            <el-form-item label="可执行命令或完整路径（留空自动查找）">
+              <el-input v-model="form.cliCommand" placeholder="claude / codex / pi 或绝对路径" />
+            </el-form-item>
+            <el-form-item label="覆盖模型名称（可选，留空用默认）">
+              <el-input v-model="form.modelName" placeholder="例如：sonnet / o3 / claude-sonnet-4-5" />
+            </el-form-item>
+          </div>
+          <el-form-item label="附加命令行参数（可选，自定义 CLI 支持 {prompt} 占位符）">
+            <el-input v-model="form.cliArgs" placeholder="可选参数，例如 --permission-mode plan" />
+          </el-form-item>
+        </template>
+
+        <div class="grid grid-cols-2 gap-4 items-center">
+          <el-form-item label="请求超时（秒）">
+            <el-input-number v-model="form.timeoutSeconds" :min="15" :max="600" class="w-full" />
+          </el-form-item>
+          <el-form-item label="立即启用">
+            <el-switch v-model="form.active" active-text="保存后设为当前生效引擎" />
+          </el-form-item>
+        </div>
+
+        <el-alert
+          v-if="formTestResult"
+          :type="formTestResult.success ? 'success' : 'error'"
+          :title="formTestResult.message"
+          :description="formTestResult.reply ? '模型响应：' + formTestResult.reply : ''"
+          show-icon
+          :closable="false"
+        />
+      </el-form>
+
+      <template #footer>
+        <div class="flex items-center justify-between w-full">
+          <el-button :loading="testingForm" @click="testForm">⚡ 测试连接</el-button>
+          <div class="flex items-center gap-2">
+            <el-button @click="dialogVisible = false">取消</el-button>
+            <el-button type="primary" :loading="saving" @click="saveForm">🔒 保存配置</el-button>
+          </div>
+        </div>
+      </template>
+    </el-dialog>
+  </div>
+</template>

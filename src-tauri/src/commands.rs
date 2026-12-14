@@ -1,0 +1,1612 @@
+use crate::ai_engine::{
+    self, ChatMessage, LocalCliStatus, ProviderTestResult, RuntimeProvider,
+};
+use crate::crypto::CryptoService;
+use crate::db::DbState;
+use crate::rag::{self, RagHit};
+use rusqlite::{params, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+use tauri::{AppHandle, Emitter, State};
+
+pub struct CryptoState(pub CryptoService);
+
+fn now_str() -> String {
+    chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string()
+}
+
+// ============================================================
+// 1. AI 引擎配置与本地 CLI 探测（加密存储 + 热切换）
+// ============================================================
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AiProviderView {
+    pub id: i64,
+    pub name: String,
+    pub provider_type: String,
+    pub base_url: String,
+    pub api_key_masked: String,
+    pub model_name: String,
+    pub cli_command: String,
+    pub cli_args: String,
+    pub working_dir: String,
+    pub timeout_seconds: u64,
+    pub active: bool,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveAiProviderReq {
+    pub id: Option<i64>,
+    pub name: String,
+    pub provider_type: String,
+    pub base_url: Option<String>,
+    pub api_key: Option<String>,
+    pub model_name: Option<String>,
+    pub cli_command: Option<String>,
+    pub cli_args: Option<String>,
+    pub working_dir: Option<String>,
+    pub timeout_seconds: Option<u64>,
+    pub active: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TestAiProviderReq {
+    pub id: Option<i64>,
+    pub provider_type: Option<String>,
+    pub base_url: Option<String>,
+    pub api_key: Option<String>,
+    pub model_name: Option<String>,
+    pub cli_command: Option<String>,
+    pub cli_args: Option<String>,
+    pub working_dir: Option<String>,
+    pub timeout_seconds: Option<u64>,
+}
+
+fn load_active_runtime_provider(
+    db: &DbState,
+    crypto: &CryptoState,
+) -> Result<RuntimeProvider, String> {
+    let conn = db.0.lock().map_err(|_| "数据库锁异常".to_string())?;
+    let row = conn
+        .query_row(
+            "SELECT id, name, provider_type, base_url, api_key_encrypted, model_name, cli_command, cli_args, working_dir, timeout_seconds
+             FROM ai_provider WHERE is_active = 1 ORDER BY id DESC LIMIT 1",
+            [],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, String>(7)?,
+                    r.get::<_, String>(8)?,
+                    r.get::<_, i64>(9)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|e| format!("查询启用模型失败: {e}"))?;
+
+    let Some(r) = row else {
+        return Err("尚未启用任何 AI 引擎，请先前往「AI 引擎配置」接入自定义模型或 Claude Code / Codex / Pi 本地 AI。".to_string());
+    };
+
+    let decrypted_key = if r.4.is_empty() {
+        String::new()
+    } else {
+        crypto.0.decrypt(&r.4)?
+    };
+
+    Ok(RuntimeProvider {
+        id: Some(r.0),
+        name: r.1,
+        provider_type: r.2,
+        base_url: r.3,
+        api_key: decrypted_key,
+        model_name: r.5,
+        cli_command: r.6,
+        cli_args: r.7,
+        working_dir: r.8,
+        timeout_seconds: r.9.max(15) as u64,
+    })
+}
+
+#[tauri::command]
+pub async fn detect_local_ai_clis() -> Result<Vec<LocalCliStatus>, String> {
+    Ok(ai_engine::detect_local_clis().await)
+}
+
+#[tauri::command]
+pub fn list_ai_providers(db: State<DbState>) -> Result<Vec<AiProviderView>, String> {
+    let conn = db.0.lock().map_err(|_| "数据库锁异常".to_string())?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, name, provider_type, base_url, api_key_masked, model_name, cli_command, cli_args, working_dir, timeout_seconds, is_active, updated_at
+             FROM ai_provider ORDER BY is_active DESC, id DESC",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok(AiProviderView {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                provider_type: r.get(2)?,
+                base_url: r.get(3)?,
+                api_key_masked: r.get(4)?,
+                model_name: r.get(5)?,
+                cli_command: r.get(6)?,
+                cli_args: r.get(7)?,
+                working_dir: r.get(8)?,
+                timeout_seconds: r.get::<_, i64>(9)?.max(15) as u64,
+                active: r.get::<_, i64>(10)? == 1,
+                updated_at: r.get(11)?,
+            })
+        })
+        .map_err(|e| e.to_string())?;
+    Ok(rows.flatten().collect())
+}
+
+#[tauri::command]
+pub fn save_ai_provider(
+    db: State<DbState>,
+    crypto: State<CryptoState>,
+    req: SaveAiProviderReq,
+) -> Result<AiProviderView, String> {
+    let conn = db.0.lock().map_err(|_| "数据库锁异常".to_string())?;
+    let now = now_str();
+    let ptype = req.provider_type.trim().to_string();
+    let name = if req.name.trim().is_empty() {
+        ptype.clone()
+    } else {
+        req.name.trim().to_string()
+    };
+    let base_url = req.base_url.unwrap_or_default().trim().trim_end_matches('/').to_string();
+    let model_name = req.model_name.unwrap_or_default().trim().to_string();
+    let cli_command = req.cli_command.unwrap_or_default().trim().to_string();
+    let cli_args = req.cli_args.unwrap_or_default().trim().to_string();
+    let working_dir = req.working_dir.unwrap_or_default().trim().to_string();
+    let timeout = req.timeout_seconds.unwrap_or(120).clamp(15, 600) as i64;
+    let activate = req.active.unwrap_or(false);
+
+    if ptype == "openai_api" && (base_url.is_empty() || model_name.is_empty()) {
+        return Err("自定义 API 模式必须填写 Base URL 和模型名称".to_string());
+    }
+    if activate {
+        conn.execute("UPDATE ai_provider SET is_active = 0", [])
+            .map_err(|e| e.to_string())?;
+    }
+
+    let saved_id = if let Some(id) = req.id {
+        let existing_keys: (String, String, i64) = conn
+            .query_row(
+                "SELECT api_key_encrypted, api_key_masked, is_active FROM ai_provider WHERE id = ?1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .map_err(|_| format!("未找到配置 #{id}"))?;
+
+        let raw_key = req.api_key.unwrap_or_default();
+        let (enc_key, mask_key) = if !raw_key.trim().is_empty() {
+            (
+                crypto.0.encrypt(raw_key.trim())?,
+                CryptoService::mask_secret(raw_key.trim()),
+            )
+        } else {
+            (existing_keys.0, existing_keys.1)
+        };
+        let next_active = if activate { 1 } else { existing_keys.2 };
+
+        conn.execute(
+            "UPDATE ai_provider
+             SET name=?1, provider_type=?2, base_url=?3, api_key_encrypted=?4, api_key_masked=?5,
+                 model_name=?6, cli_command=?7, cli_args=?8, working_dir=?9, timeout_seconds=?10,
+                 is_active=?11, updated_at=?12
+             WHERE id=?13",
+            params![
+                name, ptype, base_url, enc_key, mask_key, model_name, cli_command, cli_args,
+                working_dir, timeout, next_active, now, id
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        id
+    } else {
+        let raw_key = req.api_key.unwrap_or_default();
+        if ptype == "openai_api" && raw_key.trim().is_empty() {
+            return Err("新建自定义 API 配置必须填写 API Key".to_string());
+        }
+        let (enc_key, mask_key) = if raw_key.trim().is_empty() {
+            (String::new(), "本地免密".to_string())
+        } else {
+            (
+                crypto.0.encrypt(raw_key.trim())?,
+                CryptoService::mask_secret(raw_key.trim()),
+            )
+        };
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM ai_provider", [], |r| r.get(0))
+            .unwrap_or(0);
+        let should_active = if activate || count == 0 { 1 } else { 0 };
+        conn.execute(
+            "INSERT INTO ai_provider (name, provider_type, base_url, api_key_encrypted, api_key_masked, model_name, cli_command, cli_args, working_dir, timeout_seconds, is_active, created_at, updated_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
+            params![
+                name, ptype, base_url, enc_key, mask_key, model_name, cli_command, cli_args,
+                working_dir, timeout, should_active, now, now
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        conn.last_insert_rowid()
+    };
+
+    conn.query_row(
+        "SELECT id, name, provider_type, base_url, api_key_masked, model_name, cli_command, cli_args, working_dir, timeout_seconds, is_active, updated_at
+         FROM ai_provider WHERE id = ?1",
+        params![saved_id],
+        |r| {
+            Ok(AiProviderView {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                provider_type: r.get(2)?,
+                base_url: r.get(3)?,
+                api_key_masked: r.get(4)?,
+                model_name: r.get(5)?,
+                cli_command: r.get(6)?,
+                cli_args: r.get(7)?,
+                working_dir: r.get(8)?,
+                timeout_seconds: r.get::<_, i64>(9)?.max(15) as u64,
+                active: r.get::<_, i64>(10)? == 1,
+                updated_at: r.get(11)?,
+            })
+        },
+    )
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn activate_ai_provider(db: State<DbState>, id: i64) -> Result<(), String> {
+    let conn = db.0.lock().map_err(|_| "数据库锁异常".to_string())?;
+    conn.execute("UPDATE ai_provider SET is_active = 0", [])
+        .map_err(|e| e.to_string())?;
+    conn.execute(
+        "UPDATE ai_provider SET is_active = 1, updated_at = ?1 WHERE id = ?2",
+        params![now_str(), id],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+pub fn delete_ai_provider(db: State<DbState>, id: i64) -> Result<(), String> {
+    let conn = db.0.lock().map_err(|_| "数据库锁异常".to_string())?;
+    let was_active: i64 = conn
+        .query_row(
+            "SELECT is_active FROM ai_provider WHERE id = ?1",
+            params![id],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    conn.execute("DELETE FROM ai_provider WHERE id = ?1", params![id])
+        .map_err(|e| e.to_string())?;
+    if was_active == 1 {
+        let _ = conn.execute(
+            "UPDATE ai_provider SET is_active = 1 WHERE id = (SELECT id FROM ai_provider ORDER BY id DESC LIMIT 1)",
+            [],
+        );
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn test_ai_provider(
+    db: State<'_, DbState>,
+    crypto: State<'_, CryptoState>,
+    req: TestAiProviderReq,
+) -> Result<ProviderTestResult, String> {
+    let runtime = {
+        let conn = db.0.lock().map_err(|_| "数据库锁异常".to_string())?;
+        let mut ptype = req.provider_type.unwrap_or_else(|| "openai_api".to_string());
+        let mut base_url = req.base_url.unwrap_or_default();
+        let mut api_key = req.api_key.unwrap_or_default();
+        let mut model_name = req.model_name.unwrap_or_default();
+        let mut cli_command = req.cli_command.unwrap_or_default();
+        let mut cli_args = req.cli_args.unwrap_or_default();
+        let mut working_dir = req.working_dir.unwrap_or_default();
+        let mut timeout = req.timeout_seconds.unwrap_or(45);
+
+        if let Some(id) = req.id {
+            if let Ok(saved) = conn.query_row(
+                "SELECT provider_type, base_url, api_key_encrypted, model_name, cli_command, cli_args, working_dir, timeout_seconds FROM ai_provider WHERE id = ?1",
+                params![id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, String>(6)?,
+                        r.get::<_, i64>(7)?,
+                    ))
+                },
+            ) {
+                if ptype.is_empty() { ptype = saved.0; }
+                if base_url.is_empty() { base_url = saved.1; }
+                if api_key.is_empty() && !saved.2.is_empty() {
+                    api_key = crypto.0.decrypt(&saved.2)?;
+                }
+                if model_name.is_empty() { model_name = saved.3; }
+                if cli_command.is_empty() { cli_command = saved.4; }
+                if cli_args.is_empty() { cli_args = saved.5; }
+                if working_dir.is_empty() { working_dir = saved.6; }
+                timeout = saved.7.clamp(15, 90) as u64;
+            }
+        }
+
+        RuntimeProvider {
+            id: req.id,
+            name: "测试连接".to_string(),
+            provider_type: ptype,
+            base_url,
+            api_key,
+            model_name,
+            cli_command,
+            cli_args,
+            working_dir,
+            timeout_seconds: timeout,
+        }
+    };
+
+    Ok(ai_engine::test_provider(&runtime).await)
+}
+
+// ============================================================
+// 2. 多面试官管理
+// ============================================================
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InterviewerView {
+    pub id: i64,
+    pub name: String,
+    pub role_title: String,
+    pub difficulty: String,
+    pub avatar_emoji: String,
+    pub system_prompt: String,
+    pub dimensions: Vec<String>,
+    pub max_rounds: i64,
+    pub tts_voice: String,
+    pub tts_rate: String,
+    pub bound_folder_ids: Vec<i64>,
+    pub bound_doc_ids: Vec<i64>,
+    pub resolved_doc_count: usize,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveInterviewerReq {
+    pub id: Option<i64>,
+    pub name: String,
+    pub role_title: String,
+    pub difficulty: String,
+    pub avatar_emoji: String,
+    pub system_prompt: String,
+    pub dimensions: Vec<String>,
+    pub max_rounds: i64,
+    pub tts_voice: String,
+    pub tts_rate: String,
+    pub bound_folder_ids: Vec<i64>,
+    pub bound_doc_ids: Vec<i64>,
+}
+
+#[tauri::command]
+pub fn list_interviewers(db: State<DbState>) -> Result<Vec<InterviewerView>, String> {
+    let conn = db.0.lock().map_err(|_| "数据库锁异常".to_string())?;
+    query_interviewers(&conn)
+}
+
+fn query_interviewers(conn: &rusqlite::Connection) -> Result<Vec<InterviewerView>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, name, role_title, difficulty, avatar_emoji, system_prompt, dimensions_json, max_rounds, tts_voice, tts_rate
+             FROM interviewer ORDER BY id ASC",
+        )
+        .map_err(|e| e.to_string())?;
+
+    let raw_rows: Vec<(i64, String, String, String, String, String, String, i64, String, String)> =
+        stmt.query_map([], |r| {
+            Ok((
+                r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?,
+                r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?,
+            ))
+        })
+        .map_err(|e| e.to_string())?
+        .flatten()
+        .collect();
+
+    let mut list = Vec::new();
+    for r in raw_rows {
+        let mut bound_folder_ids = Vec::new();
+        let mut bound_doc_ids = Vec::new();
+        if let Ok(mut rel_stmt) = conn.prepare(
+            "SELECT target_type, target_id FROM interviewer_knowledge_rel WHERE interviewer_id = ?1",
+        ) {
+            if let Ok(rel_rows) = rel_stmt.query_map(params![r.0], |rr| {
+                Ok((rr.get::<_, String>(0)?, rr.get::<_, i64>(1)?))
+            }) {
+                for (t, tid) in rel_rows.flatten() {
+                    if t == "FOLDER" {
+                        bound_folder_ids.push(tid);
+                    } else if t == "DOC" {
+                        bound_doc_ids.push(tid);
+                    }
+                }
+            }
+        }
+        let resolved_doc_count = rag::resolve_interviewer_doc_ids(&conn, r.0).len();
+        let dims: Vec<String> = serde_json::from_str(&r.6).unwrap_or_default();
+        list.push(InterviewerView {
+            id: r.0,
+            name: r.1,
+            role_title: r.2,
+            difficulty: r.3,
+            avatar_emoji: r.4,
+            system_prompt: r.5,
+            dimensions: dims,
+            max_rounds: r.7,
+            tts_voice: r.8,
+            tts_rate: r.9,
+            bound_folder_ids,
+            bound_doc_ids,
+            resolved_doc_count,
+        });
+    }
+    Ok(list)
+}
+
+#[tauri::command]
+pub fn save_interviewer(db: State<DbState>, req: SaveInterviewerReq) -> Result<i64, String> {
+    let conn = db.0.lock().map_err(|_| "数据库锁异常".to_string())?;
+    let now = now_str();
+    let dims_json = serde_json::to_string(&req.dimensions).unwrap_or_else(|_| "[]".to_string());
+
+    let id = if let Some(existing_id) = req.id {
+        conn.execute(
+            "UPDATE interviewer SET name=?1, role_title=?2, difficulty=?3, avatar_emoji=?4, system_prompt=?5, dimensions_json=?6, max_rounds=?7, tts_voice=?8, tts_rate=?9, updated_at=?10 WHERE id=?11",
+            params![
+                req.name.trim(), req.role_title.trim(), req.difficulty, req.avatar_emoji,
+                req.system_prompt.trim(), dims_json, req.max_rounds.clamp(4, 20),
+                req.tts_voice, req.tts_rate, now, existing_id
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        existing_id
+    } else {
+        conn.execute(
+            "INSERT INTO interviewer (name, role_title, difficulty, avatar_emoji, system_prompt, dimensions_json, max_rounds, tts_voice, tts_rate, created_at, updated_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+            params![
+                req.name.trim(), req.role_title.trim(), req.difficulty, req.avatar_emoji,
+                req.system_prompt.trim(), dims_json, req.max_rounds.clamp(4, 20),
+                req.tts_voice, req.tts_rate, now, now
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        conn.last_insert_rowid()
+    };
+
+    conn.execute(
+        "DELETE FROM interviewer_knowledge_rel WHERE interviewer_id = ?1",
+        params![id],
+    )
+    .map_err(|e| e.to_string())?;
+
+    for fid in req.bound_folder_ids {
+        conn.execute(
+            "INSERT INTO interviewer_knowledge_rel (interviewer_id, target_type, target_id) VALUES (?1, 'FOLDER', ?2)",
+            params![id, fid],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    for did in req.bound_doc_ids {
+        conn.execute(
+            "INSERT INTO interviewer_knowledge_rel (interviewer_id, target_type, target_id) VALUES (?1, 'DOC', ?2)",
+            params![id, did],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    Ok(id)
+}
+
+#[tauri::command]
+pub fn delete_interviewer(db: State<DbState>, id: i64) -> Result<(), String> {
+    let conn = db.0.lock().map_err(|_| "数据库锁异常".to_string())?;
+    conn.execute("DELETE FROM interviewer WHERE id = ?1", params![id])
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+// ============================================================
+// 3. 树形资料库与无向量 FTS5 RAG
+// ============================================================
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FolderItem {
+    pub id: i64,
+    pub parent_id: i64,
+    pub name: String,
+    pub full_path: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DocItem {
+    pub id: i64,
+    pub folder_id: i64,
+    pub file_name: String,
+    pub relative_path: String,
+    pub file_type: String,
+    pub file_size: i64,
+    pub chunk_count: i64,
+    pub created_at: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KnowledgeOverview {
+    pub folders: Vec<FolderItem>,
+    pub docs: Vec<DocItem>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChunkItem {
+    pub id: i64,
+    pub chunk_index: i64,
+    pub heading_path: String,
+    pub content: String,
+}
+
+#[tauri::command]
+pub fn get_knowledge_overview(db: State<DbState>) -> Result<KnowledgeOverview, String> {
+    let conn = db.0.lock().map_err(|_| "数据库锁异常".to_string())?;
+    let mut fstmt = conn
+        .prepare("SELECT id, parent_id, name, full_path FROM knowledge_folder ORDER BY full_path ASC")
+        .map_err(|e| e.to_string())?;
+    let folders = fstmt
+        .query_map([], |r| {
+            Ok(FolderItem {
+                id: r.get(0)?,
+                parent_id: r.get(1)?,
+                name: r.get(2)?,
+                full_path: r.get(3)?,
+            })
+        })
+        .map_err(|e| e.to_string())?
+        .flatten()
+        .collect();
+
+    let mut dstmt = conn
+        .prepare("SELECT id, folder_id, file_name, relative_path, file_type, file_size, chunk_count, created_at FROM knowledge_doc ORDER BY id DESC")
+        .map_err(|e| e.to_string())?;
+    let docs = dstmt
+        .query_map([], |r| {
+            Ok(DocItem {
+                id: r.get(0)?,
+                folder_id: r.get(1)?,
+                file_name: r.get(2)?,
+                relative_path: r.get(3)?,
+                file_type: r.get(4)?,
+                file_size: r.get(5)?,
+                chunk_count: r.get(6)?,
+                created_at: r.get(7)?,
+            })
+        })
+        .map_err(|e| e.to_string())?
+        .flatten()
+        .collect();
+
+    Ok(KnowledgeOverview { folders, docs })
+}
+
+#[tauri::command]
+pub fn create_knowledge_folder(db: State<DbState>, parent_id: i64, name: String) -> Result<i64, String> {
+    let conn = db.0.lock().map_err(|_| "数据库锁异常".to_string())?;
+    let clean = name.trim();
+    if clean.is_empty() {
+        return Err("文件夹名称不能为空".to_string());
+    }
+    rag::ensure_folder_path(&conn, parent_id, &[clean])
+}
+
+#[tauri::command]
+pub fn delete_knowledge_folder(db: State<DbState>, folder_id: i64) -> Result<(), String> {
+    let conn = db.0.lock().map_err(|_| "数据库锁异常".to_string())?;
+    let ids = rag::collect_descendant_folder_ids(&conn, folder_id);
+    for fid in &ids {
+        let mut dstmt = conn
+            .prepare("SELECT id FROM knowledge_doc WHERE folder_id = ?1")
+            .map_err(|e| e.to_string())?;
+        let doc_ids: Vec<i64> = dstmt
+            .query_map(params![fid], |r| r.get(0))
+            .map_err(|e| e.to_string())?
+            .flatten()
+            .collect();
+        for did in doc_ids {
+            let _ = conn.execute("DELETE FROM knowledge_fts WHERE doc_id = ?1", params![did]);
+            let _ = conn.execute("DELETE FROM knowledge_doc WHERE id = ?1", params![did]);
+        }
+        let _ = conn.execute("DELETE FROM knowledge_folder WHERE id = ?1", params![fid]);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn import_knowledge_files(
+    db: State<DbState>,
+    folder_id: i64,
+    paths: Vec<String>,
+) -> Result<usize, String> {
+    let conn = db.0.lock().map_err(|_| "数据库锁异常".to_string())?;
+    let mut total = 0usize;
+    for p in paths {
+        total += rag::import_local_file(&conn, folder_id, Path::new(&p))?;
+    }
+    Ok(total)
+}
+
+#[tauri::command]
+pub fn delete_knowledge_doc(db: State<DbState>, doc_id: i64) -> Result<(), String> {
+    let conn = db.0.lock().map_err(|_| "数据库锁异常".to_string())?;
+    conn.execute("DELETE FROM knowledge_fts WHERE doc_id = ?1", params![doc_id])
+        .map_err(|e| e.to_string())?;
+    conn.execute("DELETE FROM knowledge_doc WHERE id = ?1", params![doc_id])
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+pub fn get_doc_chunks(db: State<DbState>, doc_id: i64) -> Result<Vec<ChunkItem>, String> {
+    let conn = db.0.lock().map_err(|_| "数据库锁异常".to_string())?;
+    let mut stmt = conn
+        .prepare("SELECT id, chunk_index, heading_path, content FROM knowledge_chunk WHERE doc_id = ?1 ORDER BY chunk_index ASC")
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map(params![doc_id], |r| {
+            Ok(ChunkItem {
+                id: r.get(0)?,
+                chunk_index: r.get(1)?,
+                heading_path: r.get(2)?,
+                content: r.get(3)?,
+            })
+        })
+        .map_err(|e| e.to_string())?;
+    Ok(rows.flatten().collect())
+}
+
+#[tauri::command]
+pub fn search_knowledge_rag(
+    db: State<DbState>,
+    query: String,
+    folder_id: Option<i64>,
+    top_k: Option<usize>,
+) -> Result<Vec<RagHit>, String> {
+    let conn = db.0.lock().map_err(|_| "数据库锁异常".to_string())?;
+    let allowed: Option<Vec<i64>> = if let Some(fid) = folder_id.filter(|&v| v > 0) {
+        let fids = rag::collect_descendant_folder_ids(&conn, fid);
+        let mut doc_ids = Vec::new();
+        for f in fids {
+            if let Ok(mut stmt) = conn.prepare("SELECT id FROM knowledge_doc WHERE folder_id = ?1") {
+                if let Ok(rows) = stmt.query_map(params![f], |r| r.get::<_, i64>(0)) {
+                    doc_ids.extend(rows.flatten());
+                }
+            }
+        }
+        Some(doc_ids)
+    } else {
+        None
+    };
+
+    rag::search_fts(&conn, &query, allowed.as_deref(), top_k.unwrap_or(5))
+}
+
+// ============================================================
+// 4. 面试 Agent 状态机、流式对话与复盘报告
+// ============================================================
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MessageView {
+    pub id: i64,
+    pub role: String,
+    pub stage: String,
+    pub content: String,
+    pub citations: Vec<RagHit>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InterviewSessionDetail {
+    pub session_id: i64,
+    pub interviewer: InterviewerView,
+    pub candidate_name: String,
+    pub resume_text: String,
+    pub current_stage: String,
+    pub round_count: i64,
+    pub status: String,
+    pub messages: Vec<MessageView>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StreamEventPayload {
+    session_id: i64,
+    delta: String,
+}
+
+fn next_stage(round: i64, max_rounds: i64) -> &'static str {
+    if round <= 1 {
+        "PROJECT_DEEP_DIVE"
+    } else if round <= (max_rounds / 2).max(3) {
+        "TECH_FOUNDATION"
+    } else if round < max_rounds - 1 {
+        "SCENARIO_DESIGN"
+    } else if round < max_rounds {
+        "CANDIDATE_QA"
+    } else {
+        "FINISHED"
+    }
+}
+
+#[tauri::command]
+pub async fn start_interview(
+    db: State<'_, DbState>,
+    crypto: State<'_, CryptoState>,
+    interviewer_id: i64,
+    candidate_name: String,
+    resume_text: String,
+) -> Result<i64, String> {
+    let provider = load_active_runtime_provider(&db, &crypto)?;
+    let (iname, irole, iprompt, candidate) = {
+        let conn = db.0.lock().map_err(|_| "数据库锁异常".to_string())?;
+        let row: (String, String, String) = conn
+            .query_row(
+                "SELECT name, role_title, system_prompt FROM interviewer WHERE id = ?1",
+                params![interviewer_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .map_err(|_| "未找到指定面试官".to_string())?;
+        let cname = if candidate_name.trim().is_empty() {
+            "候选人".to_string()
+        } else {
+            candidate_name.trim().to_string()
+        };
+        (row.0, row.1, row.2, cname)
+    };
+
+    let sys = format!(
+        "{iprompt}\n你是 {iname}（{irole}）。现在面试刚开始（开场破冰阶段），请用自然专业的一句话向候选人「{candidate}」打招呼，并结合其简历背景提出第一个开场问题（不超过120字）。"
+    );
+    let user_ctx = if resume_text.trim().is_empty() {
+        "候选人未提供简历，请直接请候选人做简短自我介绍并分享最拿手的一个项目。".to_string()
+    } else {
+        format!(
+            "候选人简历摘要如下：\n{}",
+            resume_text.chars().take(1800).collect::<String>()
+        )
+    };
+
+    let opening = ai_engine::chat_complete(
+        &provider,
+        &[
+            ChatMessage { role: "system".to_string(), content: sys },
+            ChatMessage { role: "user".to_string(), content: user_ctx },
+        ],
+        0.7,
+    )
+    .await?;
+
+    let conn = db.0.lock().map_err(|_| "数据库锁异常".to_string())?;
+    let now = now_str();
+    conn.execute(
+        "INSERT INTO interview_session (interviewer_id, candidate_name, resume_text, current_stage, round_count, status, created_at, updated_at)
+         VALUES (?1, ?2, ?3, 'OPENING', 0, 'IN_PROGRESS', ?4, ?5)",
+        params![interviewer_id, candidate, resume_text, now, now],
+    )
+    .map_err(|e| e.to_string())?;
+    let session_id = conn.last_insert_rowid();
+
+    conn.execute(
+        "INSERT INTO interview_message (session_id, role, stage, content, citations_json, created_at)
+         VALUES (?1, 'ASSISTANT', 'OPENING', ?2, '[]', ?3)",
+        params![session_id, opening.trim(), now],
+    )
+    .map_err(|e| e.to_string())?;
+
+    Ok(session_id)
+}
+
+#[tauri::command]
+pub fn get_interview_session(
+    db: State<DbState>,
+    session_id: i64,
+) -> Result<InterviewSessionDetail, String> {
+    let conn = db.0.lock().map_err(|_| "数据库锁异常".to_string())?;
+    let interviewers = query_interviewers(&conn)?;
+
+    let (interviewer_id, candidate_name, resume_text, current_stage, round_count, status): (
+        i64, String, String, String, i64, String,
+    ) = conn
+        .query_row(
+            "SELECT interviewer_id, candidate_name, resume_text, current_stage, round_count, status FROM interview_session WHERE id = ?1",
+            params![session_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+        )
+        .map_err(|_| "未找到该面试会话".to_string())?;
+
+    let interviewer = interviewers
+        .into_iter()
+        .find(|i| i.id == interviewer_id)
+        .ok_or_else(|| "对应面试官已被删除".to_string())?;
+
+    let mut stmt = conn
+        .prepare("SELECT id, role, stage, content, citations_json, created_at FROM interview_message WHERE session_id = ?1 ORDER BY id ASC")
+        .map_err(|e| e.to_string())?;
+    let messages = stmt
+        .query_map(params![session_id], |r| {
+            let cjson: String = r.get(4)?;
+            let citations: Vec<RagHit> = serde_json::from_str(&cjson).unwrap_or_default();
+            Ok(MessageView {
+                id: r.get(0)?,
+                role: r.get(1)?,
+                stage: r.get(2)?,
+                content: r.get(3)?,
+                citations,
+                created_at: r.get(5)?,
+            })
+        })
+        .map_err(|e| e.to_string())?
+        .flatten()
+        .collect();
+
+    Ok(InterviewSessionDetail {
+        session_id,
+        interviewer,
+        candidate_name,
+        resume_text,
+        current_stage,
+        round_count,
+        status,
+        messages,
+    })
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatTurnResult {
+    pub reply: String,
+    pub stage: String,
+    pub round_count: i64,
+    pub finished: bool,
+    pub citations: Vec<RagHit>,
+}
+
+#[tauri::command]
+pub async fn send_interview_message(
+    app: AppHandle,
+    db: State<'_, DbState>,
+    crypto: State<'_, CryptoState>,
+    session_id: i64,
+    user_content: String,
+) -> Result<ChatTurnResult, String> {
+    let provider = load_active_runtime_provider(&db, &crypto)?;
+    let (stage, next_round, max_rounds, citations, messages_for_llm) = {
+        let conn = db.0.lock().map_err(|_| "数据库锁异常".to_string())?;
+        let (interviewer_id, resume_text, round_count): (i64, String, i64) = conn
+            .query_row(
+                "SELECT interviewer_id, resume_text, round_count FROM interview_session WHERE id = ?1",
+                params![session_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .map_err(|_| "面试会话不存在".to_string())?;
+
+        let (iname, irole, iprompt, max_rounds): (String, String, String, i64) = conn
+            .query_row(
+                "SELECT name, role_title, system_prompt, max_rounds FROM interviewer WHERE id = ?1",
+                params![interviewer_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .map_err(|_| "面试官不存在".to_string())?;
+
+        let next_round = round_count + 1;
+        let stage = next_stage(next_round, max_rounds).to_string();
+
+        let allowed_docs = rag::resolve_interviewer_doc_ids(&conn, interviewer_id);
+        let citations = if allowed_docs.is_empty() {
+            Vec::new()
+        } else {
+            rag::search_fts(&conn, &user_content, Some(&allowed_docs), 3).unwrap_or_default()
+        };
+
+        let now = now_str();
+        conn.execute(
+            "INSERT INTO interview_message (session_id, role, stage, content, citations_json, created_at)
+             VALUES (?1, 'USER', ?2, ?3, '[]', ?4)",
+            params![session_id, stage, user_content.trim(), now],
+        )
+        .map_err(|e| e.to_string())?;
+
+        let mut rag_block = String::new();
+        if !citations.is_empty() {
+            rag_block.push_str("\n\n【参考资料库依据（请优先依据以下要点追问或验证，不要编造）】\n");
+            for (i, hit) in citations.iter().enumerate() {
+                rag_block.push_str(&format!(
+                    "[{}] {}\n{}\n",
+                    i + 1,
+                    hit.heading_path,
+                    hit.content.chars().take(450).collect::<String>()
+                ));
+            }
+        }
+
+        let sys_prompt = format!(
+            "{iprompt}\n你是 {iname}（{irole}）。当前为第 {next_round}/{max_rounds} 轮，阶段：{stage}。\n规则：1) 先用1-2句话精准点评候选人刚才的回答；2) 提出下一个聚焦的技术追问或场景题（一次只问一个核心问题）；3) 严禁编造资料中不存在的结论。{rag_block}\n候选人简历参考：{}",
+            resume_text.chars().take(1200).collect::<String>()
+        );
+
+        let mut msgs = vec![ChatMessage {
+            role: "system".to_string(),
+            content: sys_prompt,
+        }];
+
+        let mut mstmt = conn
+            .prepare("SELECT role, content FROM interview_message WHERE session_id = ?1 ORDER BY id DESC LIMIT 12")
+            .map_err(|e| e.to_string())?;
+        let mut recent: Vec<(String, String)> = mstmt
+            .query_map(params![session_id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(|e| e.to_string())?
+            .flatten()
+            .collect();
+        recent.reverse();
+        for (role, content) in recent {
+            msgs.push(ChatMessage {
+                role: if role == "USER" { "user" } else { "assistant" }.to_string(),
+                content,
+            });
+        }
+
+        (stage, next_round, max_rounds, citations, msgs)
+    };
+
+    let sid = session_id;
+    let app_clone = app.clone();
+    let reply = ai_engine::stream_chat(&provider, &messages_for_llm, 0.7, move |delta| {
+        let _ = app_clone.emit(
+            "interview-stream",
+            StreamEventPayload {
+                session_id: sid,
+                delta: delta.to_string(),
+            },
+        );
+    })
+    .await?;
+
+    let finished = next_round >= max_rounds || stage == "FINISHED";
+    let conn = db.0.lock().map_err(|_| "数据库锁异常".to_string())?;
+    let now = now_str();
+    let citations_json = serde_json::to_string(&citations).unwrap_or_else(|_| "[]".to_string());
+    conn.execute(
+        "INSERT INTO interview_message (session_id, role, stage, content, citations_json, created_at)
+         VALUES (?1, 'ASSISTANT', ?2, ?3, ?4, ?5)",
+        params![session_id, stage, reply.trim(), citations_json, now],
+    )
+    .map_err(|e| e.to_string())?;
+
+    conn.execute(
+        "UPDATE interview_session SET current_stage = ?1, round_count = ?2, updated_at = ?3 WHERE id = ?4",
+        params![stage, next_round, now, session_id],
+    )
+    .map_err(|e| e.to_string())?;
+
+    Ok(ChatTurnResult {
+        reply,
+        stage,
+        round_count: next_round,
+        finished,
+        citations,
+    })
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InterviewReportView {
+    pub session_id: i64,
+    pub overall_score: i64,
+    pub recommendation: String,
+    pub report_markdown: String,
+    pub created_at: String,
+}
+
+#[tauri::command]
+pub async fn finish_interview(
+    db: State<'_, DbState>,
+    crypto: State<'_, CryptoState>,
+    session_id: i64,
+) -> Result<InterviewReportView, String> {
+    let provider = load_active_runtime_provider(&db, &crypto)?;
+    let transcript = {
+        let conn = db.0.lock().map_err(|_| "数据库锁异常".to_string())?;
+        let mut stmt = conn
+            .prepare("SELECT role, content FROM interview_message WHERE session_id = ?1 ORDER BY id ASC")
+            .map_err(|e| e.to_string())?;
+        let lines: Vec<String> = stmt
+            .query_map(params![session_id], |r| {
+                let role: String = r.get(0)?;
+                let content: String = r.get(1)?;
+                Ok(format!("{}: {}", if role == "USER" { "候选人" } else { "面试官" }, content))
+            })
+            .map_err(|e| e.to_string())?
+            .flatten()
+            .collect();
+        lines.join("\n\n")
+    };
+
+    let prompt = format!(
+        "请根据以下模拟面试完整对话生成一份结构化复盘报告。请在第一行严格按格式输出：`SCORE: <0-100整数> | REC: <强烈推荐/建议录用/待定观察/暂不建议>`，从第二行开始输出详细的 Markdown 复盘报告（包含：综合评价、核心亮点、主要薄弱点、逐题复盘与提升建议）。\n\n面试记录：\n{}",
+        transcript.chars().take(6000).collect::<String>()
+    );
+
+    let raw = ai_engine::chat_complete(
+        &provider,
+        &[
+            ChatMessage {
+                role: "system".to_string(),
+                content: "你是一位严谨客观的资深技术面试评估官。".to_string(),
+            },
+            ChatMessage {
+                role: "user".to_string(),
+                content: prompt,
+            },
+        ],
+        0.3,
+    )
+    .await?;
+
+    let mut score = 76i64;
+    let mut rec = "建议进一步评估".to_string();
+    let mut markdown = raw.trim().to_string();
+
+    if let Some(first_line) = raw.lines().next() {
+        if first_line.to_uppercase().contains("SCORE:") {
+            for part in first_line.split('|') {
+                let p = part.trim();
+                if let Some(s) = p.strip_prefix("SCORE:").or_else(|| p.strip_prefix("score:")) {
+                    if let Ok(v) = s.trim().parse::<i64>() {
+                        score = v.clamp(0, 100);
+                    }
+                } else if let Some(r) = p.strip_prefix("REC:").or_else(|| p.strip_prefix("rec:")) {
+                    if !r.trim().is_empty() {
+                        rec = r.trim().to_string();
+                    }
+                }
+            }
+            markdown = raw.lines().skip(1).collect::<Vec<_>>().join("\n").trim().to_string();
+        }
+    }
+
+    let conn = db.0.lock().map_err(|_| "数据库锁异常".to_string())?;
+    let now = now_str();
+    conn.execute(
+        "UPDATE interview_session SET status = 'FINISHED', current_stage = 'FINISHED', updated_at = ?1 WHERE id = ?2",
+        params![now, session_id],
+    )
+    .map_err(|e| e.to_string())?;
+
+    conn.execute(
+        "INSERT OR REPLACE INTO interview_report (session_id, overall_score, recommendation, dimension_scores_json, report_markdown, created_at)
+         VALUES (?1, ?2, ?3, '[]', ?4, ?5)",
+        params![session_id, score, rec, markdown, now],
+    )
+    .map_err(|e| e.to_string())?;
+
+    Ok(InterviewReportView {
+        session_id,
+        overall_score: score,
+        recommendation: rec,
+        report_markdown: markdown,
+        created_at: now,
+    })
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryItem {
+    pub session_id: i64,
+    pub interviewer_name: String,
+    pub interviewer_emoji: String,
+    pub candidate_name: String,
+    pub status: String,
+    pub current_stage: String,
+    pub round_count: i64,
+    pub overall_score: Option<i64>,
+    pub recommendation: Option<String>,
+    pub created_at: String,
+}
+
+#[tauri::command]
+pub fn list_interview_history(db: State<DbState>) -> Result<Vec<HistoryItem>, String> {
+    let conn = db.0.lock().map_err(|_| "数据库锁异常".to_string())?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT s.id, COALESCE(i.name, '已删除面试官'), COALESCE(i.avatar_emoji, '🤖'),
+                    s.candidate_name, s.status, s.current_stage, s.round_count,
+                    r.overall_score, r.recommendation, s.created_at
+             FROM interview_session s
+             LEFT JOIN interviewer i ON i.id = s.interviewer_id
+             LEFT JOIN interview_report r ON r.session_id = s.id
+             ORDER BY s.id DESC",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok(HistoryItem {
+                session_id: r.get(0)?,
+                interviewer_name: r.get(1)?,
+                interviewer_emoji: r.get(2)?,
+                candidate_name: r.get(3)?,
+                status: r.get(4)?,
+                current_stage: r.get(5)?,
+                round_count: r.get(6)?,
+                overall_score: r.get(7)?,
+                recommendation: r.get(8)?,
+                created_at: r.get(9)?,
+            })
+        })
+        .map_err(|e| e.to_string())?;
+    Ok(rows.flatten().collect())
+}
+
+#[tauri::command]
+pub fn get_interview_report(
+    db: State<DbState>,
+    session_id: i64,
+) -> Result<Option<InterviewReportView>, String> {
+    let conn = db.0.lock().map_err(|_| "数据库锁异常".to_string())?;
+    conn.query_row(
+        "SELECT session_id, overall_score, recommendation, report_markdown, created_at FROM interview_report WHERE session_id = ?1",
+        params![session_id],
+        |r| {
+            Ok(InterviewReportView {
+                session_id: r.get(0)?,
+                overall_score: r.get(1)?,
+                recommendation: r.get(2)?,
+                report_markdown: r.get(3)?,
+                created_at: r.get(4)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(|e| e.to_string())
+}
+
+// ============================================================
+// 5. 简历工坊（结构化编辑、AI STAR 生成、AI 诊断、版本快照）
+// ============================================================
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResumeVersionItem {
+    pub id: i64,
+    pub resume_id: i64,
+    pub version_no: i64,
+    pub version_tag: String,
+    pub source_type: String,
+    pub template_code: String,
+    pub theme_color: String,
+    pub change_summary: String,
+    pub content_json: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResumeSummary {
+    pub id: i64,
+    pub title: String,
+    pub target_role: String,
+    pub target_jd: String,
+    pub template_code: String,
+    pub theme_color: String,
+    pub current_version_id: Option<i64>,
+    pub current_version_no: i64,
+    pub updated_at: String,
+    pub versions: Vec<ResumeVersionItem>,
+}
+
+fn default_resume_content_json() -> String {
+    serde_json::json!({
+        "basicInfo": {
+            "name": "候选人姓名",
+            "title": "高级 Java 后端开发工程师",
+            "yearsOfExp": "5年经验",
+            "location": "上海",
+            "phone": "联系电话待填",
+            "email": "电子邮箱待填",
+            "website": "个人技术主页待填"
+        },
+        "summary": "5年高并发分布式后端架构经验，主导过千万级日活交易链路与缓存体系重构，擅长 Java 21、Spring Boot、MySQL 与 Redis 深度调优。",
+        "skillGroups": [
+            { "category": "后端核心", "items": ["Java 21", "Spring Boot 3", "MyBatis-Plus", "Netty", "JVM 调优"] },
+            { "category": "存储与中间件", "items": ["MySQL 8 / InnoDB", "Redis Cluster", "Kafka", "SQLite FTS5"] }
+        ],
+        "workExperiences": [
+            {
+                "company": "示例科技有限公司",
+                "role": "资深后端工程师",
+                "period": "2022.06 - 至今",
+                "highlights": [
+                    "主导核心订单与库存系统高并发改造，通过多级缓存与分段锁将峰值 QPS 从 3,500 提升至 18,000，P99 延迟下降 62%。",
+                    "建立 SQL 慢查询治理与索引规范，核心报表查询耗时由 4.2s 降至 180ms。"
+                ]
+            }
+        ],
+        "projectExperiences": [
+            {
+                "name": "高可用分布式交易与风控引擎",
+                "role": "核心负责人",
+                "period": "2023.03 - 2024.11",
+                "techStack": "Java 21 / Spring Boot / Redis / Kafka / MySQL",
+                "description": "面向千万级用户的实时交易路由与异步削峰平台。",
+                "highlights": [
+                    "设计本地缓存 + Redis + 布隆过滤器防击穿体系，大促期间缓存命中率稳定在 99.4%。",
+                    "基于 Redisson 看门狗与幂等状态机解决跨服务并发扣减一致性问题，零资损上线。"
+                ]
+            }
+        ],
+        "educations": [
+            { "school": "示例大学", "major": "计算机科学与技术", "degree": "本科", "period": "2017 - 2021", "honors": "校级一等奖学金" }
+        ],
+        "certifications": ["系统架构设计师（软考高级）"]
+    })
+    .to_string()
+}
+
+#[tauri::command]
+pub fn list_resumes(db: State<DbState>) -> Result<Vec<ResumeSummary>, String> {
+    let conn = db.0.lock().map_err(|_| "数据库锁异常".to_string())?;
+    let mut stmt = conn
+        .prepare("SELECT id, title, target_role, target_jd, template_code, theme_color, current_version_id, current_version_no, updated_at FROM resume_doc ORDER BY id DESC")
+        .map_err(|e| e.to_string())?;
+    let raw: Vec<(i64, String, String, String, String, String, Option<i64>, i64, String)> = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?,
+                r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?,
+            ))
+        })
+        .map_err(|e| e.to_string())?
+        .flatten()
+        .collect();
+
+    let mut out = Vec::new();
+    for r in raw {
+        let mut vstmt = conn
+            .prepare("SELECT id, resume_id, version_no, version_tag, source_type, template_code, theme_color, change_summary, content_json, created_at FROM resume_version WHERE resume_id = ?1 ORDER BY version_no DESC")
+            .map_err(|e| e.to_string())?;
+        let versions = vstmt
+            .query_map(params![r.0], |vr| {
+                Ok(ResumeVersionItem {
+                    id: vr.get(0)?,
+                    resume_id: vr.get(1)?,
+                    version_no: vr.get(2)?,
+                    version_tag: vr.get(3)?,
+                    source_type: vr.get(4)?,
+                    template_code: vr.get(5)?,
+                    theme_color: vr.get(6)?,
+                    change_summary: vr.get(7)?,
+                    content_json: vr.get(8)?,
+                    created_at: vr.get(9)?,
+                })
+            })
+            .map_err(|e| e.to_string())?
+            .flatten()
+            .collect();
+
+        out.push(ResumeSummary {
+            id: r.0,
+            title: r.1,
+            target_role: r.2,
+            target_jd: r.3,
+            template_code: r.4,
+            theme_color: r.5,
+            current_version_id: r.6,
+            current_version_no: r.7,
+            updated_at: r.8,
+            versions,
+        });
+    }
+    Ok(out)
+}
+
+#[tauri::command]
+pub fn create_resume(
+    db: State<DbState>,
+    title: String,
+    target_role: String,
+    content_json: Option<String>,
+    source_type: Option<String>,
+) -> Result<i64, String> {
+    let conn = db.0.lock().map_err(|_| "数据库锁异常".to_string())?;
+    let now = now_str();
+    let content = content_json.unwrap_or_else(default_resume_content_json);
+    let src = source_type.unwrap_or_else(|| "MANUAL_SAVE".to_string());
+
+    conn.execute(
+        "INSERT INTO resume_doc (title, target_role, target_jd, template_code, theme_color, current_version_no, created_at, updated_at)
+         VALUES (?1, ?2, '', 'modern-minimal', '#2563eb', 1, ?3, ?4)",
+        params![title.trim(), target_role.trim(), now, now],
+    )
+    .map_err(|e| e.to_string())?;
+    let rid = conn.last_insert_rowid();
+
+    conn.execute(
+        "INSERT INTO resume_version (resume_id, version_no, version_tag, source_type, template_code, theme_color, change_summary, content_json, created_at)
+         VALUES (?1, 1, '初始版本', ?2, 'modern-minimal', '#2563eb', '创建初始简历', ?3, ?4)",
+        params![rid, src, content, now],
+    )
+    .map_err(|e| e.to_string())?;
+    let vid = conn.last_insert_rowid();
+
+    conn.execute(
+        "UPDATE resume_doc SET current_version_id = ?1 WHERE id = ?2",
+        params![vid, rid],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(rid)
+}
+
+#[tauri::command]
+pub fn save_resume_version(
+    db: State<DbState>,
+    resume_id: i64,
+    title: String,
+    target_role: String,
+    target_jd: String,
+    template_code: String,
+    theme_color: String,
+    version_tag: String,
+    change_summary: String,
+    source_type: String,
+    content_json: String,
+    create_new_version: bool,
+) -> Result<i64, String> {
+    let conn = db.0.lock().map_err(|_| "数据库锁异常".to_string())?;
+    let now = now_str();
+    let (cur_vid, cur_vno): (Option<i64>, i64) = conn
+        .query_row(
+            "SELECT current_version_id, current_version_no FROM resume_doc WHERE id = ?1",
+            params![resume_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(|_| "简历不存在".to_string())?;
+
+    let (next_vid, next_vno) = if create_new_version || cur_vid.is_none() {
+        let vno = cur_vno + 1;
+        conn.execute(
+            "INSERT INTO resume_version (resume_id, version_no, version_tag, source_type, template_code, theme_color, change_summary, content_json, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                resume_id, vno, version_tag, source_type, template_code, theme_color,
+                change_summary, content_json, now
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        (conn.last_insert_rowid(), vno)
+    } else {
+        let vid = cur_vid.unwrap();
+        conn.execute(
+            "UPDATE resume_version SET template_code=?1, theme_color=?2, content_json=?3 WHERE id=?4",
+            params![template_code, theme_color, content_json, vid],
+        )
+        .map_err(|e| e.to_string())?;
+        (vid, cur_vno)
+    };
+
+    conn.execute(
+        "UPDATE resume_doc SET title=?1, target_role=?2, target_jd=?3, template_code=?4, theme_color=?5, current_version_id=?6, current_version_no=?7, updated_at=?8 WHERE id=?9",
+        params![
+            title, target_role, target_jd, template_code, theme_color, next_vid, next_vno, now, resume_id
+        ],
+    )
+    .map_err(|e| e.to_string())?;
+
+    Ok(next_vid)
+}
+
+#[tauri::command]
+pub fn rollback_resume_version(
+    db: State<DbState>,
+    resume_id: i64,
+    target_version_id: i64,
+) -> Result<i64, String> {
+    let conn = db.0.lock().map_err(|_| "数据库锁异常".to_string())?;
+    let now = now_str();
+    let (vno_old, tpl, color, content): (i64, String, String, String) = conn
+        .query_row(
+            "SELECT version_no, template_code, theme_color, content_json FROM resume_version WHERE id = ?1 AND resume_id = ?2",
+            params![target_version_id, resume_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .map_err(|_| "目标版本不存在".to_string())?;
+    let cur_vno: i64 = conn
+        .query_row(
+            "SELECT current_version_no FROM resume_doc WHERE id = ?1",
+            params![resume_id],
+            |r| r.get(0),
+        )
+        .unwrap_or(1);
+    let next_vno = cur_vno + 1;
+
+    conn.execute(
+        "INSERT INTO resume_version (resume_id, version_no, version_tag, source_type, template_code, theme_color, change_summary, content_json, created_at)
+         VALUES (?1, ?2, ?3, 'ROLLBACK', ?4, ?5, ?6, ?7, ?8)",
+        params![
+            resume_id,
+            next_vno,
+            format!("回滚自 v{vno_old}"),
+            tpl,
+            color,
+            format!("基于历史版本 v{vno_old} 无损回滚生成"),
+            content,
+            now
+        ],
+    )
+    .map_err(|e| e.to_string())?;
+    let next_vid = conn.last_insert_rowid();
+
+    conn.execute(
+        "UPDATE resume_doc SET template_code=?1, theme_color=?2, current_version_id=?3, current_version_no=?4, updated_at=?5 WHERE id=?6",
+        params![tpl, color, next_vid, next_vno, now, resume_id],
+    )
+    .map_err(|e| e.to_string())?;
+
+    Ok(next_vid)
+}
+
+#[tauri::command]
+pub fn delete_resume(db: State<DbState>, resume_id: i64) -> Result<(), String> {
+    let conn = db.0.lock().map_err(|_| "数据库锁异常".to_string())?;
+    conn.execute("DELETE FROM resume_doc WHERE id = ?1", params![resume_id])
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn extract_json_block(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if let Some(start) = trimmed.find("```json") {
+        let after = &trimmed[start + 7..];
+        if let Some(end) = after.find("```") {
+            return after[..end].trim();
+        }
+    }
+    if let Some(start) = trimmed.find('{') {
+        if let Some(end) = trimmed.rfind('}') {
+            if end > start {
+                return &trimmed[start..=end];
+            }
+        }
+    }
+    trimmed
+}
+
+#[tauri::command]
+pub async fn ai_generate_resume(
+    db: State<'_, DbState>,
+    crypto: State<'_, CryptoState>,
+    title: String,
+    target_role: String,
+    target_jd: String,
+    raw_background: String,
+) -> Result<i64, String> {
+    let provider = load_active_runtime_provider(&db, &crypto)?;
+    let prompt = format!(
+        "请根据候选人背景按 STAR 法则生成一份专业、量化成果突出的结构化简历，并严格只输出一个合法 JSON 对象（不要输出任何额外说明），结构如下：
+{{\"basicInfo\":{{\"name\":\"\",\"title\":\"\",\"yearsOfExp\":\"\",\"location\":\"\",\"phone\":\"\",\"email\":\"\",\"website\":\"\"}},\"summary\":\"\",\"skillGroups\":[{{\"category\":\"\",\"items\":[\"\"]}}],\"workExperiences\":[{{\"company\":\"\",\"role\":\"\",\"period\":\"\",\"highlights\":[\"\"]}}],\"projectExperiences\":[{{\"name\":\"\",\"role\":\"\",\"period\":\"\",\"techStack\":\"\",\"description\":\"\",\"highlights\":[\"\"]}}],\"educations\":[{{\"school\":\"\",\"major\":\"\",\"degree\":\"\",\"period\":\"\",\"honors\":\"\"}}],\"certifications\":[\"\"]}}
+
+目标岗位：{target_role}
+目标 JD：{target_jd}
+候选人背景草稿：{raw_background}"
+    );
+
+    let reply = ai_engine::chat_complete(
+        &provider,
+        &[
+            ChatMessage {
+                role: "system".to_string(),
+                content: "你是资深简历优化专家，只输出严格合法的 JSON。".to_string(),
+            },
+            ChatMessage {
+                role: "user".to_string(),
+                content: prompt,
+            },
+        ],
+        0.5,
+    )
+    .await?;
+
+    let json_str = extract_json_block(&reply);
+    let parsed: serde_json::Value = serde_json::from_str(json_str)
+        .map_err(|e| format!("AI 返回的简历 JSON 格式异常，请重试: {e}"))?;
+
+    let final_title = if title.trim().is_empty() {
+        format!("{}-AI生成版", target_role.trim())
+    } else {
+        title.trim().to_string()
+    };
+
+    create_resume(
+        db,
+        final_title,
+        target_role,
+        Some(parsed.to_string()),
+        Some("AI_GENERATE".to_string()),
+    )
+}
+
+#[tauri::command]
+pub async fn ai_optimize_resume(
+    db: State<'_, DbState>,
+    crypto: State<'_, CryptoState>,
+    target_role: String,
+    target_jd: String,
+    content_json: String,
+) -> Result<serde_json::Value, String> {
+    let provider = load_active_runtime_provider(&db, &crypto)?;
+    let prompt = format!(
+        "请对以下结构化简历结合目标岗位与 JD 进行深度 ATS 诊断，并给出 3-5 条具体的逐句 STAR 改写建议。严格只输出一个 JSON 对象：
+{{\"diagnosisScore\":82,\"summaryComment\":\"总体点评\",\"missingKeywords\":[\"关键词1\"],\"suggestions\":[{{\"id\":\"s1\",\"section\":\"工作经历\",\"label\":\"建议标题\",\"reason\":\"优化原因\",\"before\":\"原句\",\"after\":\"STAR 量化改写后的句子\"}}]}}
+
+目标岗位：{target_role}
+目标 JD：{target_jd}
+当前简历 JSON：{content_json}"
+    );
+
+    let reply = ai_engine::chat_complete(
+        &provider,
+        &[
+            ChatMessage {
+                role: "system".to_string(),
+                content: "你是资深大厂面试官与简历顾问，只输出严格合法的 JSON。".to_string(),
+            },
+            ChatMessage {
+                role: "user".to_string(),
+                content: prompt,
+            },
+        ],
+        0.4,
+    )
+    .await?;
+
+    let json_str = extract_json_block(&reply);
+    serde_json::from_str(json_str)
+        .map_err(|e| format!("AI 诊断结果 JSON 解析失败，请重试: {e}"))
+}
+
+#[tauri::command]
+pub fn read_local_text_file(path: String) -> Result<String, String> {
+    std::fs::read_to_string(&path).map_err(|e| format!("读取本地文件失败: {e}"))
+}
+
+#[tauri::command]
+pub fn save_text_file(path: String, content: String) -> Result<(), String> {
+    std::fs::write(&path, content).map_err(|e| format!("写入本地文件失败: {e}"))
+}

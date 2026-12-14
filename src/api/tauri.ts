@@ -1,0 +1,247 @@
+import { invoke } from '@tauri-apps/api/core';
+import { listen, type UnlistenFn } from '@tauri-apps/api/event';
+import { open, save } from '@tauri-apps/plugin-dialog';
+
+export interface LocalCliStatus {
+  id: string;
+  label: string;
+  providerType: string;
+  command: string;
+  installed: boolean;
+  resolvedPath: string;
+  version: string;
+  installHint: string;
+}
+
+export interface AiProviderView {
+  id: number;
+  name: string;
+  providerType: 'openai_api' | 'claude_code' | 'codex' | 'pi' | 'custom_cli';
+  baseUrl: string;
+  apiKeyMasked: string;
+  modelName: string;
+  cliCommand: string;
+  cliArgs: string;
+  workingDir: string;
+  timeoutSeconds: number;
+  active: boolean;
+  updatedAt: string;
+}
+
+export interface ProviderTestResult {
+  success: boolean;
+  elapsedMs: number;
+  reply: string;
+  message: string;
+}
+
+export interface InterviewerView {
+  id: number;
+  name: string;
+  roleTitle: string;
+  difficulty: string;
+  avatarEmoji: string;
+  systemPrompt: string;
+  dimensions: string[];
+  maxRounds: number;
+  ttsVoice: string;
+  ttsRate: string;
+  boundFolderIds: number[];
+  boundDocIds: number[];
+  resolvedDocCount: number;
+}
+
+export interface FolderItem {
+  id: number;
+  parentId: number;
+  name: string;
+  fullPath: string;
+}
+
+export interface DocItem {
+  id: number;
+  folderId: number;
+  fileName: string;
+  relativePath: string;
+  fileType: string;
+  fileSize: number;
+  chunkCount: number;
+  createdAt: string;
+}
+
+export interface RagHit {
+  chunkId: number;
+  docId: number;
+  headingPath: string;
+  content: string;
+  score: number;
+}
+
+export interface MessageView {
+  id: number;
+  role: 'USER' | 'ASSISTANT';
+  stage: string;
+  content: string;
+  citations: RagHit[];
+  createdAt: string;
+}
+
+export interface InterviewSessionDetail {
+  sessionId: number;
+  interviewer: InterviewerView;
+  candidateName: string;
+  resumeText: string;
+  currentStage: string;
+  roundCount: number;
+  status: string;
+  messages: MessageView[];
+}
+
+export interface InterviewReportView {
+  sessionId: number;
+  overallScore: number;
+  recommendation: string;
+  reportMarkdown: string;
+  createdAt: string;
+}
+
+export interface HistoryItem {
+  sessionId: number;
+  interviewerName: string;
+  interviewerEmoji: string;
+  candidateName: string;
+  status: string;
+  currentStage: string;
+  roundCount: number;
+  overallScore: number | null;
+  recommendation: string | null;
+  createdAt: string;
+}
+
+export interface ResumeVersionItem {
+  id: number;
+  resumeId: number;
+  versionNo: number;
+  versionTag: string;
+  sourceType: string;
+  templateCode: string;
+  themeColor: string;
+  changeSummary: string;
+  contentJson: string;
+  createdAt: string;
+}
+
+export interface ResumeSummary {
+  id: number;
+  title: string;
+  targetRole: string;
+  targetJd: string;
+  templateCode: string;
+  themeColor: string;
+  currentVersionId: number | null;
+  currentVersionNo: number;
+  updatedAt: string;
+  versions: ResumeVersionItem[];
+}
+
+export const tauriApi = {
+  // AI Providers & Local CLIs
+  detectLocalClis: () => invoke<LocalCliStatus[]>('detect_local_ai_clis'),
+  listAiProviders: () => invoke<AiProviderView[]>('list_ai_providers'),
+  saveAiProvider: (req: Record<string, unknown>) => invoke<AiProviderView>('save_ai_provider', { req }),
+  activateAiProvider: (id: number) => invoke<void>('activate_ai_provider', { id }),
+  deleteAiProvider: (id: number) => invoke<void>('delete_ai_provider', { id }),
+  testAiProvider: (req: Record<string, unknown>) => invoke<ProviderTestResult>('test_ai_provider', { req }),
+
+  // Interviewers
+  listInterviewers: () => invoke<InterviewerView[]>('list_interviewers'),
+  saveInterviewer: (req: Record<string, unknown>) => invoke<number>('save_interviewer', { req }),
+  deleteInterviewer: (id: number) => invoke<void>('delete_interviewer', { id }),
+
+  // Knowledge Base
+  getKnowledgeOverview: () => invoke<{ folders: FolderItem[]; docs: DocItem[] }>('get_knowledge_overview'),
+  createKnowledgeFolder: (parentId: number, name: string) =>
+    invoke<number>('create_knowledge_folder', { parentId, name }),
+  deleteKnowledgeFolder: (folderId: number) => invoke<void>('delete_knowledge_folder', { folderId }),
+  importKnowledgeFiles: (folderId: number, paths: string[]) =>
+    invoke<number>('import_knowledge_files', { folderId, paths }),
+  deleteKnowledgeDoc: (docId: number) => invoke<void>('delete_knowledge_doc', { docId }),
+  getDocChunks: (docId: number) =>
+    invoke<Array<{ id: number; chunkIndex: number; headingPath: string; content: string }>>('get_doc_chunks', {
+      docId,
+    }),
+  searchKnowledgeRag: (query: string, folderId?: number, topK = 5) =>
+    invoke<RagHit[]>('search_knowledge_rag', { query, folderId: folderId || null, topK }),
+
+  // Interview Room & History
+  startInterview: (interviewerId: number, candidateName: string, resumeText: string) =>
+    invoke<number>('start_interview', { interviewerId, candidateName, resumeText }),
+  getInterviewSession: (sessionId: number) => invoke<InterviewSessionDetail>('get_interview_session', { sessionId }),
+  sendInterviewMessage: (sessionId: number, userContent: string) =>
+    invoke<{ reply: string; stage: string; roundCount: number; finished: boolean; citations: RagHit[] }>(
+      'send_interview_message',
+      { sessionId, userContent },
+    ),
+  finishInterview: (sessionId: number) => invoke<InterviewReportView>('finish_interview', { sessionId }),
+  listInterviewHistory: () => invoke<HistoryItem[]>('list_interview_history'),
+  getInterviewReport: (sessionId: number) => invoke<InterviewReportView | null>('get_interview_report', { sessionId }),
+  onInterviewStream: (cb: (payload: { sessionId: number; delta: string }) => void): Promise<UnlistenFn> =>
+    listen<{ sessionId: number; delta: string }>('interview-stream', (ev) => cb(ev.payload)),
+
+  // Resume Studio
+  listResumes: () => invoke<ResumeSummary[]>('list_resumes'),
+  createResume: (title: string, targetRole: string, contentJson?: string, sourceType?: string) =>
+    invoke<number>('create_resume', {
+      title,
+      targetRole,
+      contentJson: contentJson ?? null,
+      sourceType: sourceType ?? null,
+    }),
+  saveResumeVersion: (params: {
+    resumeId: number;
+    title: string;
+    targetRole: string;
+    targetJd: string;
+    templateCode: string;
+    themeColor: string;
+    versionTag: string;
+    changeSummary: string;
+    sourceType: string;
+    contentJson: string;
+    createNewVersion: boolean;
+  }) => invoke<number>('save_resume_version', params),
+  rollbackResumeVersion: (resumeId: number, targetVersionId: number) =>
+    invoke<number>('rollback_resume_version', { resumeId, targetVersionId }),
+  deleteResume: (resumeId: number) => invoke<void>('delete_resume', { resumeId }),
+  aiGenerateResume: (title: string, targetRole: string, targetJd: string, rawBackground: string) =>
+    invoke<number>('ai_generate_resume', { title, targetRole, targetJd, rawBackground }),
+  aiOptimizeResume: (targetRole: string, targetJd: string, contentJson: string) =>
+    invoke<{
+      diagnosisScore: number;
+      summaryComment: string;
+      missingKeywords: string[];
+      suggestions: Array<{
+        id: string;
+        section: string;
+        label: string;
+        reason: string;
+        before: string;
+        after: string;
+      }>;
+    }>('ai_optimize_resume', { targetRole, targetJd, contentJson }),
+
+  // Native Desktop File Dialogs
+  pickFiles: async (multiple: boolean, extensions: string[]): Promise<string[]> => {
+    const selected = await open({
+      multiple,
+      filters: [{ name: '支持的文件', extensions }],
+    });
+    if (!selected) return [];
+    return Array.isArray(selected) ? selected : [selected];
+  },
+  pickSavePath: async (defaultPath: string, extension: string): Promise<string | null> => {
+    return save({ defaultPath, filters: [{ name: extension.toUpperCase(), extensions: [extension] }] });
+  },
+  readLocalTextFile: (path: string) => invoke<string>('read_local_text_file', { path }),
+  saveTextFile: (path: string, content: string) => invoke<void>('save_text_file', { path, content }),
+};

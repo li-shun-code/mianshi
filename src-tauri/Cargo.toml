@@ -1,0 +1,31 @@
+[package]
+name = "zhimian-ai-desktop"
+version = "1.0.0"
+description = "智面 AI 纯客户端桌面版（AI 面试官 & 简历工坊，支持自定义加密大模型与 Claude Code / Codex / Pi 本地 AI）"
+authors = ["Zhimian AI"]
+edition = "2021"
+
+[lib]
+name = "zhimian_ai_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+tauri-plugin-fs = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+rusqlite = { version = "0.32", features = ["bundled", "modern_sqlite"] }
+aes-gcm = "0.10"
+rand = "0.8"
+base64 = "0.22"
+sha2 = "0.10"
+chrono = { version = "0.4", features = ["serde"] }
+zip = "2"
+futures-util = "0.3"
+dirs = "5"
