@@ -1,9 +1,10 @@
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -314,7 +315,375 @@ fn format_messages_as_prompt(messages: &[ChatMessage]) -> String {
 }
 
 fn parse_extra_args(raw: &str) -> Vec<String> {
-    raw.split_whitespace().map(|s| s.to_string()).collect()
+    let mut args = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut in_token = false;
+
+    for ch in raw.chars() {
+        if let Some(q) = quote {
+            if ch == q {
+                quote = None;
+            } else {
+                cur.push(ch);
+            }
+        } else if ch == '"' || ch == '\'' {
+            quote = Some(ch);
+            in_token = true;
+        } else if ch.is_whitespace() {
+            if in_token {
+                args.push(std::mem::take(&mut cur));
+                in_token = false;
+            }
+        } else {
+            cur.push(ch);
+            in_token = true;
+        }
+    }
+    if in_token {
+        args.push(cur);
+    }
+    args
+}
+
+fn has_cli_flag(args: &[String], flag: &str) -> bool {
+    let eq_prefix = format!("{flag}=");
+    args.iter().any(|a| a == flag || a.starts_with(&eq_prefix))
+}
+
+fn cli_flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+    let eq_prefix = format!("{flag}=");
+    for (idx, a) in args.iter().enumerate() {
+        if let Some(val) = a.strip_prefix(&eq_prefix) {
+            return Some(val);
+        }
+        if a == flag {
+            return args.get(idx + 1).map(|s| s.as_str());
+        }
+    }
+    None
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CliStreamMode {
+    ClaudeStreamJson,
+    CodexJsonl,
+    RawText,
+}
+
+#[derive(Default)]
+struct ClaudeStreamState {
+    saw_partial: bool,
+    error_message: Option<String>,
+}
+
+impl ClaudeStreamState {
+    fn handle_line<F>(&mut self, line: &str, full: &mut String, on_delta: &mut F)
+    where
+        F: FnMut(&str),
+    {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let Ok(ev) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+            return;
+        };
+        let etype = ev.get("type").and_then(|v| v.as_str()).unwrap_or("");
+
+        match etype {
+            "stream_event" => {
+                let inner_type = ev
+                    .pointer("/event/type")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if inner_type == "message_start" {
+                    self.saw_partial = false;
+                } else if inner_type == "content_block_delta"
+                    && ev.pointer("/event/delta/type").and_then(|v| v.as_str())
+                        == Some("text_delta")
+                {
+                    if let Some(text) = ev.pointer("/event/delta/text").and_then(|v| v.as_str()) {
+                        if !text.is_empty() {
+                            self.saw_partial = true;
+                            full.push_str(text);
+                            on_delta(text);
+                        }
+                    }
+                }
+            }
+            "assistant" => {
+                if !self.saw_partial {
+                    if let Some(blocks) = ev.pointer("/message/content").and_then(|v| v.as_array())
+                    {
+                        for b in blocks {
+                            if b.get("type").and_then(|v| v.as_str()) == Some("text") {
+                                if let Some(text) = b.get("text").and_then(|v| v.as_str()) {
+                                    if !text.is_empty() {
+                                        full.push_str(text);
+                                        on_delta(text);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            "result" => {
+                let is_err = ev
+                    .get("is_error")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if is_err {
+                    let msg = ev
+                        .get("result")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string())
+                        .or_else(|| {
+                            ev.get("errors").and_then(|v| v.as_array()).map(|arr| {
+                                arr.iter()
+                                    .filter_map(|x| x.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join("; ")
+                            })
+                        })
+                        .unwrap_or_else(|| "Claude Code 执行返回错误".to_string());
+                    self.error_message = Some(msg);
+                } else if full.is_empty() {
+                    if let Some(res_text) = ev.get("result").and_then(|v| v.as_str()) {
+                        if !res_text.is_empty() {
+                            full.push_str(res_text);
+                            on_delta(res_text);
+                        }
+                    }
+                }
+            }
+            "error" => {
+                let msg = ev
+                    .pointer("/error/message")
+                    .or_else(|| ev.get("message"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Claude Code 流式输出错误");
+                self.error_message = Some(msg.to_string());
+            }
+            _ => {}
+        }
+    }
+}
+
+#[derive(Default)]
+struct CodexStreamState {
+    emitted_len_by_item: HashMap<String, usize>,
+    error_message: Option<String>,
+}
+
+impl CodexStreamState {
+    fn extract_item_text(item: &serde_json::Value) -> Option<String> {
+        if let Some(t) = item.get("text").and_then(|v| v.as_str()) {
+            return Some(t.to_string());
+        }
+        if let Some(arr) = item.get("content").and_then(|v| v.as_array()) {
+            let mut joined = String::new();
+            for part in arr {
+                let ptype = part.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                if matches!(ptype, "output_text" | "text" | "") {
+                    if let Some(t) = part.get("text").and_then(|v| v.as_str()) {
+                        joined.push_str(t);
+                    }
+                }
+            }
+            if !joined.is_empty() {
+                return Some(joined);
+            }
+        }
+        None
+    }
+
+    fn handle_line<F>(&mut self, line: &str, full: &mut String, on_delta: &mut F)
+    where
+        F: FnMut(&str),
+    {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let Ok(ev) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+            return;
+        };
+        let etype = ev.get("type").and_then(|v| v.as_str()).unwrap_or("");
+
+        match etype {
+            "item.updated" | "item.completed" => {
+                let Some(item) = ev.get("item") else {
+                    return;
+                };
+                let item_type = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                if !matches!(item_type, "agent_message" | "message") {
+                    return;
+                }
+                let item_id = item
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("default")
+                    .to_string();
+                let Some(text) = Self::extract_item_text(item) else {
+                    return;
+                };
+
+                let prev = self.emitted_len_by_item.get(&item_id).copied().unwrap_or(0);
+                if text.len() > prev {
+                    let mut start = prev;
+                    while start > 0 && !text.is_char_boundary(start) {
+                        start -= 1;
+                    }
+                    let delta = &text[start..];
+                    if !delta.is_empty() {
+                        full.push_str(delta);
+                        on_delta(delta);
+                    }
+                    self.emitted_len_by_item.insert(item_id, text.len());
+                }
+            }
+            "item.agent_message.delta" | "agent_message_delta" | "message.delta" => {
+                if let Some(delta) = ev
+                    .get("delta")
+                    .or_else(|| ev.pointer("/item/delta"))
+                    .and_then(|v| v.as_str())
+                {
+                    if !delta.is_empty() {
+                        let item_id = ev
+                            .get("item_id")
+                            .or_else(|| ev.pointer("/item/id"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("default")
+                            .to_string();
+                        let prev = self.emitted_len_by_item.get(&item_id).copied().unwrap_or(0);
+                        self.emitted_len_by_item
+                            .insert(item_id, prev + delta.len());
+                        full.push_str(delta);
+                        on_delta(delta);
+                    }
+                }
+            }
+            "error" => {
+                let msg = ev
+                    .get("message")
+                    .or_else(|| ev.pointer("/error/message"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Codex CLI 返回错误");
+                self.error_message = Some(msg.to_string());
+            }
+            "turn.failed" => {
+                let msg = ev
+                    .pointer("/error/message")
+                    .or_else(|| ev.get("message"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Codex 执行失败");
+                self.error_message = Some(msg.to_string());
+            }
+            _ => {}
+        }
+    }
+}
+
+#[derive(Default)]
+struct RawUtf8StreamState {
+    pending: Vec<u8>,
+}
+
+impl RawUtf8StreamState {
+    fn push_bytes<F>(&mut self, chunk: &[u8], full: &mut String, on_delta: &mut F)
+    where
+        F: FnMut(&str),
+    {
+        if chunk.is_empty() {
+            return;
+        }
+        self.pending.extend_from_slice(chunk);
+
+        loop {
+            match std::str::from_utf8(&self.pending) {
+                Ok(valid) => {
+                    if !valid.is_empty() {
+                        full.push_str(valid);
+                        on_delta(valid);
+                    }
+                    self.pending.clear();
+                    break;
+                }
+                Err(e) => {
+                    let valid_up_to = e.valid_up_to();
+                    if valid_up_to > 0 {
+                        let valid = std::str::from_utf8(&self.pending[..valid_up_to])
+                            .unwrap_or_default()
+                            .to_string();
+                        if !valid.is_empty() {
+                            full.push_str(&valid);
+                            on_delta(&valid);
+                        }
+                        self.pending.drain(..valid_up_to);
+                    }
+                    if let Some(err_len) = e.error_len() {
+                        // 无效字节序列：用 U+FFFD 替换并继续推进，防止死循环
+                        let lossy = String::from_utf8_lossy(&self.pending[..err_len]).to_string();
+                        full.push_str(&lossy);
+                        on_delta(&lossy);
+                        self.pending.drain(..err_len);
+                    } else {
+                        // 末尾多字节 UTF-8 被截断，等待下一批字节
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    fn flush_remaining<F>(&mut self, full: &mut String, on_delta: &mut F)
+    where
+        F: FnMut(&str),
+    {
+        if !self.pending.is_empty() {
+            let lossy = String::from_utf8_lossy(&self.pending).to_string();
+            if !lossy.is_empty() {
+                full.push_str(&lossy);
+                on_delta(&lossy);
+            }
+            self.pending.clear();
+        }
+    }
+}
+
+fn process_openai_sse_line<F>(line: &str, full: &mut String, on_delta: &mut F)
+where
+    F: FnMut(&str),
+{
+    let trimmed = line.trim();
+    if trimmed.is_empty() || !trimmed.starts_with("data:") {
+        return;
+    }
+    let data = trimmed[5..].trim();
+    if data == "[DONE]" {
+        return;
+    }
+    if let Ok(json) = serde_json::from_str::<serde_json::Value>(data) {
+        let piece = json
+            .pointer("/choices/0/delta/content")
+            .and_then(|v| v.as_str())
+            .or_else(|| {
+                if full.is_empty() {
+                    json.pointer("/choices/0/message/content")
+                        .and_then(|v| v.as_str())
+                } else {
+                    None
+                }
+            });
+        if let Some(piece) = piece {
+            if !piece.is_empty() {
+                full.push_str(piece);
+                on_delta(piece);
+            }
+        }
+    }
 }
 
 pub async fn chat_complete(
@@ -409,27 +778,13 @@ where
         line_buf.push_str(&text);
 
         while let Some(pos) = line_buf.find('\n') {
-            let line = line_buf[..pos].trim().to_string();
+            let line = line_buf[..pos].to_string();
             line_buf.drain(..=pos);
-            if line.is_empty() || !line.starts_with("data:") {
-                continue;
-            }
-            let data = line[5..].trim();
-            if data == "[DONE]" {
-                continue;
-            }
-            if let Ok(json) = serde_json::from_str::<serde_json::Value>(data) {
-                if let Some(piece) = json
-                    .pointer("/choices/0/delta/content")
-                    .and_then(|v| v.as_str())
-                {
-                    if !piece.is_empty() {
-                        full.push_str(piece);
-                        on_delta(piece);
-                    }
-                }
-            }
+            process_openai_sse_line(&line, &mut full, on_delta);
         }
+    }
+    if !line_buf.trim().is_empty() {
+        process_openai_sse_line(&line_buf, &mut full, on_delta);
     }
 
     Ok(full)
@@ -466,36 +821,70 @@ where
 
     let mut args: Vec<String> = Vec::new();
     let mut use_stdin = true;
+    let stream_mode: CliStreamMode;
 
     match provider.provider_type.as_str() {
         "claude_code" => {
-            // claude -p --output-format text [--model ...] (reads prompt from stdin cleanly across macOS & Windows)
-            args.push("-p".to_string());
-            args.push("--output-format".to_string());
-            args.push("text".to_string());
-            if !model.is_empty() {
+            // 默认启用 stream-json + --verbose + --include-partial-messages 实现毫秒级逐 token 真流式输出
+            if !has_cli_flag(&extra, "-p") && !has_cli_flag(&extra, "--print") {
+                args.push("-p".to_string());
+            }
+            if let Some(fmt) = cli_flag_value(&extra, "--output-format") {
+                stream_mode = if fmt == "stream-json" {
+                    CliStreamMode::ClaudeStreamJson
+                } else {
+                    CliStreamMode::RawText
+                };
+            } else {
+                args.push("--output-format".to_string());
+                args.push("stream-json".to_string());
+                if !has_cli_flag(&extra, "--verbose") {
+                    args.push("--verbose".to_string());
+                }
+                if !has_cli_flag(&extra, "--include-partial-messages") {
+                    args.push("--include-partial-messages".to_string());
+                }
+                stream_mode = CliStreamMode::ClaudeStreamJson;
+            }
+            if !has_cli_flag(&extra, "--tools")
+                && !has_cli_flag(&extra, "--allowedTools")
+                && !has_cli_flag(&extra, "--allowed-tools")
+                && !has_cli_flag(&extra, "--permission-mode")
+            {
+                // 纯对话模式关闭本地工具调用，防止扫描启动目录导致首字阻塞
+                args.push("--tools".to_string());
+                args.push(String::new());
+            }
+            if !model.is_empty() && !has_cli_flag(&extra, "--model") {
                 args.push("--model".to_string());
                 args.push(model.to_string());
             }
             args.extend(extra);
         }
         "codex" => {
-            // codex exec --skip-git-repo-check [-m model] - (桌面端非 Git 目录免报 trusted directory 错误)
+            // codex exec --json --skip-git-repo-check [-m model] - (JSONL 流式事件输出)
             args.push("exec".to_string());
-            if !extra.iter().any(|a| a == "--skip-git-repo-check") {
+            if !has_cli_flag(&extra, "--skip-git-repo-check") {
                 args.push("--skip-git-repo-check".to_string());
             }
-            if !model.is_empty() {
+            if !has_cli_flag(&extra, "--json") && !has_cli_flag(&extra, "--experimental-json") {
+                args.push("--json".to_string());
+            }
+            if !model.is_empty()
+                && !has_cli_flag(&extra, "-m")
+                && !has_cli_flag(&extra, "--model")
+            {
                 args.push("-m".to_string());
                 args.push(model.to_string());
             }
             args.extend(extra);
             args.push("-".to_string());
+            stream_mode = CliStreamMode::CodexJsonl;
         }
         "pi" => {
             // pi -p [--model model] [extra...] (Windows 统一走 stdin，避免 .cmd 参数被换行/特殊字符截断)
             args.push("-p".to_string());
-            if !model.is_empty() {
+            if !model.is_empty() && !has_cli_flag(&extra, "--model") {
                 args.push("--model".to_string());
                 args.push(model.to_string());
             }
@@ -505,6 +894,7 @@ where
                 args.push(prompt.clone());
                 use_stdin = false;
             }
+            stream_mode = CliStreamMode::RawText;
         }
         _ => {
             // custom_cli: supports {prompt} placeholder in cli_args, otherwise pipes via stdin
@@ -518,6 +908,7 @@ where
                 }
             }
             use_stdin = !substituted;
+            stream_mode = CliStreamMode::RawText;
         }
     }
 
@@ -564,23 +955,49 @@ where
     });
 
     let mut full = String::new();
-    let mut reader = BufReader::new(stdout).lines();
     let timeout_dur = Duration::from_secs(provider.timeout_seconds.max(30));
+    let mut claude_state = ClaudeStreamState::default();
+    let mut codex_state = CodexStreamState::default();
+    let mut raw_state = RawUtf8StreamState::default();
 
     let read_result = tokio::time::timeout(timeout_dur, async {
-        while let Ok(Some(line)) = reader.next_line().await {
-            if !full.is_empty() {
-                full.push('\n');
-                on_delta("\n");
+        match stream_mode {
+            CliStreamMode::ClaudeStreamJson | CliStreamMode::CodexJsonl => {
+                let mut reader = BufReader::new(stdout).lines();
+                while let Ok(Some(line)) = reader.next_line().await {
+                    if stream_mode == CliStreamMode::ClaudeStreamJson {
+                        claude_state.handle_line(&line, &mut full, on_delta);
+                    } else {
+                        codex_state.handle_line(&line, &mut full, on_delta);
+                    }
+                }
             }
-            full.push_str(&line);
-            on_delta(&line);
+            CliStreamMode::RawText => {
+                let mut reader = stdout;
+                let mut buf = [0u8; 1024];
+                loop {
+                    match reader.read(&mut buf).await {
+                        Ok(0) => break,
+                        Ok(n) => raw_state.push_bytes(&buf[..n], &mut full, on_delta),
+                        Err(_) => break,
+                    }
+                }
+                raw_state.flush_remaining(&mut full, on_delta);
+            }
         }
         child.wait().await
     })
     .await;
 
-    let err_output = stderr_task.await.unwrap_or_default();
+    let err_output = tokio::time::timeout(Duration::from_millis(500), stderr_task)
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+        .unwrap_or_default();
+
+    let structured_error = claude_state
+        .error_message
+        .or(codex_state.error_message);
 
     match read_result {
         Err(_) => {
@@ -589,9 +1006,15 @@ where
         }
         Ok(Err(e)) => Err(format!("等待本地 AI 进程失败: {e}")),
         Ok(Ok(status)) => {
-            if !status.success() && full.trim().is_empty() {
-                let snippet: String = err_output.trim().chars().take(320).collect();
-                return Err(format!("本地 AI 返回退出码 {status}: {snippet}"));
+            if full.trim().is_empty() {
+                if let Some(err_msg) = structured_error {
+                    let snippet: String = err_msg.trim().chars().take(360).collect();
+                    return Err(format!("本地 AI 返回错误: {snippet}"));
+                }
+                if !status.success() {
+                    let snippet: String = err_output.trim().chars().take(360).collect();
+                    return Err(format!("本地 AI 返回退出码 {status}: {snippet}"));
+                }
             }
             Ok(full.trim().to_string())
         }
@@ -620,5 +1043,80 @@ pub async fn test_provider(provider: &RuntimeProvider) -> ProviderTestResult {
             reply: String::new(),
             message: format!("连接失败：{err}"),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_extra_args_with_quotes() {
+        let parsed = parse_extra_args(r#"--tools "" --permission-mode "bypassPermissions" -m sonnet"#);
+        assert_eq!(
+            parsed,
+            vec!["--tools", "", "--permission-mode", "bypassPermissions", "-m", "sonnet"]
+        );
+    }
+
+    #[test]
+    fn test_claude_stream_json_incremental_and_no_duplicate() {
+        let lines = [
+            r#"{"type":"stream_event","event":{"type":"message_start","message":{"id":"m1"}}}"#,
+            r#"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"你好"}}}"#,
+            r#"{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"，面试官"}}}"#,
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"你好，面试官"}]}}"#,
+            r#"{"type":"result","is_error":false,"result":"你好，面试官"}"#,
+        ];
+
+        let mut state = ClaudeStreamState::default();
+        let mut full = String::new();
+        let mut deltas = Vec::new();
+        for l in lines {
+            state.handle_line(l, &mut full, &mut |d| deltas.push(d.to_string()));
+        }
+
+        assert_eq!(deltas, vec!["你好", "，面试官"]);
+        assert_eq!(full, "你好，面试官");
+        assert!(state.error_message.is_none());
+    }
+
+    #[test]
+    fn test_codex_jsonl_incremental_dedup_and_filters_reasoning() {
+        let lines = [
+            r#"{"type":"thread.started","thread_id":"t1"}"#,
+            r#"{"type":"item.completed","item":{"id":"item_0","type":"reasoning","text":"internal thinking"}}"#,
+            r#"{"type":"item.updated","item":{"id":"item_1","type":"agent_message","text":"第一句"}}"#,
+            r#"{"type":"item.updated","item":{"id":"item_1","type":"agent_message","text":"第一句，第二句"}}"#,
+            r#"{"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"第一句，第二句。"}}"#,
+        ];
+
+        let mut state = CodexStreamState::default();
+        let mut full = String::new();
+        let mut deltas = Vec::new();
+        for l in lines {
+            state.handle_line(l, &mut full, &mut |d| deltas.push(d.to_string()));
+        }
+
+        assert_eq!(deltas, vec!["第一句", "，第二句", "。"]);
+        assert_eq!(full, "第一句，第二句。");
+    }
+
+    #[test]
+    fn test_raw_utf8_stream_splits_multibyte_chars_cleanly() {
+        let text = "中文流式输出ABC";
+        let bytes = text.as_bytes();
+        let mut state = RawUtf8StreamState::default();
+        let mut full = String::new();
+        let mut chunks = Vec::new();
+
+        // 故意在多字节 UTF-8 中间切分
+        state.push_bytes(&bytes[..2], &mut full, &mut |d| chunks.push(d.to_string()));
+        state.push_bytes(&bytes[2..7], &mut full, &mut |d| chunks.push(d.to_string()));
+        state.push_bytes(&bytes[7..], &mut full, &mut |d| chunks.push(d.to_string()));
+        state.flush_remaining(&mut full, &mut |d| chunks.push(d.to_string()));
+
+        assert_eq!(full, text);
+        assert!(chunks.len() >= 2);
     }
 }

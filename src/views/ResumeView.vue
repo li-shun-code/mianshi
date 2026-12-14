@@ -1,11 +1,12 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
 import {
   ChatDotRound,
   Check,
   Clock,
   CollectionTag,
+  Cpu,
   Delete,
   Document,
   DocumentAdd,
@@ -43,8 +44,19 @@ interface CoPilotMessage {
 
 const resumes = ref<ResumeSummary[]>([]);
 const activeResumeId = ref<number | null>(null);
-const activeTab = ref<'chat' | 'edit' | 'scan' | 'optimize' | 'versions'>('chat');
-const previewScale = ref(0.82);
+const activeTab = ref<'chat' | 'scan' | 'edit' | 'optimize' | 'versions'>('chat');
+const previewScaleMode = ref<'fit' | number>('fit');
+const previewCanvasRef = ref<HTMLElement | null>(null);
+const previewCanvasWidth = ref(680);
+let canvasObserver: ResizeObserver | null = null;
+
+const actualPreviewScale = computed(() => {
+  if (typeof previewScaleMode.value === 'number') {
+    return previewScaleMode.value;
+  }
+  const available = Math.max(360, previewCanvasWidth.value - 36);
+  return Number(Math.min(0.95, Math.max(0.54, available / 794)).toFixed(3));
+});
 
 const doc = ref({
   title: '',
@@ -75,7 +87,7 @@ const chatMessages = ref<CoPilotMessage[]>([
   {
     role: 'assistant',
     content:
-      '你好！我是你的简历实时打磨顾问。你可以直接告诉我你想改哪一段、补充什么经历，或者点击上方「扫描本机项目」把你的真实代码仓库直接提炼成高分 STAR 项目经历。',
+      '你好！我是你的简历实时打磨顾问。你可以直接告诉我你想改哪一段、补充什么经历，或者点击上方「扫描本机项目」深入分析整个代码仓库并提炼高分 STAR 项目经历。',
   },
 ]);
 const chatInput = ref('');
@@ -83,15 +95,35 @@ const chatSending = ref(false);
 const chatStreaming = ref('');
 const chatScrollRef = ref<HTMLElement | null>(null);
 let unlistenResumeChat: UnlistenFn | null = null;
+let unlistenProjectAnalysis: UnlistenFn | null = null;
+let unlistenResumeGenerate: UnlistenFn | null = null;
 
-// 本机项目扫描状态
+const streamingView = computed(() => {
+  const raw = chatStreaming.value;
+  if (!raw) return { text: '', generatingJson: false };
+  const jsonIdx = raw.indexOf('```resume_json');
+  if (jsonIdx !== -1) {
+    return {
+      text: raw.slice(0, jsonIdx).trim(),
+      generatingJson: true,
+    };
+  }
+  return { text: raw, generatingJson: false };
+});
+
+// 本机项目扫描与深度分析状态
 const scanningProject = ref(false);
 const scannedProject = ref<ProjectScanSummary | null>(null);
+const selectedCorePaths = ref<string[]>([]);
 const attachProjectToChat = ref(true);
+const analyzingProject = ref(false);
+const projectAnalysisStream = ref('');
+const projectArchitectureReport = ref('');
 
 // AI 从零生成弹窗
 const genDialogVisible = ref(false);
 const generating = ref(false);
+const genStreamingCount = ref(0);
 const genForm = ref({ title: '', targetRole: '', targetJd: '', rawBackground: '' });
 
 // AI 诊断状态
@@ -198,19 +230,118 @@ async function saveDraft(createNewVersion = false) {
   ElMessage.success(createNewVersion ? '已生成全新不可变版本快照' : '草稿已保存');
 }
 
+const effectiveProjectContext = computed(() => {
+  const proj = scannedProject.value;
+  if (!proj) return '';
+
+  const allPaths = proj.coreFiles.map((f) => f.relativePath);
+  const selectedSet = new Set(selectedCorePaths.value);
+  const isAllSelected =
+    allPaths.length > 0 &&
+    allPaths.length === selectedSet.size &&
+    allPaths.every((p) => selectedSet.has(p));
+
+  let baseCtx = '';
+  if (isAllSelected || proj.coreFiles.length === 0) {
+    baseCtx = proj.promptContext;
+  } else {
+    const lines: string[] = [
+      `## 全项目代码级扫描报告：${proj.projectName}`,
+      `- 项目路径：${proj.rootPath}`,
+      `- 工程规模：${proj.fileCount} 个文件，约 ${proj.totalLines} 行源码/配置，${proj.modules.length} 个功能模块`,
+      proj.techStack.length ? `- 全栈技术栈：${proj.techStack.join(' / ')}` : '',
+      proj.languages.length
+        ? `- 语言分布：${proj.languages.map((l) => `${l.language}(${l.count}文件/${l.lines}行)`).join(', ')}`
+        : '',
+      '',
+      '### 模块架构拆解',
+      ...proj.modules.slice(0, 18).map(
+        (m) => `- \`${m.path}\` [${m.role}]: ${m.fileCount} 个文件, ${m.lineCount} 行, 主语言 ${m.primaryLanguage}`,
+      ),
+      '',
+      proj.directoryTree ? `### 深层目录结构\n\`\`\`\n${proj.directoryTree.slice(0, 2400)}\n\`\`\`` : '',
+      proj.apiEndpoints.length
+        ? `### 识别到的接口 / 命令 / 路由能力\n${proj.apiEndpoints.slice(0, 35).map((e) => `- ${e}`).join('\n')}`
+        : '',
+      proj.dataModels.length
+        ? `### 识别到的数据模型与存储表结构\n${proj.dataModels.slice(0, 25).map((d) => `- ${d}`).join('\n')}`
+        : '',
+      proj.gitCommits.length
+        ? `### 最近 Git 工程提交记录\n${proj.gitCommits.slice(0, 18).map((c) => `- ${c}`).join('\n')}`
+        : '',
+      '',
+      '### 用户勾选重点分析的核心源码摘录',
+      ...proj.coreFiles
+        .filter((f) => selectedSet.has(f.relativePath))
+        .map((f) => {
+          const sym = f.symbols.length ? ` | 关键符号: ${f.symbols.join(', ')}` : '';
+          return `#### ${f.relativePath} [${f.category} · ${f.language} · ${f.lineCount}行${sym}]\n\`\`\`\n${f.snippet}\n\`\`\``;
+        }),
+    ];
+    baseCtx = lines.filter(Boolean).join('\n').slice(0, 18000);
+  }
+
+  if (projectArchitectureReport.value.trim()) {
+    return `${baseCtx}\n\n### AI 深度架构白皮书提炼\n${projectArchitectureReport.value.slice(0, 5000)}`.slice(0, 18000);
+  }
+  return baseCtx;
+});
+
+function fileCategoryLabel(cat: string): string {
+  const m: Record<string, string> = {
+    api: '接口/命令',
+    core_logic: '核心引擎',
+    data_layer: '数据/存储',
+    ui_view: '前端视图',
+    entrypoint: '入口引导',
+    manifest: '配置清单',
+    infra: '构建/CI',
+    docs: '文档',
+    test: '测试',
+    source: '源码',
+  };
+  return m[cat] || cat;
+}
+
 async function handleScanLocalProject() {
   const dir = await tauriApi.pickDirectory();
   if (!dir) return;
   scanningProject.value = true;
   activeTab.value = 'scan';
+  projectArchitectureReport.value = '';
+  projectAnalysisStream.value = '';
   try {
-    scannedProject.value = await tauriApi.scanLocalProject(dir);
+    const summary = await tauriApi.scanLocalProject(dir);
+    scannedProject.value = summary;
+    selectedCorePaths.value = summary.coreFiles.map((f) => f.relativePath);
     attachProjectToChat.value = true;
-    ElMessage.success(`已扫描本地项目「${scannedProject.value.projectName}」（${scannedProject.value.fileCount} 个文件）`);
+    ElMessage.success(
+      `已深度扫描「${summary.projectName}」（${summary.fileCount} 个文件 · ${summary.totalLines.toLocaleString()} 行 · ${summary.modules.length} 个模块）`,
+    );
   } catch (e: unknown) {
     ElMessage.error(String(e));
   } finally {
     scanningProject.value = false;
+  }
+}
+
+async function runProjectArchitectureAnalysis() {
+  if (!scannedProject.value || analyzingProject.value) return;
+  analyzingProject.value = true;
+  projectAnalysisStream.value = '';
+  projectArchitectureReport.value = '';
+  try {
+    const report = await tauriApi.analyzeProjectArchitecture(
+      effectiveProjectContext.value,
+      doc.value.targetRole || '高级软件开发工程师',
+    );
+    projectArchitectureReport.value = report;
+    ElMessage.success('已完成全项目架构白皮书提炼，可直接带入对话或生成简历');
+  } catch (e: unknown) {
+    ElMessage.error(String(e));
+  } finally {
+    analyzingProject.value = false;
+    projectAnalysisStream.value = '';
   }
 }
 
@@ -222,17 +353,17 @@ async function sendProjectToChat() {
   attachProjectToChat.value = true;
   activeTab.value = 'chat';
   await sendResumeChat(
-    `请结合我刚扫描的本地项目「${scannedProject.value.projectName}」的真实目录结构、技术栈、依赖配置和 Git 提交记录，为我提炼一段高分 STAR 风格的项目经历，并补充相关专业技能标签，直接合并到我的当前简历中。`,
+    `请全面结合我刚扫描的本地项目「${scannedProject.value.projectName}」的所有功能模块、接口与数据模型、跨模块核心源码实现与工程规模（${scannedProject.value.fileCount} 文件 / ${scannedProject.value.totalLines} 行），为我提炼全面且有技术深度的 STAR 项目经历，并更新专业技能标签，合并到我的当前简历中（不要只停留在 README 表面介绍）。`,
   );
 }
 
 function generateResumeFromScannedProject() {
   if (!scannedProject.value) return;
   genForm.value = {
-    title: `${scannedProject.value.projectName}-项目简历`,
+    title: `${scannedProject.value.projectName}-全栈工程简历`,
     targetRole: doc.value.targetRole || '高级软件开发工程师',
     targetJd: doc.value.targetJd || '',
-    rawBackground: scannedProject.value.promptContext,
+    rawBackground: effectiveProjectContext.value,
   };
   genDialogVisible.value = true;
 }
@@ -259,7 +390,7 @@ async function sendResumeChat(presetMessage?: string) {
       targetRole: doc.value.targetRole || '技术岗位',
       history,
       userMessage: msg,
-      projectContext: attachProjectToChat.value ? scannedProject.value?.promptContext ?? null : null,
+      projectContext: attachProjectToChat.value ? effectiveProjectContext.value || null : null,
     });
     chatMessages.value.push({
       role: 'assistant',
@@ -306,6 +437,7 @@ async function submitAiGenerate() {
     return;
   }
   generating.value = true;
+  genStreamingCount.value = 0;
   try {
     const id = await tauriApi.aiGenerateResume(
       genForm.value.title,
@@ -321,6 +453,7 @@ async function submitAiGenerate() {
     ElMessage.error(String(e));
   } finally {
     generating.value = false;
+    genStreamingCount.value = 0;
   }
 }
 
@@ -400,13 +533,48 @@ function launchInterview() {
   });
 }
 
+watch(
+  previewCanvasRef,
+  (el) => {
+    if (!canvasObserver) return;
+    canvasObserver.disconnect();
+    if (el) {
+      previewCanvasWidth.value = el.clientWidth || 680;
+      canvasObserver.observe(el);
+    }
+  },
+  { flush: 'post' },
+);
+
 onMounted(async () => {
   await refreshList();
+  if (typeof ResizeObserver !== 'undefined') {
+    canvasObserver = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        if (entry.contentRect.width > 0) {
+          previewCanvasWidth.value = entry.contentRect.width;
+        }
+      }
+    });
+    if (previewCanvasRef.value) {
+      canvasObserver.observe(previewCanvasRef.value);
+    }
+  }
   try {
     unlistenResumeChat = await tauriApi.onResumeChatStream((payload) => {
       if (chatSending.value) {
         chatStreaming.value += payload.delta;
         scrollChatToBottom();
+      }
+    });
+    unlistenProjectAnalysis = await tauriApi.onProjectAnalysisStream((payload) => {
+      if (analyzingProject.value) {
+        projectAnalysisStream.value += payload.delta;
+      }
+    });
+    unlistenResumeGenerate = await tauriApi.onResumeGenerateStream((payload) => {
+      if (generating.value) {
+        genStreamingCount.value += payload.delta.length;
       }
     });
   } catch {
@@ -415,23 +583,35 @@ onMounted(async () => {
 });
 
 onBeforeUnmount(() => {
+  if (canvasObserver) {
+    canvasObserver.disconnect();
+    canvasObserver = null;
+  }
   if (unlistenResumeChat) {
     unlistenResumeChat();
     unlistenResumeChat = null;
+  }
+  if (unlistenProjectAnalysis) {
+    unlistenProjectAnalysis();
+    unlistenProjectAnalysis = null;
+  }
+  if (unlistenResumeGenerate) {
+    unlistenResumeGenerate();
+    unlistenResumeGenerate = null;
   }
 });
 </script>
 
 <template>
-  <div class="p-5 space-y-4">
+  <div class="h-full flex flex-col overflow-hidden p-4 gap-3.5">
     <!-- 顶部克制蓝白工具栏 -->
-    <div class="app-card px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+    <div class="app-card px-4 py-2.5 flex flex-wrap items-center justify-between gap-2.5 shrink-0">
       <div class="flex flex-wrap items-center gap-2">
         <el-select
           v-if="resumes.length > 0"
           :model-value="activeResumeId"
           size="small"
-          style="width: 210px"
+          style="width: 215px"
           @change="(id: number) => { const r = resumes.find(x => x.id === id); if (r) selectResume(r); }"
         >
           <el-option v-for="r in resumes" :key="r.id" :label="`${r.title} · v${r.currentVersionNo}`" :value="r.id" />
@@ -459,20 +639,20 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <div v-if="!activeResumeId" class="app-card py-16">
+    <div v-if="!activeResumeId" class="app-card flex-1 flex items-center justify-center py-16">
       <el-empty description="还没有简历，点击上方「扫描本机项目」「AI 从零生成」或「新建示例」开始" />
     </div>
 
     <!-- 主工作台 -->
-    <div v-else class="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
+    <div v-else class="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-12 gap-4">
       <!-- 左侧：实时对话 / 扫描项目 / 表单编辑 / 诊断 / 版本 -->
-      <div class="lg:col-span-5 app-card p-4 flex flex-col h-[calc(100vh-116px)]">
+      <div class="lg:col-span-5 app-card p-4 flex flex-col min-h-0 overflow-hidden">
         <!-- 紧凑蓝白分段标签 -->
-        <div class="flex items-center gap-1 p-1 rounded-xl bg-slate-100/80 mb-3 shrink-0">
+        <div class="flex items-center gap-1 p-1 rounded-xl bg-slate-100/90 mb-3 shrink-0">
           <button
             v-for="tab in [
-              { key: 'chat', label: 'AI 实时对话', icon: ChatDotRound },
-              { key: 'scan', label: '项目扫描', icon: FolderOpened },
+              { key: 'chat', label: 'AI 对话', icon: ChatDotRound },
+              { key: 'scan', label: '项目扫描', icon: FolderOpened, dot: Boolean(scannedProject) },
               { key: 'edit', label: '表单编辑', icon: EditPen },
               { key: 'optimize', label: 'AI 诊断', icon: Search },
               { key: 'versions', label: `版本(${activeVersions.length})`, icon: Clock },
@@ -480,7 +660,7 @@ onBeforeUnmount(() => {
             :key="tab.key"
             type="button"
             @click="activeTab = tab.key as typeof activeTab"
-            class="flex-1 flex items-center justify-center gap-1 py-1.5 px-1.5 rounded-lg text-[11px] font-medium transition-all cursor-pointer whitespace-nowrap"
+            class="relative flex-1 flex items-center justify-center gap-1 py-1.5 px-1.5 rounded-lg text-[11px] font-medium transition-all cursor-pointer whitespace-nowrap"
             :class="
               activeTab === tab.key
                 ? 'bg-white text-blue-700 shadow-xs font-semibold'
@@ -489,6 +669,7 @@ onBeforeUnmount(() => {
           >
             <el-icon :size="13"><component :is="tab.icon" /></el-icon>
             <span>{{ tab.label }}</span>
+            <span v-if="tab.dot" class="w-1.5 h-1.5 rounded-full bg-emerald-500" />
           </button>
         </div>
 
@@ -497,15 +678,16 @@ onBeforeUnmount(() => {
           <!-- 已关联本地项目提示条 -->
           <div
             v-if="scannedProject"
-            class="mb-2.5 px-3 py-2 rounded-xl bg-blue-50/70 border border-blue-100 flex items-center justify-between gap-2 text-xs shrink-0"
+            class="mb-2.5 px-3 py-2 rounded-xl bg-blue-50/80 border border-blue-100 flex items-center justify-between gap-2 text-xs shrink-0"
           >
             <div class="flex items-center gap-2 min-w-0">
               <el-icon class="text-blue-600 shrink-0"><FolderOpened /></el-icon>
               <span class="truncate text-slate-700">
-                已扫描项目：<strong class="text-blue-700">{{ scannedProject.projectName }}</strong>
+                已扫描：<strong class="text-blue-700">{{ scannedProject.projectName }}</strong>
+                <span class="text-slate-500 ml-1">({{ selectedCorePaths.length }} 核心源码)</span>
               </span>
             </div>
-            <el-checkbox v-model="attachProjectToChat" size="small">带入对话</el-checkbox>
+            <el-checkbox v-model="attachProjectToChat" size="small">带入全项目上下文</el-checkbox>
           </div>
 
           <!-- 聊天消息流 -->
@@ -520,7 +702,7 @@ onBeforeUnmount(() => {
                 class="max-w-[92%] rounded-2xl px-3.5 py-2.5 text-xs leading-relaxed"
                 :class="
                   m.role === 'user'
-                    ? 'bg-blue-600 text-white'
+                    ? 'bg-blue-600 text-white shadow-xs'
                     : 'bg-slate-50 border border-slate-200/80 text-slate-800 md-body'
                 "
               >
@@ -542,11 +724,24 @@ onBeforeUnmount(() => {
               </div>
             </div>
 
-            <div v-if="chatStreaming" class="flex items-start">
-              <div
-                class="max-w-[92%] rounded-2xl px-3.5 py-2.5 text-xs leading-relaxed bg-blue-50/60 border border-blue-200 text-slate-800 md-body"
-                v-html="renderMd(chatStreaming)"
-              />
+            <!-- 实时流式响应区 -->
+            <div v-if="chatSending" class="flex items-start">
+              <div class="max-w-[92%] rounded-2xl px-3.5 py-2.5 text-xs leading-relaxed bg-blue-50/70 border border-blue-200 text-slate-800 space-y-2">
+                <div v-if="!chatStreaming" class="flex items-center gap-2 text-blue-700 py-0.5">
+                  <span class="typing-dots"><span /><span /><span /></span>
+                  <span>正在结合上下文流式生成中...</span>
+                </div>
+                <template v-else>
+                  <div v-if="streamingView.text" class="md-body" v-html="renderMd(streamingView.text)" />
+                  <div
+                    v-if="streamingView.generatingJson"
+                    class="flex items-center gap-2 text-[11px] font-medium text-blue-700 bg-white/80 border border-blue-200 rounded-lg px-2.5 py-1.5"
+                  >
+                    <span class="typing-dots"><span /><span /><span /></span>
+                    <span>正在同步生成结构化简历 JSON 方案...</span>
+                  </div>
+                </template>
+              </div>
             </div>
           </div>
 
@@ -569,10 +764,10 @@ onBeforeUnmount(() => {
             <button
               v-if="scannedProject"
               type="button"
-              class="px-2.5 py-1 rounded-lg bg-blue-50 hover:bg-blue-100 border border-blue-200 text-[11px] text-blue-700 cursor-pointer transition"
+              class="px-2.5 py-1 rounded-lg bg-blue-50 hover:bg-blue-100 border border-blue-200 text-[11px] text-blue-700 font-medium cursor-pointer transition"
               @click="sendProjectToChat"
             >
-              把扫描项目写入简历
+              全项目源码提炼写入简历
             </button>
           </div>
 
@@ -583,7 +778,7 @@ onBeforeUnmount(() => {
               type="textarea"
               :rows="2"
               resize="none"
-              placeholder="直接告诉 AI 怎么改简历，例如：把第一段项目经历改成高并发秒杀场景，突出 Redis 缓存..."
+              placeholder="告诉 AI 怎么改简历，例如：结合刚扫描项目的后端核心模块与数据库检索，提炼项目经历..."
               @keydown.enter.exact.prevent="sendResumeChat()"
             />
             <el-button
@@ -598,36 +793,77 @@ onBeforeUnmount(() => {
           </div>
         </div>
 
-        <!-- Tab 2: 扫描本机项目 -->
+        <!-- Tab 2: 全项目代码级扫描 -->
         <div v-else-if="activeTab === 'scan'" class="flex-1 min-h-0 overflow-y-auto space-y-3.5 pr-1">
-          <div class="rounded-xl bg-blue-50/50 border border-blue-100 p-4 space-y-2.5">
-            <div class="text-xs font-bold text-slate-900">扫描本机代码仓库，提炼真实项目经历</div>
+          <div class="rounded-xl bg-gradient-to-br from-blue-50/80 to-sky-50/50 border border-blue-100 p-3.5 space-y-2">
+            <div class="text-xs font-bold text-slate-900">全项目代码级深度扫描</div>
             <p class="text-[11px] text-slate-600 leading-relaxed">
-              选择电脑上的项目根目录，本地自动跳过 node_modules / target / .git 等大目录，提取技术栈、依赖清单、目录架构与最近 Git 提交记录，绝不上传源码。
+              深入遍历仓库各层级源码模块（自动跳过 node_modules / target / .git 与密钥文件），提取模块划分、接口/命令、数据表结构、核心源码片段与 Git 工程脉络，避免只读 README 的片面总结。
             </p>
-            <el-button
-              type="primary"
-              size="small"
-              :icon="FolderOpened"
-              :loading="scanningProject"
-              @click="handleScanLocalProject"
-            >
-              {{ scannedProject ? '重新选择本机项目目录' : '选择本机项目目录' }}
-            </el-button>
+            <div class="flex flex-wrap items-center gap-2 pt-0.5">
+              <el-button
+                type="primary"
+                size="small"
+                :icon="FolderOpened"
+                :loading="scanningProject"
+                @click="handleScanLocalProject"
+              >
+                {{ scannedProject ? '重新选择项目目录' : '选择本机项目目录' }}
+              </el-button>
+              <el-button
+                v-if="scannedProject"
+                size="small"
+                type="primary"
+                plain
+                :icon="Cpu"
+                :loading="analyzingProject"
+                @click="runProjectArchitectureAnalysis"
+              >
+                {{ analyzingProject ? 'AI 架构提炼中...' : 'AI 深度架构白皮书' }}
+              </el-button>
+            </div>
           </div>
 
           <div v-if="scannedProject" class="space-y-3 text-xs">
+            <!-- 工程规模 4 宫格 -->
+            <div class="grid grid-cols-4 gap-2">
+              <div class="p-2.5 rounded-xl bg-slate-50 border border-slate-200/70">
+                <div class="text-[10px] text-slate-500">文件数</div>
+                <div class="text-sm font-bold text-slate-900 font-mono tabular-nums mt-0.5">
+                  {{ scannedProject.fileCount.toLocaleString() }}
+                </div>
+              </div>
+              <div class="p-2.5 rounded-xl bg-slate-50 border border-slate-200/70">
+                <div class="text-[10px] text-slate-500">源码行数</div>
+                <div class="text-sm font-bold text-blue-700 font-mono tabular-nums mt-0.5">
+                  {{ scannedProject.totalLines.toLocaleString() }}
+                </div>
+              </div>
+              <div class="p-2.5 rounded-xl bg-slate-50 border border-slate-200/70">
+                <div class="text-[10px] text-slate-500">功能模块</div>
+                <div class="text-sm font-bold text-slate-900 font-mono tabular-nums mt-0.5">
+                  {{ scannedProject.modules.length }}
+                </div>
+              </div>
+              <div class="p-2.5 rounded-xl bg-slate-50 border border-slate-200/70">
+                <div class="text-[10px] text-slate-500">接口/表</div>
+                <div class="text-sm font-bold text-slate-900 font-mono tabular-nums mt-0.5">
+                  {{ scannedProject.apiEndpoints.length + scannedProject.dataModels.length }}
+                </div>
+              </div>
+            </div>
+
+            <!-- 主概要与快捷操作 -->
             <div class="p-3.5 rounded-xl border border-slate-200/80 bg-white space-y-2.5">
               <div class="flex items-center justify-between gap-2">
                 <div class="font-bold text-slate-900 text-sm truncate">{{ scannedProject.projectName }}</div>
-                <el-tag size="small" type="primary" effect="light">{{ scannedProject.fileCount }} 个文件</el-tag>
-              </div>
-              <div class="text-[11px] font-mono text-slate-400 truncate" :title="scannedProject.rootPath">
-                {{ scannedProject.rootPath }}
+                <span class="text-[10px] font-mono text-slate-500 truncate max-w-[160px]" :title="scannedProject.rootPath">
+                  {{ scannedProject.rootPath }}
+                </span>
               </div>
 
               <div v-if="scannedProject.techStack.length" class="space-y-1">
-                <div class="text-[11px] text-slate-500 font-medium">识别到的技术栈</div>
+                <div class="text-[11px] text-slate-500 font-medium">全栈技术栈识别</div>
                 <div class="flex flex-wrap gap-1.5">
                   <span
                     v-for="tech in scannedProject.techStack"
@@ -640,14 +876,14 @@ onBeforeUnmount(() => {
               </div>
 
               <div v-if="scannedProject.languages.length" class="space-y-1">
-                <div class="text-[11px] text-slate-500 font-medium">语言分布</div>
+                <div class="text-[11px] text-slate-500 font-medium">语言与代码量</div>
                 <div class="flex flex-wrap gap-1.5">
                   <span
                     v-for="l in scannedProject.languages"
                     :key="l.language"
-                    class="px-2 py-0.5 rounded-md bg-slate-50 border border-slate-200/80 text-[11px] text-slate-600 font-mono"
+                    class="px-2 py-0.5 rounded-md bg-slate-50 border border-slate-200/80 text-[11px] text-slate-600 font-mono tabular-nums"
                   >
-                    {{ l.language }} · {{ l.count }}
+                    {{ l.language }} · {{ l.count }}文件 / {{ l.lines.toLocaleString() }}行
                   </span>
                 </div>
               </div>
@@ -657,24 +893,115 @@ onBeforeUnmount(() => {
                   带入 AI 对话写入简历
                 </el-button>
                 <el-button size="small" :icon="DocumentAdd" @click="generateResumeFromScannedProject">
-                  基于此项目新建简历
+                  基于全项目新建简历
                 </el-button>
               </div>
             </div>
 
-            <div v-if="scannedProject.gitCommits.length" class="p-3.5 rounded-xl border border-slate-200/80 bg-white space-y-1.5">
-              <div class="text-[11px] font-bold text-slate-700">最近 Git 提交记录</div>
-              <div class="space-y-1 max-h-36 overflow-y-auto font-mono text-[11px] text-slate-600">
-                <div v-for="(c, idx) in scannedProject.gitCommits" :key="idx" class="truncate">
-                  {{ c }}
+            <!-- AI 深度架构白皮书（流式结果） -->
+            <div
+              v-if="analyzingProject || projectAnalysisStream || projectArchitectureReport"
+              class="p-3.5 rounded-xl border border-blue-200 bg-blue-50/40 space-y-2"
+            >
+              <div class="flex items-center justify-between">
+                <span class="text-xs font-bold text-blue-800">AI 项目技术架构白皮书</span>
+                <span v-if="analyzingProject" class="typing-dots"><span /><span /><span /></span>
+              </div>
+              <div
+                class="md-body text-xs text-slate-700 leading-relaxed max-h-64 overflow-y-auto pr-1"
+                v-html="renderMd(projectArchitectureReport || projectAnalysisStream)"
+              />
+            </div>
+
+            <!-- 模块架构拆解 -->
+            <div v-if="scannedProject.modules.length" class="p-3.5 rounded-xl border border-slate-200/80 bg-white space-y-2">
+              <div class="text-[11px] font-bold text-slate-700">模块架构拆解（{{ scannedProject.modules.length }}）</div>
+              <div class="space-y-1.5 max-h-44 overflow-y-auto pr-1">
+                <div
+                  v-for="m in scannedProject.modules"
+                  :key="m.path"
+                  class="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-slate-50 border border-slate-100"
+                >
+                  <div class="min-w-0">
+                    <div class="font-mono text-[11px] font-semibold text-slate-800 truncate">{{ m.path }}</div>
+                    <div class="text-[10px] text-slate-500 truncate">{{ m.role }}</div>
+                  </div>
+                  <div class="text-[10px] font-mono text-slate-600 shrink-0 tabular-nums">
+                    {{ m.fileCount }}文件 · {{ m.lineCount.toLocaleString() }}行
+                  </div>
                 </div>
               </div>
             </div>
 
-            <div v-if="scannedProject.directoryTree" class="p-3.5 rounded-xl border border-slate-200/80 bg-white space-y-1.5">
-              <div class="text-[11px] font-bold text-slate-700">目录结构概览</div>
-              <pre class="text-[11px] font-mono text-slate-600 bg-slate-50 p-2.5 rounded-lg max-h-44 overflow-auto whitespace-pre">{{ scannedProject.directoryTree }}</pre>
+            <!-- 核心源码采样文件勾选 -->
+            <div v-if="scannedProject.coreFiles.length" class="p-3.5 rounded-xl border border-slate-200/80 bg-white space-y-2">
+              <div class="flex items-center justify-between">
+                <span class="text-[11px] font-bold text-slate-700">
+                  已采样核心源码（{{ selectedCorePaths.length }} / {{ scannedProject.coreFiles.length }}）
+                </span>
+                <button
+                  type="button"
+                  class="text-[11px] text-blue-600 hover:text-blue-700 cursor-pointer"
+                  @click="
+                    selectedCorePaths =
+                      selectedCorePaths.length === scannedProject.coreFiles.length
+                        ? []
+                        : scannedProject.coreFiles.map((f) => f.relativePath)
+                  "
+                >
+                  {{ selectedCorePaths.length === scannedProject.coreFiles.length ? '全不选' : '全选' }}
+                </button>
+              </div>
+              <el-checkbox-group v-model="selectedCorePaths" class="flex flex-col gap-1.5 max-h-56 overflow-y-auto pr-1">
+                <div
+                  v-for="f in scannedProject.coreFiles"
+                  :key="f.relativePath"
+                  class="flex items-center justify-between gap-2 px-2 py-1 rounded-lg hover:bg-slate-50 border border-transparent hover:border-slate-200/70"
+                >
+                  <el-checkbox :value="f.relativePath" class="!mr-0 min-w-0 flex-1">
+                    <span class="font-mono text-[11px] text-slate-700 truncate block max-w-[240px]" :title="f.relativePath">
+                      {{ f.relativePath }}
+                    </span>
+                  </el-checkbox>
+                  <div class="flex items-center gap-1.5 shrink-0">
+                    <span class="px-1.5 py-0.5 rounded bg-blue-50 text-blue-700 text-[10px]">
+                      {{ fileCategoryLabel(f.category) }}
+                    </span>
+                    <span class="text-[10px] font-mono text-slate-500 tabular-nums">{{ f.lineCount }}行</span>
+                  </div>
+                </div>
+              </el-checkbox-group>
             </div>
+
+            <!-- 接口与数据表 -->
+            <details
+              v-if="scannedProject.apiEndpoints.length || scannedProject.dataModels.length"
+              class="p-3.5 rounded-xl border border-slate-200/80 bg-white"
+            >
+              <summary class="text-[11px] font-bold text-slate-700 cursor-pointer">
+                接口/命令（{{ scannedProject.apiEndpoints.length }}）与数据模型（{{ scannedProject.dataModels.length }}）
+              </summary>
+              <div class="mt-2 space-y-2 max-h-44 overflow-y-auto font-mono text-[10px] text-slate-600">
+                <div v-for="(ep, idx) in scannedProject.apiEndpoints" :key="'ep' + idx" class="truncate">• {{ ep }}</div>
+                <div v-for="(dm, idx) in scannedProject.dataModels" :key="'dm' + idx" class="truncate text-blue-700">◆ {{ dm }}</div>
+              </div>
+            </details>
+
+            <details v-if="scannedProject.gitCommits.length" class="p-3.5 rounded-xl border border-slate-200/80 bg-white">
+              <summary class="text-[11px] font-bold text-slate-700 cursor-pointer">
+                最近 Git 提交记录（{{ scannedProject.gitCommits.length }}）
+              </summary>
+              <div class="mt-2 space-y-1 max-h-36 overflow-y-auto font-mono text-[11px] text-slate-600">
+                <div v-for="(c, idx) in scannedProject.gitCommits" :key="idx" class="truncate">
+                  {{ c }}
+                </div>
+              </div>
+            </details>
+
+            <details v-if="scannedProject.directoryTree" class="p-3.5 rounded-xl border border-slate-200/80 bg-white">
+              <summary class="text-[11px] font-bold text-slate-700 cursor-pointer">深层目录结构树</summary>
+              <pre class="mt-2 text-[11px] font-mono text-slate-600 bg-slate-50 p-2.5 rounded-lg max-h-48 overflow-auto whitespace-pre">{{ scannedProject.directoryTree }}</pre>
+            </details>
           </div>
         </div>
 
@@ -854,10 +1181,10 @@ onBeforeUnmount(() => {
       </div>
 
       <!-- 右侧模板切换 + A4 实时画布 -->
-      <div class="lg:col-span-7 space-y-3">
-        <div class="app-card p-3.5 space-y-3">
+      <div class="lg:col-span-7 flex flex-col gap-3 min-h-0 overflow-hidden">
+        <div class="app-card p-3 space-y-2.5 shrink-0">
           <div class="flex flex-wrap items-center justify-between gap-2">
-            <div class="flex items-center gap-1.5">
+            <div class="flex items-center gap-1.5 flex-wrap">
               <el-button
                 v-for="t in templateOptions"
                 :key="t.code"
@@ -881,11 +1208,14 @@ onBeforeUnmount(() => {
             </div>
           </div>
 
-          <div class="flex flex-wrap items-center justify-between gap-2 pt-2.5 border-t border-slate-100">
+          <div class="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100">
             <div class="flex items-center gap-1.5">
-              <el-button size="small" :type="previewScale === 0.72 ? 'primary' : 'default'" plain @click="previewScale = 0.72">72%</el-button>
-              <el-button size="small" :type="previewScale === 0.82 ? 'primary' : 'default'" plain @click="previewScale = 0.82">82%</el-button>
-              <el-button size="small" :type="previewScale === 0.95 ? 'primary' : 'default'" plain @click="previewScale = 0.95">95%</el-button>
+              <el-button size="small" :type="previewScaleMode === 'fit' ? 'primary' : 'default'" plain @click="previewScaleMode = 'fit'">
+                自适应 ({{ Math.round(actualPreviewScale * 100) }}%)
+              </el-button>
+              <el-button size="small" :type="previewScaleMode === 0.72 ? 'primary' : 'default'" plain @click="previewScaleMode = 0.72">72%</el-button>
+              <el-button size="small" :type="previewScaleMode === 0.82 ? 'primary' : 'default'" plain @click="previewScaleMode = 0.82">82%</el-button>
+              <el-button size="small" :type="previewScaleMode === 0.95 ? 'primary' : 'default'" plain @click="previewScaleMode = 0.95">95%</el-button>
             </div>
             <div class="flex items-center gap-1.5">
               <el-button size="small" type="primary" :icon="Printer" @click="printPdf">导出 PDF</el-button>
@@ -895,19 +1225,32 @@ onBeforeUnmount(() => {
           </div>
         </div>
 
-        <div class="canvas-dots rounded-2xl p-4 flex justify-center overflow-auto h-[calc(100vh-232px)] border border-slate-200/80">
-          <div :style="{ transform: `scale(${previewScale})`, transformOrigin: 'top center', width: '794px' }">
+        <div
+          ref="previewCanvasRef"
+          class="canvas-dots rounded-2xl p-4 flex justify-center overflow-auto flex-1 min-h-0 border border-slate-200/80"
+        >
+          <div
+            class="relative shrink-0"
+            :style="{
+              width: `${Math.round(794 * actualPreviewScale)}px`,
+              height: `${Math.round(1123 * actualPreviewScale)}px`,
+            }"
+          >
             <iframe
               ref="previewFrameRef"
               :srcdoc="previewHtml"
-              class="w-[794px] min-h-[1123px] bg-white shadow-lg rounded-sm border border-slate-200"
+              :style="{
+                transform: `scale(${actualPreviewScale})`,
+                transformOrigin: 'top left',
+              }"
+              class="w-[794px] h-[1123px] bg-white shadow-lg rounded-sm border border-slate-200"
             />
           </div>
         </div>
       </div>
     </div>
 
-    <el-dialog v-model="genDialogVisible" title="AI 从零生成 STAR 结构化简历" width="560px">
+    <el-dialog v-model="genDialogVisible" title="AI 从零生成 STAR 结构化简历" width="580px">
       <el-form label-position="top">
         <div class="grid grid-cols-2 gap-3">
           <el-form-item label="简历标题">
@@ -920,7 +1263,7 @@ onBeforeUnmount(() => {
         <el-form-item label="目标 JD（可选）">
           <el-input v-model="genForm.targetJd" type="textarea" :rows="3" />
         </el-form-item>
-        <el-form-item label="个人经历草稿 / 本地项目扫描内容 *">
+        <el-form-item label="个人经历草稿 / 全项目代码扫描摘要 *">
           <el-input
             v-model="genForm.rawBackground"
             type="textarea"
@@ -928,9 +1271,19 @@ onBeforeUnmount(() => {
             placeholder="写下你的工作年限、学校、核心项目与技术栈，或先在「项目扫描」中一键带入本地仓库..."
           />
         </el-form-item>
+        <div
+          v-if="generating"
+          class="rounded-xl bg-blue-50/70 border border-blue-100 px-3.5 py-2.5 flex items-center justify-between text-xs text-blue-700"
+        >
+          <span class="flex items-center gap-2">
+            <span class="typing-dots"><span /><span /><span /></span>
+            <span>AI 正在结合全项目工程信息生成结构化简历...</span>
+          </span>
+          <span class="font-mono tabular-nums">已接收 {{ genStreamingCount }} 字符</span>
+        </div>
       </el-form>
       <template #footer>
-        <el-button @click="genDialogVisible = false">取消</el-button>
+        <el-button :disabled="generating" @click="genDialogVisible = false">取消</el-button>
         <el-button type="primary" :loading="generating" @click="submitAiGenerate">立即生成</el-button>
       </template>
     </el-dialog>

@@ -72,6 +72,7 @@ pub fn run() {
             commands::download_and_install_update,
             commands::open_external_url,
             commands::scan_local_project,
+            commands::analyze_project_architecture,
             commands::resume_chat_refine,
             commands::generate_quiz_questions,
             commands::evaluate_quiz_answer,

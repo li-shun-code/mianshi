@@ -37,6 +37,12 @@ function renderMd(md: string): string {
   return marked.parse(md || '', { async: false }) as string;
 }
 
+function scoreTagType(score: number): 'success' | 'primary' | 'warning' {
+  if (score >= 85) return 'success';
+  if (score >= 70) return 'primary';
+  return 'warning';
+}
+
 onMounted(loadHistory);
 </script>
 
@@ -74,10 +80,10 @@ onMounted(loadHistory);
         <el-table-column prop="roundCount" label="轮次" width="80" />
         <el-table-column label="综合评分" min-width="170">
           <template #default="{ row }">
-            <el-tag v-if="row.overallScore !== null" type="primary" effect="light">
+            <el-tag v-if="row.overallScore !== null" :type="scoreTagType(row.overallScore)" effect="light" class="tabular-nums">
               {{ row.overallScore }} 分 · {{ row.recommendation }}
             </el-tag>
-            <span v-else class="text-slate-400 text-xs">—</span>
+            <span v-else class="text-slate-500 text-xs">—</span>
           </template>
         </el-table-column>
         <el-table-column prop="createdAt" label="时间" width="170" />

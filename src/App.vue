@@ -44,13 +44,16 @@ const updateInfo = ref<UpdateCheckResult | null>(null);
 const downloadProgress = ref<UpdateDownloadProgress>({ downloaded: 0, total: 0, percent: 0 });
 let unlistenProgress: UnlistenFn | null = null;
 
-const navItems: Array<{ key: TabKey; label: string; icon: Component }> = [
+const primaryNavItems: Array<{ key: TabKey; label: string; icon: Component }> = [
   { key: 'hall', label: '面试大厅', icon: markRaw(Monitor) },
-  { key: 'interviewers', label: '面试官管理', icon: markRaw(User) },
-  { key: 'knowledge', label: '本地资料库', icon: markRaw(FolderOpened) },
   { key: 'resume', label: '简历工坊', icon: markRaw(Document) },
   { key: 'quiz', label: '专项刷题', icon: markRaw(EditPen) },
   { key: 'history', label: '复盘历史', icon: markRaw(DataAnalysis) },
+];
+
+const configNavItems: Array<{ key: TabKey; label: string; icon: Component }> = [
+  { key: 'interviewers', label: '面试官管理', icon: markRaw(User) },
+  { key: 'knowledge', label: '本地资料库', icon: markRaw(FolderOpened) },
   { key: 'ai-settings', label: 'AI 引擎配置', icon: markRaw(Cpu) },
 ];
 
@@ -172,63 +175,101 @@ onBeforeUnmount(() => {
     <aside class="w-56 shrink-0 bg-white border-r border-slate-200/80 flex flex-col h-full">
       <!-- Brand -->
       <div class="px-4 py-4 border-b border-slate-100 flex items-center gap-3 shrink-0">
-        <div class="w-8 h-8 rounded-xl bg-gradient-to-br from-blue-600 to-sky-500 text-white flex items-center justify-center font-bold text-sm shadow-xs shadow-blue-600/20">
+        <div class="w-8 h-8 rounded-xl bg-gradient-to-br from-blue-600 to-sky-500 text-white flex items-center justify-center font-bold text-sm shadow-sm shadow-blue-600/20">
           智
         </div>
         <div class="min-w-0">
           <div class="font-bold text-slate-900 text-[14px] leading-tight tracking-tight">智面 AI</div>
-          <div class="text-[11px] text-slate-400 mt-0.5">本地面试与简历工坊</div>
+          <div class="text-[11px] text-slate-500 mt-0.5">本地面试与简历工坊</div>
         </div>
       </div>
 
       <!-- Navigation -->
-      <nav class="flex-1 min-h-0 overflow-y-auto p-2.5 space-y-0.5">
-        <button
-          v-for="item in navItems"
-          :key="item.key"
-          type="button"
-          @click="activeTab = item.key"
-          class="relative w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-[13px] transition-all cursor-pointer"
-          :class="
-            activeTab === item.key
-              ? 'bg-blue-50/90 text-blue-700 font-semibold'
-              : 'text-slate-600 font-medium hover:bg-slate-50 hover:text-slate-900'
-          "
-        >
-          <span
-            v-if="activeTab === item.key"
-            class="absolute left-0 top-2 bottom-2 w-[3px] rounded-r-full bg-blue-600"
-          />
-          <el-icon :size="15" :class="activeTab === item.key ? 'text-blue-600' : 'text-slate-400'">
-            <component :is="item.icon" />
-          </el-icon>
-          <span>{{ item.label }}</span>
-        </button>
+      <nav class="flex-1 min-h-0 overflow-y-auto p-2.5 space-y-4">
+        <div class="space-y-0.5">
+          <div class="px-3 pb-1 text-[10px] font-semibold uppercase tracking-wider text-slate-500">
+            核心工作台
+          </div>
+          <button
+            v-for="item in primaryNavItems"
+            :key="item.key"
+            type="button"
+            @click="activeTab = item.key"
+            class="relative w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-[13px] transition-all cursor-pointer"
+            :class="
+              activeTab === item.key
+                ? 'bg-blue-50/95 text-blue-700 font-semibold shadow-xs'
+                : 'text-slate-600 font-medium hover:bg-slate-50 hover:text-slate-900'
+            "
+          >
+            <span
+              v-if="activeTab === item.key"
+              class="absolute left-0 top-2 bottom-2 w-[3px] rounded-r-full bg-blue-600"
+            />
+            <el-icon :size="15" :class="activeTab === item.key ? 'text-blue-600' : 'text-slate-500'">
+              <component :is="item.icon" />
+            </el-icon>
+            <span>{{ item.label }}</span>
+          </button>
 
-        <button
-          v-if="activeSessionId"
-          type="button"
-          @click="activeTab = 'interview'"
-          class="relative w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-[13px] transition-all cursor-pointer mt-2 border"
-          :class="
-            activeTab === 'interview'
-              ? 'bg-blue-50 text-blue-700 border-blue-200 font-semibold'
-              : 'bg-slate-50 text-slate-700 border-slate-200/80 hover:border-blue-200 hover:text-blue-700'
-          "
-        >
-          <el-icon :size="15" class="text-blue-600"><Microphone /></el-icon>
-          <span class="truncate">面试间 #{{ activeSessionId }}</span>
-        </button>
+          <button
+            v-if="activeSessionId"
+            type="button"
+            @click="activeTab = 'interview'"
+            class="relative w-full flex items-center justify-between gap-2 px-3 py-2.5 rounded-xl text-[13px] transition-all cursor-pointer mt-1.5 border"
+            :class="
+              activeTab === 'interview'
+                ? 'bg-blue-50 text-blue-700 border-blue-200 font-semibold'
+                : 'bg-emerald-50/60 text-slate-700 border-emerald-200/80 hover:border-blue-200 hover:text-blue-700'
+            "
+          >
+            <span class="flex items-center gap-2.5 min-w-0">
+              <el-icon :size="15" class="text-blue-600 shrink-0"><Microphone /></el-icon>
+              <span class="truncate">面试间 #{{ activeSessionId }}</span>
+            </span>
+            <span class="w-2 h-2 rounded-full bg-emerald-500 animate-pulse shrink-0" />
+          </button>
+        </div>
+
+        <div class="space-y-0.5">
+          <div class="px-3 pb-1 text-[10px] font-semibold uppercase tracking-wider text-slate-500">
+            资源与配置
+          </div>
+          <button
+            v-for="item in configNavItems"
+            :key="item.key"
+            type="button"
+            @click="activeTab = item.key"
+            class="relative w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-[13px] transition-all cursor-pointer"
+            :class="
+              activeTab === item.key
+                ? 'bg-blue-50/95 text-blue-700 font-semibold shadow-xs'
+                : 'text-slate-600 font-medium hover:bg-slate-50 hover:text-slate-900'
+            "
+          >
+            <span
+              v-if="activeTab === item.key"
+              class="absolute left-0 top-2 bottom-2 w-[3px] rounded-r-full bg-blue-600"
+            />
+            <el-icon :size="15" :class="activeTab === item.key ? 'text-blue-600' : 'text-slate-500'">
+              <component :is="item.icon" />
+            </el-icon>
+            <span>{{ item.label }}</span>
+          </button>
+        </div>
       </nav>
 
       <!-- 底部 AI 引擎状态卡 + 版本与更新检查 -->
       <div class="p-2.5 border-t border-slate-100 space-y-2 shrink-0 bg-white">
         <div
           @click="activeTab = 'ai-settings'"
+          role="button"
+          tabindex="0"
+          @keydown.enter="activeTab = 'ai-settings'"
           class="rounded-xl px-3 py-2.5 border cursor-pointer transition-all"
           :class="
             activeProvider
-              ? 'bg-slate-50/80 border-slate-200/80 hover:border-blue-300 hover:bg-blue-50/30'
+              ? 'bg-slate-50/90 border-slate-200/80 hover:border-blue-300 hover:bg-blue-50/40'
               : 'bg-amber-50/80 border-amber-200 hover:bg-amber-50'
           "
         >
@@ -240,17 +281,17 @@ onBeforeUnmount(() => {
               />
               {{ activeProvider ? providerTypeLabel(activeProvider.providerType) : '未配置引擎' }}
             </span>
-            <span class="text-[10px] text-slate-400">切换</span>
+            <span class="text-[10px] text-slate-500">切换</span>
           </div>
           <div class="text-xs font-semibold text-slate-800 truncate mt-1">
             {{ activeProvider ? activeProvider.name : '点击接入模型 / CLI' }}
           </div>
-          <div v-if="activeProvider?.modelName" class="text-[10px] font-mono text-slate-400 truncate mt-0.5">
+          <div v-if="activeProvider?.modelName" class="text-[10px] font-mono text-slate-500 truncate mt-0.5">
             {{ activeProvider.modelName }}
           </div>
         </div>
 
-        <div class="flex items-center justify-between px-1.5 pb-0.5 text-[11px] text-slate-400">
+        <div class="flex items-center justify-between px-1.5 pb-0.5 text-[11px] text-slate-500">
           <span class="font-mono">v{{ appVersion }}</span>
           <button
             type="button"

@@ -213,6 +213,10 @@ function typeBadge(t: string): string {
   return m[t] || t;
 }
 
+function supportsTrueStream(t: string): boolean {
+  return ['openai_api', 'claude_code', 'codex', 'pi'].includes(t);
+}
+
 onMounted(() => {
   // 立即加载已保存的引擎，绝不被慢速本机 CLI 探测阻塞
   void loadProviders();
@@ -256,15 +260,18 @@ onMounted(() => {
           v-for="item in providers"
           :key="item.id"
           class="rounded-xl border overflow-hidden transition flex flex-col justify-between bg-white"
-          :class="item.active ? 'border-blue-400 ring-2 ring-blue-500/10' : 'border-slate-200/80'"
+          :class="item.active ? 'border-blue-400 ring-2 ring-blue-500/15 shadow-sm' : 'border-slate-200/80'"
         >
           <div class="h-1" :class="item.active ? 'bg-gradient-to-r from-blue-600 to-sky-400' : 'bg-slate-100'" />
           <div class="p-4 space-y-3">
             <div class="flex items-start justify-between gap-2">
               <div class="min-w-0">
-                <div class="flex items-center gap-2">
+                <div class="flex items-center gap-2 flex-wrap">
                   <span class="font-bold text-slate-900 text-[15px] truncate">{{ item.name }}</span>
                   <el-tag v-if="item.active" type="primary" size="small" effect="light" round>当前启用</el-tag>
+                  <el-tag v-if="supportsTrueStream(item.providerType)" type="success" size="small" effect="plain" round>
+                    流式输出
+                  </el-tag>
                 </div>
                 <div class="text-xs font-mono text-slate-500 mt-1 break-all">
                   {{ item.providerType === 'openai_api' ? item.baseUrl : (item.cliCommand || item.providerType) }}
@@ -405,9 +412,14 @@ onMounted(() => {
               <el-input v-model="form.modelName" placeholder="例如：sonnet / o3" />
             </el-form-item>
           </div>
-          <el-form-item label="附加命令行参数（可选，自定义 CLI 支持 {prompt} 占位符）">
-            <el-input v-model="form.cliArgs" placeholder="可选参数，例如 --permission-mode plan" />
-          </el-form-item>
+          <div class="grid grid-cols-2 gap-4">
+            <el-form-item label="附加命令行参数（可选，留空自动启用流式参数）">
+              <el-input v-model="form.cliArgs" placeholder="例如：--permission-mode plan" />
+            </el-form-item>
+            <el-form-item label="默认工作目录（可选，留空使用默认）">
+              <el-input v-model="form.workingDir" placeholder="例如：/Users/you/code/project" />
+            </el-form-item>
+          </div>
         </template>
 
         <div class="grid grid-cols-2 gap-4 items-center">

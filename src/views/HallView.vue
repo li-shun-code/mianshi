@@ -117,6 +117,12 @@ async function startInterview() {
   }
 }
 
+function difficultyTagType(d: string): 'success' | 'primary' | 'warning' | 'danger' {
+  if (d.includes('初级')) return 'success';
+  if (d.includes('高级') || d.includes('架构')) return 'warning';
+  return 'primary';
+}
+
 onMounted(loadData);
 </script>
 
@@ -207,7 +213,7 @@ onMounted(loadData);
                   <p class="text-xs text-slate-500 truncate mt-0.5">{{ item.roleTitle }}</p>
                 </div>
               </div>
-              <el-tag size="small" type="primary" effect="light" round>{{ item.difficulty }}</el-tag>
+              <el-tag size="small" :type="difficultyTagType(item.difficulty)" effect="light" round>{{ item.difficulty }}</el-tag>
             </div>
 
             <p class="mt-3.5 text-xs text-slate-600 line-clamp-3 leading-relaxed min-h-[54px]">

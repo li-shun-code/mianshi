@@ -306,7 +306,7 @@ onBeforeUnmount(() => {
 
     <!-- 主体双栏：左侧可滚动目录树 + 右侧分页文档表 -->
     <div class="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
-      <aside class="lg:col-span-4 app-card p-3.5 flex flex-col max-h-[calc(100vh-260px)]">
+      <aside class="lg:col-span-4 app-card p-3.5 flex flex-col max-h-[calc(100vh-248px)] min-h-[340px]">
         <div class="mb-2.5">
           <el-input
             v-model="folderSearch"

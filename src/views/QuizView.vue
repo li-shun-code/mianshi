@@ -634,7 +634,7 @@ onBeforeUnmount(() => {
             </div>
           </div>
 
-          <div v-if="currentState.followups.length || currentState.streamingReply" class="space-y-2.5 max-h-80 overflow-y-auto pr-1">
+          <div v-if="currentState.followups.length || currentState.explaining || currentState.streamingReply" class="space-y-2.5 max-h-80 overflow-y-auto pr-1">
             <div
               v-for="(turn, tidx) in currentState.followups"
               :key="tidx"
@@ -651,6 +651,13 @@ onBeforeUnmount(() => {
               >
                 <div v-if="turn.role === 'user'" class="whitespace-pre-wrap">{{ turn.content }}</div>
                 <div v-else v-html="renderMd(turn.content)" />
+              </div>
+            </div>
+
+            <div v-if="currentState.explaining && !currentState.streamingReply" class="flex justify-start">
+              <div class="rounded-2xl px-3.5 py-2.5 text-xs bg-blue-50/70 border border-blue-200 text-blue-700 flex items-center gap-2">
+                <span class="typing-dots"><span /><span /><span /></span>
+                <span>AI 私教正在组织深度讲解...</span>
               </div>
             </div>
 

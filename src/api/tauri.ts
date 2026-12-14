@@ -181,14 +181,45 @@ export interface UpdateDownloadProgress {
   percent: number;
 }
 
+export interface ProjectLangStat {
+  language: string;
+  count: number;
+  lines: number;
+}
+
+export interface ProjectModuleStat {
+  name: string;
+  path: string;
+  fileCount: number;
+  lineCount: number;
+  primaryLanguage: string;
+  role: string;
+}
+
+export interface ScannedFileDigest {
+  relativePath: string;
+  modulePath: string;
+  category: string;
+  language: string;
+  lineCount: number;
+  symbols: string[];
+  snippet: string;
+  score: number;
+}
+
 export interface ProjectScanSummary {
   projectName: string;
   rootPath: string;
   fileCount: number;
-  languages: Array<{ language: string; count: number }>;
+  totalLines: number;
+  languages: ProjectLangStat[];
+  modules: ProjectModuleStat[];
   techStack: string[];
   directoryTree: string;
   keyFiles: string[];
+  apiEndpoints: string[];
+  dataModels: string[];
+  coreFiles: ScannedFileDigest[];
   gitCommits: string[];
   promptContext: string;
 }
@@ -322,6 +353,12 @@ export const tauriApi = {
 
   // Local Project Scanner & Resume Co-Pilot Chat
   scanLocalProject: (path: string) => invoke<ProjectScanSummary>('scan_local_project', { path }),
+  analyzeProjectArchitecture: (projectContext: string, targetRole: string) =>
+    invoke<string>('analyze_project_architecture', { projectContext, targetRole }),
+  onProjectAnalysisStream: (cb: (payload: { delta: string }) => void): Promise<UnlistenFn> =>
+    listen<{ delta: string }>('project-analysis-stream', (ev) => cb(ev.payload)),
+  onResumeGenerateStream: (cb: (payload: { delta: string }) => void): Promise<UnlistenFn> =>
+    listen<{ delta: string }>('resume-generate-stream', (ev) => cb(ev.payload)),
   resumeChatRefine: (params: {
     resumeJson: string;
     targetRole: string;

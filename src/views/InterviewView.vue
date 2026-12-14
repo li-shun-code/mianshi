@@ -37,6 +37,10 @@ function stageIndex(code: string): number {
   return stageOrder.findIndex((s) => s.code === code);
 }
 
+function stageLabel(code: string): string {
+  return stageOrder.find((s) => s.code === code)?.label || code;
+}
+
 function speakText(text: string) {
   if (!voiceEnabled.value || !text || typeof window === 'undefined' || !('speechSynthesis' in window)) return;
   window.speechSynthesis.cancel();
@@ -202,7 +206,7 @@ onUnmounted(() => {
             <span>{{ session.interviewer.name }}</span>
             <el-tag size="small" type="primary" effect="light">{{ session.interviewer.roleTitle }}</el-tag>
           </div>
-          <div class="text-xs text-slate-500 mt-0.5 flex items-center gap-2">
+          <div class="text-xs text-slate-500 mt-0.5 flex items-center gap-2 tabular-nums">
             <span>轮次 <strong class="text-slate-800">{{ session.roundCount }}</strong> / {{ session.interviewer.maxRounds }}</span>
             <span class="text-slate-300">·</span>
             <span class="inline-flex items-center gap-1 text-blue-600">
@@ -213,18 +217,18 @@ onUnmounted(() => {
         </div>
       </div>
 
-      <!-- 6 阶段胶囊 -->
-      <div class="hidden xl:flex items-center gap-1 bg-slate-100/80 p-1 rounded-full text-[11px]">
+      <!-- 6 阶段胶囊（1024px+ 桌面端默认可见） -->
+      <div class="hidden lg:flex items-center gap-1 bg-slate-100/90 p-1 rounded-full text-[11px]">
         <span
           v-for="(st, idx) in stageOrder"
           :key="st.code"
-          class="px-2.5 py-1 rounded-full font-medium transition"
+          class="px-2 py-0.5 rounded-full font-medium transition whitespace-nowrap"
           :class="
             session.currentStage === st.code
               ? 'bg-blue-600 text-white shadow-xs font-semibold'
               : stageIndex(session.currentStage) > idx
                 ? 'bg-emerald-50 text-emerald-700'
-                : 'text-slate-400'
+                : 'text-slate-500'
           "
         >
           {{ st.label }}
@@ -276,9 +280,17 @@ onUnmounted(() => {
         >
           <div
             class="flex items-center justify-between gap-4 mb-1.5 text-[11px]"
-            :class="msg.role === 'USER' ? 'text-blue-100' : 'text-slate-400'"
+            :class="msg.role === 'USER' ? 'text-blue-100' : 'text-slate-500'"
           >
-            <span>{{ msg.role === 'USER' ? session.candidateName : session.interviewer.name }}</span>
+            <span class="flex items-center gap-2">
+              <span class="font-medium">{{ msg.role === 'USER' ? session.candidateName : session.interviewer.name }}</span>
+              <span
+                v-if="msg.role === 'ASSISTANT' && msg.stage"
+                class="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 text-[10px]"
+              >
+                {{ stageLabel(msg.stage) }}
+              </span>
+            </span>
             <button
               v-if="msg.role === 'ASSISTANT' && msg.content"
               type="button"
@@ -290,6 +302,10 @@ onUnmounted(() => {
             </button>
           </div>
           <div v-if="msg.role === 'USER'" class="whitespace-pre-wrap leading-relaxed">{{ msg.content }}</div>
+          <div v-else-if="!msg.content.trim()" class="flex items-center gap-2 text-xs text-blue-700 py-1">
+            <span class="typing-dots"><span /><span /><span /></span>
+            <span>AI 面试官思考与流式输出中...</span>
+          </div>
           <div v-else class="md-body leading-relaxed" v-html="renderMd(msg.content)" />
 
           <!-- RAG 资料依据折叠卡 -->

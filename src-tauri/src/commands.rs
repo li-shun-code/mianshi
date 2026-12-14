@@ -1761,6 +1761,7 @@ fn extract_json_block(raw: &str) -> &str {
 
 #[tauri::command]
 pub async fn ai_generate_resume(
+    app: AppHandle,
     db: State<'_, DbState>,
     crypto: State<'_, CryptoState>,
     title: String,
@@ -1770,20 +1771,27 @@ pub async fn ai_generate_resume(
 ) -> Result<i64, String> {
     let provider = load_active_runtime_provider(&db, &crypto)?;
     let prompt = format!(
-        "请根据候选人背景按 STAR 法则生成一份专业、量化成果突出的结构化简历，并严格只输出一个合法 JSON 对象（不要输出任何额外说明），结构如下：
+        "请根据候选人背景与项目工程资料按 STAR 法则生成一份专业、架构清晰、量化成果突出的结构化简历，并严格只输出一个合法 JSON 对象（不要输出任何额外说明），结构如下：
 {{\"basicInfo\":{{\"name\":\"\",\"title\":\"\",\"yearsOfExp\":\"\",\"location\":\"\",\"phone\":\"\",\"email\":\"\",\"website\":\"\"}},\"summary\":\"\",\"skillGroups\":[{{\"category\":\"\",\"items\":[\"\"]}}],\"workExperiences\":[{{\"company\":\"\",\"role\":\"\",\"period\":\"\",\"highlights\":[\"\"]}}],\"projectExperiences\":[{{\"name\":\"\",\"role\":\"\",\"period\":\"\",\"techStack\":\"\",\"description\":\"\",\"highlights\":[\"\"]}}],\"educations\":[{{\"school\":\"\",\"major\":\"\",\"degree\":\"\",\"period\":\"\",\"honors\":\"\"}}],\"certifications\":[\"\"]}}
+
+要求：
+- 若下方包含「全项目代码级扫描报告」，请综合所有扫描到的模块架构、技术栈、接口能力、数据模型与核心源码机制（如并发、存储、检索、加密、流式处理、前后端分层等）进行深度提炼，禁止只复述 README 文档的片面描述。
+- 对真实工程规模（文件数、代码行数、接口数、模块数）可转化为客观、不夸大的量化成果表达。
 
 目标岗位：{target_role}
 目标 JD：{target_jd}
-候选人背景草稿：{raw_background}"
+候选人背景与工程资料：
+{}",
+        raw_background.chars().take(18000).collect::<String>()
     );
 
-    let reply = ai_engine::chat_complete(
+    let app_clone = app.clone();
+    let reply = ai_engine::stream_chat(
         &provider,
         &[
             ChatMessage {
                 role: "system".to_string(),
-                content: "你是资深简历优化专家，只输出严格合法的 JSON。".to_string(),
+                content: "你是资深技术简历优化专家与系统架构师，擅长从完整代码仓库中提炼工程亮点，只输出严格合法的 JSON。".to_string(),
             },
             ChatMessage {
                 role: "user".to_string(),
@@ -1791,6 +1799,14 @@ pub async fn ai_generate_resume(
             },
         ],
         0.5,
+        move |delta| {
+            let _ = app_clone.emit(
+                "resume-generate-stream",
+                TextStreamDelta {
+                    delta: delta.to_string(),
+                },
+            );
+        },
     )
     .await?;
 
@@ -1921,6 +1937,51 @@ pub async fn scan_local_project(path: String) -> Result<ProjectScanSummary, Stri
         .map_err(|e| format!("扫描本地项目任务异常: {e}"))?
 }
 
+#[tauri::command]
+pub async fn analyze_project_architecture(
+    app: AppHandle,
+    db: State<'_, DbState>,
+    crypto: State<'_, CryptoState>,
+    project_context: String,
+    target_role: String,
+) -> Result<String, String> {
+    let provider = load_active_runtime_provider(&db, &crypto)?;
+    let prompt = format!(
+        "请作为资深系统架构师与技术简历顾问，深度通读以下全项目代码级扫描报告（目标求职岗位：{target_role}），输出一份结构化、可直接用于撰写大厂简历与面试准备的《项目技术架构与工程亮点白皮书》（Markdown 格式）：\n\
+1. **系统定位与全栈架构全景**（说明各模块职责、前后端/存储/引擎分层协作方式）\n\
+2. **核心模块与源码级实现机制**（必须逐一覆盖扫描到的后端引擎、数据持久化/检索、前端视图、安全或并发机制，禁止只复述 README）\n\
+3. **关键技术难点与工程选型权衡**（结合真实接口、表结构、代码实现提炼 3-4 个深挖点）\n\
+4. **即用型 STAR 简历要点（3-5 条）**（结合真实工程规模指标与技术关键词，可直接写入项目经历）\n\n\
+{}",
+        project_context.chars().take(18000).collect::<String>()
+    );
+
+    let app_clone = app.clone();
+    ai_engine::stream_chat(
+        &provider,
+        &[
+            ChatMessage {
+                role: "system".to_string(),
+                content: "你是资深全栈系统架构师与大厂面试官，只依据真实扫描到的代码模块、接口、表结构与源码摘录进行客观深入分析。".to_string(),
+            },
+            ChatMessage {
+                role: "user".to_string(),
+                content: prompt,
+            },
+        ],
+        0.4,
+        move |delta| {
+            let _ = app_clone.emit(
+                "project-analysis-stream",
+                TextStreamDelta {
+                    delta: delta.to_string(),
+                },
+            );
+        },
+    )
+    .await
+}
+
 fn extract_fenced_block(raw: &str, tag: &str) -> Option<String> {
     let marker = format!("```{tag}");
     let start = raw.find(&marker)?;
@@ -1951,8 +2012,8 @@ pub async fn resume_chat_refine(
     if let Some(pctx) = project_context.as_deref() {
         if !pctx.trim().is_empty() {
             proj_block = format!(
-                "\n\n【用户本机扫描到的真实项目信息（请据此提炼量化亮点与真实技术栈）】\n{}",
-                pctx.chars().take(4200).collect::<String>()
+                "\n\n【用户本机全项目代码级扫描报告（涵盖模块拆解、接口/表结构与跨模块源码，请综合整个项目提炼 STAR 亮点，切勿只根据 README 片面概括）】\n{}",
+                pctx.chars().take(18000).collect::<String>()
             );
         }
     }
@@ -1960,11 +2021,11 @@ pub async fn resume_chat_refine(
     let sys = format!(
         "你是资深技术简历顾问与大厂面试官，正在与候选人实时对话打磨简历（目标岗位：{target_role}）。\n\
 规则：\n\
-1. 先用简洁、专业、友好的中文回应候选人的诉求，给出具体修改思路或追问缺失的量化数据。\n\
+1. 先用简洁、专业、友好的中文回应候选人的诉求，给出具体修改思路；若附带了全项目扫描报告，必须全面结合前后端/核心引擎/数据存储/接口等各模块源码细节来提炼，不要只看 README 写片面内容。\n\
 2. 只要候选人要求修改、补充、润色或基于本地项目生成简历内容，请在回复末尾附带一个完整的更新后简历 JSON 代码块，严格使用 ```resume_json 作为围栏标记（保持 basicInfo、summary、skillGroups、workExperiences、projectExperiences、educations、certifications 结构完整，未修改的字段原样保留）。\n\
 3. 如果候选人只是咨询问题、不需要改简历，则无需输出 ```resume_json 代码块。\n\n\
 【当前简历 JSON】\n{}{proj_block}",
-        resume_json.chars().take(4800).collect::<String>()
+        resume_json.chars().take(5200).collect::<String>()
     );
 
     let mut msgs = vec![ChatMessage {
