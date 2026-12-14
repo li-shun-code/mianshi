@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { onMounted, ref } from 'vue';
 import { ElMessage } from 'element-plus';
+import { Download } from '@element-plus/icons-vue';
 import { marked } from 'marked';
 import { tauriApi, type HistoryItem, type InterviewReportView } from '../api/tauri';
 
@@ -33,30 +34,39 @@ async function exportReportMd() {
 }
 
 function renderMd(md: string): string {
-  return marked.parse(md || '') as string;
+  return marked.parse(md || '', { async: false }) as string;
 }
 
 onMounted(loadHistory);
 </script>
 
 <template>
-  <div class="max-w-6xl mx-auto px-6 py-7 space-y-6">
+  <div class="max-w-6xl mx-auto px-6 py-6 space-y-5">
     <div>
-      <h1 class="text-2xl font-bold text-slate-900">复盘历史记录</h1>
+      <h1 class="text-xl font-bold text-slate-900 tracking-tight">复盘历史记录</h1>
       <p class="text-xs text-slate-500 mt-1">所有面试对话与复盘报告均保存在本地 SQLite 数据库中</p>
     </div>
 
-    <div class="bg-white rounded-2xl border border-blue-100 overflow-hidden shadow-xs">
-      <el-empty v-if="items.length === 0" description="暂无面试记录，去「面试大厅」开启第一场模拟面试吧" />
+    <div class="app-card overflow-hidden">
+      <div v-if="items.length === 0" class="py-14">
+        <el-empty description="暂无面试记录，去「面试大厅」开启第一场模拟面试吧" />
+      </div>
 
       <el-table v-else :data="items" stripe>
-        <el-table-column label="面试官" min-width="150">
-          <template #default="{ row }">{{ row.interviewerEmoji }} {{ row.interviewerName }}</template>
+        <el-table-column label="面试官" min-width="160">
+          <template #default="{ row }">
+            <div class="flex items-center gap-2">
+              <span class="w-6 h-6 rounded-lg bg-blue-50 text-blue-700 border border-blue-100 inline-flex items-center justify-center text-xs font-bold">
+                {{ row.interviewerName.slice(0, 1) }}
+              </span>
+              <span class="font-medium text-slate-800">{{ row.interviewerName }}</span>
+            </div>
+          </template>
         </el-table-column>
         <el-table-column prop="candidateName" label="候选人" width="120" />
-        <el-table-column label="状态" width="140">
+        <el-table-column label="状态" width="120">
           <template #default="{ row }">
-            <el-tag :type="row.status === 'FINISHED' ? 'success' : 'warning'" size="small" round>
+            <el-tag :type="row.status === 'FINISHED' ? 'success' : 'warning'" size="small" effect="light" round>
               {{ row.status === 'FINISHED' ? '已完成' : '进行中' }}
             </el-tag>
           </template>
@@ -64,7 +74,7 @@ onMounted(loadHistory);
         <el-table-column prop="roundCount" label="轮次" width="80" />
         <el-table-column label="综合评分" min-width="170">
           <template #default="{ row }">
-            <el-tag v-if="row.overallScore !== null" type="primary" effect="plain">
+            <el-tag v-if="row.overallScore !== null" type="primary" effect="light">
               {{ row.overallScore }} 分 · {{ row.recommendation }}
             </el-tag>
             <span v-else class="text-slate-400 text-xs">—</span>
@@ -86,13 +96,17 @@ onMounted(loadHistory);
 
     <el-drawer v-model="reportDrawer" title="模拟面试复盘报告" size="680px">
       <div v-if="activeReport" class="space-y-5">
-        <div class="rounded-2xl bg-gradient-to-br from-blue-700 to-sky-500 text-white p-5 flex items-center justify-between">
+        <div class="rounded-xl bg-blue-50/70 border border-blue-100 p-4 flex items-center justify-between">
           <div>
-            <div class="text-xs text-blue-100">综合评估结果</div>
-            <div class="text-2xl font-bold mt-1">{{ activeReport.overallScore }} 分 · {{ activeReport.recommendation }}</div>
+            <div class="text-xs text-slate-500">综合评估结果</div>
+            <div class="text-xl font-bold text-slate-900 mt-1">
+              <span class="text-blue-700 font-mono">{{ activeReport.overallScore }} 分</span>
+              <span class="mx-2 text-slate-300">·</span>
+              <span>{{ activeReport.recommendation }}</span>
+            </div>
           </div>
-          <el-button class="!bg-white !text-blue-700 !border-none" size="small" @click="exportReportMd">
-            📥 导出 Markdown
+          <el-button type="primary" plain size="small" :icon="Download" @click="exportReportMd">
+            导出 Markdown
           </el-button>
         </div>
 

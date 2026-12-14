@@ -3,6 +3,7 @@ use crate::ai_engine::{
 };
 use crate::crypto::CryptoService;
 use crate::db::{DbPathState, DbState};
+use crate::project_scanner::{self, ProjectScanSummary};
 use crate::rag::{self, RagHit};
 use crate::updater::{self, UpdateCheckResult};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -1887,4 +1888,364 @@ pub async fn download_and_install_update(
 #[tauri::command]
 pub fn open_external_url(url: String) -> Result<(), String> {
     updater::open_external_url(&url)
+}
+
+// ============================================================
+// 7. 本地项目扫描、简历实时对话打磨 & 专项刷题测验
+// ============================================================
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TextStreamDelta {
+    delta: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SimpleChatTurn {
+    pub role: String,
+    pub content: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResumeChatReply {
+    pub reply: String,
+    pub updated_resume_json: Option<String>,
+}
+
+#[tauri::command]
+pub async fn scan_local_project(path: String) -> Result<ProjectScanSummary, String> {
+    tokio::task::spawn_blocking(move || project_scanner::scan_project(&path))
+        .await
+        .map_err(|e| format!("扫描本地项目任务异常: {e}"))?
+}
+
+fn extract_fenced_block(raw: &str, tag: &str) -> Option<String> {
+    let marker = format!("```{tag}");
+    let start = raw.find(&marker)?;
+    let after = &raw[start + marker.len()..];
+    let end = after.find("```")?;
+    let body = after[..end].trim();
+    if body.is_empty() {
+        None
+    } else {
+        Some(body.to_string())
+    }
+}
+
+#[tauri::command]
+pub async fn resume_chat_refine(
+    app: AppHandle,
+    db: State<'_, DbState>,
+    crypto: State<'_, CryptoState>,
+    resume_json: String,
+    target_role: String,
+    history: Vec<SimpleChatTurn>,
+    user_message: String,
+    project_context: Option<String>,
+) -> Result<ResumeChatReply, String> {
+    let provider = load_active_runtime_provider(&db, &crypto)?;
+
+    let mut proj_block = String::new();
+    if let Some(pctx) = project_context.as_deref() {
+        if !pctx.trim().is_empty() {
+            proj_block = format!(
+                "\n\n【用户本机扫描到的真实项目信息（请据此提炼量化亮点与真实技术栈）】\n{}",
+                pctx.chars().take(4200).collect::<String>()
+            );
+        }
+    }
+
+    let sys = format!(
+        "你是资深技术简历顾问与大厂面试官，正在与候选人实时对话打磨简历（目标岗位：{target_role}）。\n\
+规则：\n\
+1. 先用简洁、专业、友好的中文回应候选人的诉求，给出具体修改思路或追问缺失的量化数据。\n\
+2. 只要候选人要求修改、补充、润色或基于本地项目生成简历内容，请在回复末尾附带一个完整的更新后简历 JSON 代码块，严格使用 ```resume_json 作为围栏标记（保持 basicInfo、summary、skillGroups、workExperiences、projectExperiences、educations、certifications 结构完整，未修改的字段原样保留）。\n\
+3. 如果候选人只是咨询问题、不需要改简历，则无需输出 ```resume_json 代码块。\n\n\
+【当前简历 JSON】\n{}{proj_block}",
+        resume_json.chars().take(4800).collect::<String>()
+    );
+
+    let mut msgs = vec![ChatMessage {
+        role: "system".to_string(),
+        content: sys,
+    }];
+
+    let start_idx = history.len().saturating_sub(10);
+    for turn in &history[start_idx..] {
+        msgs.push(ChatMessage {
+            role: if turn.role == "user" { "user" } else { "assistant" }.to_string(),
+            content: turn.content.chars().take(2000).collect(),
+        });
+    }
+    msgs.push(ChatMessage {
+        role: "user".to_string(),
+        content: user_message.trim().to_string(),
+    });
+
+    let app_clone = app.clone();
+    let raw_reply = ai_engine::stream_chat(&provider, &msgs, 0.55, move |delta| {
+        let _ = app_clone.emit(
+            "resume-chat-stream",
+            TextStreamDelta {
+                delta: delta.to_string(),
+            },
+        );
+    })
+    .await?;
+
+    let updated_resume_json = extract_fenced_block(&raw_reply, "resume_json")
+        .and_then(|block| serde_json::from_str::<serde_json::Value>(&block).ok())
+        .map(|val| val.to_string());
+
+    let clean_reply = if let Some(start) = raw_reply.find("```resume_json") {
+        let before = raw_reply[..start].trim();
+        if before.is_empty() {
+            "已根据你的要求生成了更新后的简历方案，点击下方「一键应用到简历」即可同步到左侧表单与右侧预览。".to_string()
+        } else {
+            before.to_string()
+        }
+    } else {
+        raw_reply.trim().to_string()
+    };
+
+    Ok(ResumeChatReply {
+        reply: clean_reply,
+        updated_resume_json,
+    })
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuizQuestionItem {
+    pub id: String,
+    pub title: String,
+    pub category: String,
+    pub difficulty: String,
+    pub source_type: String,
+    pub knowledge_ref: String,
+    pub key_points: Vec<String>,
+    pub hint: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuizGenerateResult {
+    pub questions: Vec<QuizQuestionItem>,
+    pub matched_docs: Vec<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuizEvaluationResult {
+    pub score: i64,
+    pub verdict: String,
+    pub strengths: Vec<String>,
+    pub gaps: Vec<String>,
+    pub standard_answer: String,
+    pub deep_explanation: String,
+}
+
+#[tauri::command]
+pub async fn generate_quiz_questions(
+    db: State<'_, DbState>,
+    crypto: State<'_, CryptoState>,
+    resume_text: String,
+    folder_id: Option<i64>,
+    count: Option<usize>,
+    difficulty: Option<String>,
+    focus_topic: Option<String>,
+) -> Result<QuizGenerateResult, String> {
+    let provider = load_active_runtime_provider(&db, &crypto)?;
+    let q_count = count.unwrap_or(5).clamp(2, 12);
+    let diff = difficulty.unwrap_or_else(|| "中高级".to_string());
+    let focus = focus_topic.unwrap_or_default().trim().to_string();
+
+    let hits = {
+        let conn = db.0.lock().map_err(|_| "数据库锁异常".to_string())?;
+        let allowed: Option<Vec<i64>> = if let Some(fid) = folder_id.filter(|&v| v > 0) {
+            let fids = rag::collect_descendant_folder_ids(&conn, fid);
+            let mut doc_ids = Vec::new();
+            for f in fids {
+                if let Ok(mut stmt) =
+                    conn.prepare("SELECT id FROM knowledge_doc WHERE folder_id = ?1")
+                {
+                    if let Ok(rows) = stmt.query_map(params![f], |r| r.get::<_, i64>(0)) {
+                        doc_ids.extend(rows.flatten());
+                    }
+                }
+            }
+            Some(doc_ids)
+        } else {
+            None
+        };
+
+        let query_seed = if !focus.is_empty() {
+            format!("{focus} {}", resume_text.chars().take(400).collect::<String>())
+        } else {
+            resume_text.chars().take(600).collect::<String>()
+        };
+
+        if query_seed.trim().is_empty() {
+            Vec::new()
+        } else {
+            rag::search_fts(&conn, &query_seed, allowed.as_deref(), 6).unwrap_or_default()
+        }
+    };
+
+    let mut matched_docs = Vec::new();
+    let mut rag_block = String::new();
+    if !hits.is_empty() {
+        rag_block.push_str("\n\n【本地知识库命中片段（请结合以下真实资料命题，并在 knowledgeRef 中标明出处）】\n");
+        for (idx, hit) in hits.iter().enumerate() {
+            if !matched_docs.iter().any(|d| d == &hit.heading_path) {
+                matched_docs.push(hit.heading_path.clone());
+            }
+            rag_block.push_str(&format!(
+                "[资料{}] {}\n{}\n",
+                idx + 1,
+                hit.heading_path,
+                hit.content.chars().take(450).collect::<String>()
+            ));
+        }
+    }
+
+    let prompt = format!(
+        "请结合候选人简历与本地知识库资料，精准设计 {q_count} 道高质量技术面试测验题（难度定位：{diff}）。\n\
+要求：\n\
+1. 题目兼顾「简历项目深挖」与「知识库核心原理/场景设计」，直击真实大厂高频考点。\n\
+2. 严格只输出一个合法 JSON 对象，格式如下：\n\
+{{\"questions\":[{{\"id\":\"q1\",\"title\":\"清晰完整的面试题目\",\"category\":\"例如：并发编程 / 简历项目 / 分布式缓存\",\"difficulty\":\"基础/中级/高级\",\"sourceType\":\"简历深挖 或 知识库考点 或 简历×知识库综合\",\"knowledgeRef\":\"命中的知识库出处或简历对应项目名\",\"keyPoints\":[\"考察要点1\",\"考察要点2\",\"考察要点3\"],\"hint\":\"给候选人的思考切入提示（不直接剧透答案）\"}}]}}\n\n\
+重点方向（可选）：{}\n\
+候选人简历内容：\n{}{rag_block}",
+        if focus.is_empty() { "综合考察" } else { &focus },
+        resume_text.chars().take(3200).collect::<String>()
+    );
+
+    let raw = ai_engine::chat_complete(
+        &provider,
+        &[
+            ChatMessage {
+                role: "system".to_string(),
+                content: "你是资深大厂技术面试命题专家，严格只输出合法 JSON。".to_string(),
+            },
+            ChatMessage {
+                role: "user".to_string(),
+                content: prompt,
+            },
+        ],
+        0.5,
+    )
+    .await?;
+
+    let json_str = extract_json_block(&raw);
+    let parsed: serde_json::Value = serde_json::from_str(json_str)
+        .map_err(|e| format!("AI 生成题目 JSON 解析失败，请重试: {e}"))?;
+
+    let questions: Vec<QuizQuestionItem> = parsed
+        .get("questions")
+        .cloned()
+        .and_then(|v| serde_json::from_value(v).ok())
+        .ok_or_else(|| "AI 未返回有效的题目列表，请重试".to_string())?;
+
+    Ok(QuizGenerateResult {
+        questions,
+        matched_docs,
+    })
+}
+
+#[tauri::command]
+pub async fn evaluate_quiz_answer(
+    db: State<'_, DbState>,
+    crypto: State<'_, CryptoState>,
+    question: String,
+    key_points: Vec<String>,
+    user_answer: String,
+    resume_text: Option<String>,
+) -> Result<QuizEvaluationResult, String> {
+    let provider = load_active_runtime_provider(&db, &crypto)?;
+    let is_peek = user_answer.trim().is_empty();
+
+    let prompt = format!(
+        "请作为资深技术面试官，对候选人的作答进行专业评分与深度讲解（若候选人选择直接查看解析则 score 给 0，verdict 给「直接查看解析」）。\n\
+严格只输出一个合法 JSON 对象：\n\
+{{\"score\":85,\"verdict\":\"回答扎实/基本过关/仍需补强/直接查看解析\",\"strengths\":[\"答对的亮点\"],\"gaps\":[\"遗漏的关键点或误区\"],\"standardAnswer\":\"一份结构清晰、可直接用于面试口述的高分参考答案（Markdown 格式）\",\"deepExplanation\":\"底层原理拆解、常见追问陷阱与记忆口诀（Markdown 格式）\"}}\n\n\
+面试题目：{question}\n\
+预设考察要点：{}\n\
+候选人作答：{}\n\
+候选人简历参考（可选）：{}",
+        key_points.join("；"),
+        if is_peek { "（候选人未作答，直接请求查看标准解析与讲解）" } else { user_answer.trim() },
+        resume_text.unwrap_or_default().chars().take(1000).collect::<String>()
+    );
+
+    let raw = ai_engine::chat_complete(
+        &provider,
+        &[
+            ChatMessage {
+                role: "system".to_string(),
+                content: "你是严谨而循循善诱的资深技术面试教练，只输出严格合法的 JSON。".to_string(),
+            },
+            ChatMessage {
+                role: "user".to_string(),
+                content: prompt,
+            },
+        ],
+        0.35,
+    )
+    .await?;
+
+    let json_str = extract_json_block(&raw);
+    serde_json::from_str::<QuizEvaluationResult>(json_str)
+        .map_err(|e| format!("AI 评分解析 JSON 异常，请重试: {e}"))
+}
+
+#[tauri::command]
+pub async fn explain_quiz_followup(
+    app: AppHandle,
+    db: State<'_, DbState>,
+    crypto: State<'_, CryptoState>,
+    question: String,
+    standard_answer: String,
+    history: Vec<SimpleChatTurn>,
+    user_question: String,
+) -> Result<String, String> {
+    let provider = load_active_runtime_provider(&db, &crypto)?;
+
+    let sys = format!(
+        "你是耐心专业的技术面试私教，正在针对一道面试题为候选人做 1v1 深度答疑讲解。\n\
+要求：用通俗易懂、条理清晰的 Markdown 解答候选人的追问，必要时举具体源码/架构/生活类比，让候选人彻底听懂并能在面试中讲出来。\n\n\
+【原面试题】{question}\n\
+【参考答案摘要】{}",
+        standard_answer.chars().take(1800).collect::<String>()
+    );
+
+    let mut msgs = vec![ChatMessage {
+        role: "system".to_string(),
+        content: sys,
+    }];
+
+    let start_idx = history.len().saturating_sub(8);
+    for turn in &history[start_idx..] {
+        msgs.push(ChatMessage {
+            role: if turn.role == "user" { "user" } else { "assistant" }.to_string(),
+            content: turn.content.chars().take(1600).collect(),
+        });
+    }
+    msgs.push(ChatMessage {
+        role: "user".to_string(),
+        content: user_question.trim().to_string(),
+    });
+
+    let app_clone = app.clone();
+    ai_engine::stream_chat(&provider, &msgs, 0.5, move |delta| {
+        let _ = app_clone.emit(
+            "quiz-explain-stream",
+            TextStreamDelta {
+                delta: delta.to_string(),
+            },
+        );
+    })
+    .await
 }

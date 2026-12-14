@@ -5,6 +5,7 @@ import {
   ArrowRight,
   Cpu,
   Document,
+  EditPen,
   FolderOpened,
   Paperclip,
   User,
@@ -25,7 +26,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   (e: 'open-session', id: number): void;
-  (e: 'go-tab', tab: 'interviewers' | 'knowledge' | 'resume' | 'ai-settings'): void;
+  (e: 'go-tab', tab: 'interviewers' | 'knowledge' | 'resume' | 'quiz' | 'ai-settings'): void;
 }>();
 
 const interviewers = ref<InterviewerView[]>([]);
@@ -121,26 +122,29 @@ onMounted(loadData);
 
 <template>
   <div class="max-w-7xl mx-auto px-6 py-6 space-y-6">
-    <!-- 极简高级蓝白 Hero 横幅 -->
-    <div class="relative overflow-hidden rounded-2xl bg-gradient-to-r from-blue-600 via-blue-600 to-sky-500 text-white px-7 py-6 shadow-md shadow-blue-600/15">
-      <div class="pointer-events-none absolute -right-12 -top-12 w-56 h-56 rounded-full bg-white/10 blur-2xl" />
-      <div class="relative flex flex-col md:flex-row md:items-center md:justify-between gap-5">
+    <!-- 浅底高级蓝白欢迎头（告别刺眼大蓝块） -->
+    <div class="app-card relative overflow-hidden px-6 py-5">
+      <div class="pointer-events-none absolute -right-10 -top-12 w-56 h-56 rounded-full bg-blue-100/50 blur-3xl" />
+      <div class="relative flex flex-col md:flex-row md:items-center md:justify-between gap-4">
         <div class="max-w-2xl">
-          <div class="inline-flex items-center gap-2 px-2.5 py-1 rounded-full bg-white/15 border border-white/20 text-[11px] text-blue-50 mb-3">
-            <span class="w-1.5 h-1.5 rounded-full bg-emerald-300" />
-            <span>当前引擎：{{ activeProvider ? activeProvider.name : '未配置（请先接入）' }}</span>
+          <div class="inline-flex items-center gap-2 px-2.5 py-0.5 rounded-full bg-blue-50 border border-blue-100 text-[11px] font-medium text-blue-700 mb-2.5">
+            <span class="w-1.5 h-1.5 rounded-full" :class="activeProvider ? 'bg-emerald-500' : 'bg-amber-500'" />
+            <span>当前引擎：{{ activeProvider ? activeProvider.name : '未配置（点击右侧接入）' }}</span>
           </div>
-          <h1 class="text-2xl font-bold tracking-tight">开启一场真实、犀利的本地 AI 模拟面试</h1>
-          <p class="text-xs text-blue-50/90 mt-2 leading-relaxed">
-            全本地 SQLite + FTS5 资料库检索，支持直连本机 Claude Code / Codex / Pi 或加密 API 模型，面试记录与密钥完全留在本地。
+          <h1 class="text-xl font-bold text-slate-900 tracking-tight">开启一场真实、犀利的本地 AI 模拟面试</h1>
+          <p class="text-xs text-slate-500 mt-1.5 leading-relaxed">
+            全本地 SQLite + FTS5 资料库检索，支持直连本机 Claude Code / Codex / Pi 或加密 API 模型，简历与面试记录完全留在本地。
           </p>
         </div>
-        <div class="flex flex-wrap gap-2.5 shrink-0">
-          <el-button class="!bg-white !text-blue-700 !border-none !font-semibold" :icon="Document" @click="emit('go-tab', 'resume')">
+        <div class="flex flex-wrap gap-2 shrink-0">
+          <el-button type="primary" :icon="EditPen" @click="emit('go-tab', 'quiz')">
+            专项刷题
+          </el-button>
+          <el-button :icon="Document" @click="emit('go-tab', 'resume')">
             简历工坊
           </el-button>
-          <el-button class="!bg-white/15 !text-white !border-white/25 hover:!bg-white/25" :icon="Cpu" @click="emit('go-tab', 'ai-settings')">
-            AI 引擎配置
+          <el-button :icon="Cpu" @click="emit('go-tab', 'ai-settings')">
+            AI 引擎
           </el-button>
         </div>
       </div>
@@ -180,7 +184,7 @@ onMounted(loadData);
     <!-- 面试官卡片区 -->
     <div class="space-y-3.5">
       <div class="flex items-center justify-between">
-        <h2 class="text-base font-bold text-slate-900">选择你的专属 AI 面试官</h2>
+        <h2 class="text-[15px] font-bold text-slate-900">选择你的专属 AI 面试官</h2>
         <el-button text type="primary" size="small" @click="emit('go-tab', 'interviewers')">
           管理面试官
         </el-button>
@@ -195,11 +199,11 @@ onMounted(loadData);
           <div>
             <div class="flex items-start justify-between gap-2">
               <div class="flex items-center gap-3 min-w-0">
-                <div class="w-11 h-11 rounded-xl bg-blue-50 text-blue-700 border border-blue-100 flex items-center justify-center font-bold text-base shrink-0">
+                <div class="w-10 h-10 rounded-xl bg-blue-50 text-blue-700 border border-blue-100 flex items-center justify-center font-bold text-sm shrink-0">
                   {{ item.name.slice(0, 1) }}
                 </div>
                 <div class="min-w-0">
-                  <h3 class="font-bold text-slate-900 text-[15px] truncate">{{ item.name }}</h3>
+                  <h3 class="font-bold text-slate-900 text-[14px] truncate">{{ item.name }}</h3>
                   <p class="text-xs text-slate-500 truncate mt-0.5">{{ item.roleTitle }}</p>
                 </div>
               </div>
@@ -229,7 +233,7 @@ onMounted(loadData);
                 资料 {{ item.resolvedDocCount }} 篇
               </span>
             </div>
-            <el-button type="primary" class="w-full" @click="openStartDialog(item)">
+            <el-button type="primary" plain class="w-full" @click="openStartDialog(item)">
               <span>开始模拟面试</span>
               <el-icon class="ml-1"><ArrowRight /></el-icon>
             </el-button>

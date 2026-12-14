@@ -181,6 +181,53 @@ export interface UpdateDownloadProgress {
   percent: number;
 }
 
+export interface ProjectScanSummary {
+  projectName: string;
+  rootPath: string;
+  fileCount: number;
+  languages: Array<{ language: string; count: number }>;
+  techStack: string[];
+  directoryTree: string;
+  keyFiles: string[];
+  gitCommits: string[];
+  promptContext: string;
+}
+
+export interface SimpleChatTurn {
+  role: 'user' | 'assistant';
+  content: string;
+}
+
+export interface ResumeChatReply {
+  reply: string;
+  updatedResumeJson: string | null;
+}
+
+export interface QuizQuestionItem {
+  id: string;
+  title: string;
+  category: string;
+  difficulty: string;
+  sourceType: string;
+  knowledgeRef: string;
+  keyPoints: string[];
+  hint: string;
+}
+
+export interface QuizGenerateResult {
+  questions: QuizQuestionItem[];
+  matchedDocs: string[];
+}
+
+export interface QuizEvaluationResult {
+  score: number;
+  verdict: string;
+  strengths: string[];
+  gaps: string[];
+  standardAnswer: string;
+  deepExplanation: string;
+}
+
 export const tauriApi = {
   // AI Providers & Local CLIs
   detectLocalClis: () => invoke<LocalCliStatus[]>('detect_local_ai_clis'),
@@ -273,7 +320,70 @@ export const tauriApi = {
       }>;
     }>('ai_optimize_resume', { targetRole, targetJd, contentJson }),
 
-  // Native Desktop File Dialogs
+  // Local Project Scanner & Resume Co-Pilot Chat
+  scanLocalProject: (path: string) => invoke<ProjectScanSummary>('scan_local_project', { path }),
+  resumeChatRefine: (params: {
+    resumeJson: string;
+    targetRole: string;
+    history: SimpleChatTurn[];
+    userMessage: string;
+    projectContext?: string | null;
+  }) =>
+    invoke<ResumeChatReply>('resume_chat_refine', {
+      resumeJson: params.resumeJson,
+      targetRole: params.targetRole,
+      history: params.history,
+      userMessage: params.userMessage,
+      projectContext: params.projectContext ?? null,
+    }),
+  onResumeChatStream: (cb: (payload: { delta: string }) => void): Promise<UnlistenFn> =>
+    listen<{ delta: string }>('resume-chat-stream', (ev) => cb(ev.payload)),
+
+  // Resume + Knowledge Base Quiz & Coaching
+  generateQuizQuestions: (params: {
+    resumeText: string;
+    folderId?: number | null;
+    count?: number;
+    difficulty?: string;
+    focusTopic?: string;
+  }) =>
+    invoke<QuizGenerateResult>('generate_quiz_questions', {
+      resumeText: params.resumeText,
+      folderId: params.folderId ?? null,
+      count: params.count ?? 5,
+      difficulty: params.difficulty ?? '中高级',
+      focusTopic: params.focusTopic ?? '',
+    }),
+  evaluateQuizAnswer: (params: {
+    question: string;
+    keyPoints: string[];
+    userAnswer: string;
+    resumeText?: string | null;
+  }) =>
+    invoke<QuizEvaluationResult>('evaluate_quiz_answer', {
+      question: params.question,
+      keyPoints: params.keyPoints,
+      userAnswer: params.userAnswer,
+      resumeText: params.resumeText ?? null,
+    }),
+  explainQuizFollowup: (params: {
+    question: string;
+    standardAnswer: string;
+    history: SimpleChatTurn[];
+    userQuestion: string;
+  }) => invoke<string>('explain_quiz_followup', params),
+  onQuizExplainStream: (cb: (payload: { delta: string }) => void): Promise<UnlistenFn> =>
+    listen<{ delta: string }>('quiz-explain-stream', (ev) => cb(ev.payload)),
+
+  // Native Desktop File & Directory Dialogs
+  pickDirectory: async (): Promise<string | null> => {
+    const selected = await open({
+      directory: true,
+      multiple: false,
+    });
+    if (!selected) return null;
+    return Array.isArray(selected) ? selected[0] ?? null : selected;
+  },
   pickFiles: async (multiple: boolean, extensions: string[]): Promise<string[]> => {
     const selected = await open({
       multiple,

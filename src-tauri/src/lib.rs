@@ -2,6 +2,7 @@ mod ai_engine;
 mod commands;
 mod crypto;
 mod db;
+mod project_scanner;
 mod rag;
 mod updater;
 
@@ -70,6 +71,11 @@ pub fn run() {
             commands::check_github_update,
             commands::download_and_install_update,
             commands::open_external_url,
+            commands::scan_local_project,
+            commands::resume_chat_refine,
+            commands::generate_quiz_questions,
+            commands::evaluate_quiz_answer,
+            commands::explain_quiz_followup,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Zhimian AI Desktop application");
