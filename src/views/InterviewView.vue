@@ -1,6 +1,13 @@
 <script setup lang="ts">
-import { nextTick, onMounted, onUnmounted, ref } from 'vue';
+import { nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
+import {
+  FolderOpened,
+  Headset,
+  Mute,
+  Promotion,
+  VideoPlay,
+} from '@element-plus/icons-vue';
 import { marked } from 'marked';
 import { tauriApi, type InterviewSessionDetail, type MessageView } from '../api/tauri';
 import type { UnlistenFn } from '@tauri-apps/api/event';
@@ -31,7 +38,7 @@ function stageIndex(code: string): number {
 }
 
 function speakText(text: string) {
-  if (!voiceEnabled.value || typeof window === 'undefined' || !('speechSynthesis' in window)) return;
+  if (!voiceEnabled.value || !text || typeof window === 'undefined' || !('speechSynthesis' in window)) return;
   window.speechSynthesis.cancel();
   const utter = new SpeechSynthesisUtterance(text.replace(/[#*`]/g, ''));
   utter.lang = 'zh-CN';
@@ -48,17 +55,19 @@ function scrollToBottom() {
 }
 
 function renderMd(md: string): string {
-  if (!md) return '<span class="text-slate-400 text-xs">AI 面试官思考中...</span>';
-  return marked.parse(md) as string;
+  if (!md || !md.trim()) {
+    return '<span class="text-slate-400 text-xs">AI 面试官思考中...</span>';
+  }
+  return marked.parse(md, { async: false }) as string;
 }
 
 async function loadSession() {
   try {
     const detail = await tauriApi.getInterviewSession(props.sessionId);
     session.value = detail;
-    messages.value = detail.messages;
+    messages.value = [...detail.messages];
     scrollToBottom();
-    if (messages.value.length === 1 && messages.value[0].role === 'ASSISTANT') {
+    if (messages.value.length === 1 && messages.value[0].role === 'ASSISTANT' && messages.value[0].content) {
       speakText(messages.value[0].content);
     }
   } catch (e: unknown) {
@@ -80,27 +89,44 @@ async function send() {
     citations: [],
     createdAt: '',
   });
-  const assistantMsg: MessageView = {
-    id: Date.now() + 1,
-    role: 'ASSISTANT',
-    stage: session.value.currentStage,
-    content: '',
-    citations: [],
-    createdAt: '',
-  };
-  messages.value.push(assistantMsg);
+  const assistantId = Date.now() + 1;
+  const assistantIndex =
+    messages.value.push({
+      id: assistantId,
+      role: 'ASSISTANT',
+      stage: session.value.currentStage,
+      content: '',
+      citations: [],
+      createdAt: '',
+    }) - 1;
   scrollToBottom();
 
   try {
     const res = await tauriApi.sendInterviewMessage(props.sessionId, text);
-    assistantMsg.content = res.reply;
-    assistantMsg.citations = res.citations;
+    const current = messages.value[assistantIndex];
+    const finalContent = (res.reply || current?.content || '').trim() || '（未收到文本回复，请检查 AI 引擎配置后重试）';
+    // 通过响应式数组索引替换对象，确保 Vue 3 必然触发视图更新
+    messages.value[assistantIndex] = {
+      id: assistantId,
+      role: 'ASSISTANT',
+      stage: res.stage,
+      content: finalContent,
+      citations: res.citations || [],
+      createdAt: '',
+    };
     session.value.currentStage = res.stage;
     session.value.roundCount = res.roundCount;
-    speakText(res.reply);
+    speakText(finalContent);
     scrollToBottom();
   } catch (e: unknown) {
-    assistantMsg.content = `[调用失败] ${String(e)}`;
+    messages.value[assistantIndex] = {
+      id: assistantId,
+      role: 'ASSISTANT',
+      stage: session.value.currentStage,
+      content: `[调用失败] ${String(e)}`,
+      citations: [],
+      createdAt: '',
+    };
     ElMessage.error(String(e));
   } finally {
     sending.value = false;
@@ -131,16 +157,30 @@ async function finishInterview() {
   }
 }
 
+watch(
+  () => props.sessionId,
+  () => {
+    void loadSession();
+  },
+);
+
 onMounted(async () => {
+  try {
+    unlisten = await tauriApi.onInterviewStream((payload) => {
+      if (payload.sessionId !== props.sessionId || !payload.delta) return;
+      const lastIdx = messages.value.length - 1;
+      if (lastIdx >= 0 && messages.value[lastIdx].role === 'ASSISTANT') {
+        messages.value[lastIdx] = {
+          ...messages.value[lastIdx],
+          content: messages.value[lastIdx].content + payload.delta,
+        };
+        scrollToBottom();
+      }
+    });
+  } catch {
+    // 非 Tauri 环境忽略
+  }
   await loadSession();
-  unlisten = await tauriApi.onInterviewStream((payload) => {
-    if (payload.sessionId !== props.sessionId) return;
-    const last = messages.value[messages.value.length - 1];
-    if (last && last.role === 'ASSISTANT') {
-      last.content += payload.delta;
-      scrollToBottom();
-    }
-  });
 });
 
 onUnmounted(() => {
@@ -152,45 +192,56 @@ onUnmounted(() => {
 <template>
   <div v-if="session" class="h-full flex flex-col overflow-hidden">
     <!-- 顶部面试状态条 -->
-    <div class="bg-white border-b border-blue-100 px-5 py-3 flex flex-wrap items-center justify-between gap-3 shrink-0">
+    <div class="bg-white border-b border-slate-200/80 px-5 py-3 flex flex-wrap items-center justify-between gap-3 shrink-0">
       <div class="flex items-center gap-3">
-        <div class="w-10 h-10 rounded-xl bg-blue-50 border border-blue-100 flex items-center justify-center text-xl">
-          {{ session.interviewer.avatarEmoji }}
+        <div class="w-10 h-10 rounded-xl bg-blue-50 text-blue-700 border border-blue-100 flex items-center justify-center font-bold text-sm">
+          {{ session.interviewer.name.slice(0, 1) }}
         </div>
         <div>
           <div class="flex items-center gap-2 font-bold text-sm text-slate-900">
             <span>{{ session.interviewer.name }}</span>
-            <el-tag size="small" effect="plain">{{ session.interviewer.roleTitle }}</el-tag>
+            <el-tag size="small" type="primary" effect="light">{{ session.interviewer.roleTitle }}</el-tag>
           </div>
-          <div class="text-xs text-slate-500 mt-0.5">
-            轮次 <strong>{{ session.roundCount }}</strong> / {{ session.interviewer.maxRounds }} · 📚 绑定资料 {{ session.interviewer.resolvedDocCount }} 篇
+          <div class="text-xs text-slate-500 mt-0.5 flex items-center gap-2">
+            <span>轮次 <strong class="text-slate-800">{{ session.roundCount }}</strong> / {{ session.interviewer.maxRounds }}</span>
+            <span class="text-slate-300">·</span>
+            <span class="inline-flex items-center gap-1 text-blue-600">
+              <el-icon :size="12"><FolderOpened /></el-icon>
+              绑定资料 {{ session.interviewer.resolvedDocCount }} 篇
+            </span>
           </div>
         </div>
       </div>
 
       <!-- 6 阶段胶囊 -->
-      <div class="hidden xl:flex items-center gap-1 bg-blue-50/70 p-1 rounded-full text-[11px]">
+      <div class="hidden xl:flex items-center gap-1 bg-slate-100/80 p-1 rounded-full text-[11px]">
         <span
           v-for="(st, idx) in stageOrder"
           :key="st.code"
-          class="px-2.5 py-1 rounded-full font-semibold transition"
+          class="px-2.5 py-1 rounded-full font-medium transition"
           :class="
             session.currentStage === st.code
-              ? 'bg-blue-600 text-white shadow-xs'
+              ? 'bg-blue-600 text-white shadow-xs font-semibold'
               : stageIndex(session.currentStage) > idx
                 ? 'bg-emerald-50 text-emerald-700'
                 : 'text-slate-400'
           "
         >
-          {{ (stageIndex(session.currentStage) > idx ? '✓ ' : '') + st.label }}
+          {{ st.label }}
         </span>
       </div>
 
       <div class="flex items-center gap-2">
-        <el-button size="small" :type="voiceEnabled ? 'primary' : 'default'" plain @click="voiceEnabled = !voiceEnabled">
-          {{ voiceEnabled ? '🔊 朗读：开' : '🔇 朗读：关' }}
+        <el-button
+          size="small"
+          :type="voiceEnabled ? 'primary' : 'default'"
+          plain
+          :icon="voiceEnabled ? Headset : Mute"
+          @click="voiceEnabled = !voiceEnabled"
+        >
+          {{ voiceEnabled ? '朗读：开' : '朗读：关' }}
         </el-button>
-        <el-button size="small" type="danger" :loading="finishing" @click="finishInterview">
+        <el-button size="small" type="danger" plain :loading="finishing" @click="finishInterview">
           结束并生成报告
         </el-button>
       </div>
@@ -205,29 +256,37 @@ onUnmounted(() => {
         :class="msg.role === 'USER' ? 'flex-row-reverse' : 'flex-row'"
       >
         <div
-          class="w-9 h-9 rounded-xl shrink-0 flex items-center justify-center text-sm shadow-xs"
-          :class="msg.role === 'USER' ? 'bg-blue-600 text-white font-bold' : 'bg-white border border-blue-100 text-lg'"
+          class="w-9 h-9 rounded-xl shrink-0 flex items-center justify-center text-xs font-bold"
+          :class="
+            msg.role === 'USER'
+              ? 'bg-blue-600 text-white'
+              : 'bg-blue-50 text-blue-700 border border-blue-100'
+          "
         >
-          {{ msg.role === 'USER' ? session.candidateName.slice(0, 1) : session.interviewer.avatarEmoji }}
+          {{ msg.role === 'USER' ? session.candidateName.slice(0, 1) : session.interviewer.name.slice(0, 1) }}
         </div>
 
         <div
-          class="max-w-3xl rounded-2xl px-4 py-3 shadow-xs text-sm"
+          class="max-w-3xl rounded-2xl px-4 py-3 text-sm"
           :class="
             msg.role === 'USER'
-              ? 'bg-gradient-to-br from-blue-600 to-sky-500 text-white rounded-tr-sm'
-              : 'bg-white border border-blue-100 text-slate-800 rounded-tl-sm'
+              ? 'bg-blue-600 text-white rounded-tr-sm shadow-xs'
+              : 'bg-white border border-slate-200/80 text-slate-800 rounded-tl-sm shadow-xs'
           "
         >
-          <div class="flex items-center justify-between gap-4 mb-1 text-[11px]" :class="msg.role === 'USER' ? 'text-blue-100' : 'text-slate-400'">
+          <div
+            class="flex items-center justify-between gap-4 mb-1.5 text-[11px]"
+            :class="msg.role === 'USER' ? 'text-blue-100' : 'text-slate-400'"
+          >
             <span>{{ msg.role === 'USER' ? session.candidateName : session.interviewer.name }}</span>
             <button
               v-if="msg.role === 'ASSISTANT' && msg.content"
               type="button"
-              class="hover:text-blue-600 cursor-pointer"
+              class="inline-flex items-center gap-1 hover:text-blue-600 cursor-pointer"
               @click="speakText(msg.content)"
             >
-              🔊 重播
+              <el-icon :size="12"><VideoPlay /></el-icon>
+              <span>重播</span>
             </button>
           </div>
           <div v-if="msg.role === 'USER'" class="whitespace-pre-wrap leading-relaxed">{{ msg.content }}</div>
@@ -235,8 +294,8 @@ onUnmounted(() => {
 
           <!-- RAG 资料依据折叠卡 -->
           <details v-if="msg.citations && msg.citations.length > 0" class="mt-2.5 pt-2 border-t border-slate-100 text-xs">
-            <summary class="cursor-pointer text-emerald-700 font-semibold">
-              📚 本轮检索命中 {{ msg.citations.length }} 条本地资料依据
+            <summary class="cursor-pointer text-blue-700 font-semibold">
+              本轮检索命中 {{ msg.citations.length }} 条本地资料依据
             </summary>
             <div class="mt-2 space-y-1.5">
               <div v-for="c in msg.citations" :key="c.chunkId" class="rounded-xl bg-blue-50/50 border border-blue-100 p-2.5">
@@ -250,7 +309,7 @@ onUnmounted(() => {
     </div>
 
     <!-- 底部输入栏 -->
-    <div class="p-4 bg-white border-t border-blue-100 shrink-0">
+    <div class="p-4 bg-white border-t border-slate-200/80 shrink-0">
       <div class="max-w-4xl mx-auto flex gap-3 items-end">
         <el-input
           v-model="draft"
@@ -261,8 +320,15 @@ onUnmounted(() => {
           @keydown.ctrl.enter.prevent="send"
           @keydown.meta.enter.prevent="send"
         />
-        <el-button type="primary" size="large" :loading="sending" :disabled="!draft.trim()" @click="send">
-          发送 ↵
+        <el-button
+          type="primary"
+          size="large"
+          :icon="Promotion"
+          :loading="sending"
+          :disabled="!draft.trim()"
+          @click="send"
+        >
+          发送
         </el-button>
       </div>
     </div>
