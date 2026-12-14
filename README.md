@@ -32,17 +32,26 @@ npm install
 npm run tauri dev
 ```
 
-### 一键打包安装包
+### 一键打包安装包（macOS & Windows）
 
 - **macOS (`.app` / `.dmg`)**：
   ```bash
+  # 本机架构打包
   ./scripts/build-mac.sh
+
+  # Universal 通用包（同时兼容 Apple Silicon M 系列与 Intel Mac）
+  ./scripts/build-mac.sh --universal
   ```
 - **Windows (`.exe` NSIS / `.msi`)**：
   ```powershell
+  # PowerShell
   .\scripts\build-win.ps1
+
+  # 或 CMD / 双击运行
+  scripts\build-win.bat
   ```
-- **GitHub Actions 自动跨平台构建**：推送 `v*` 标签或手动触发 `.github/workflows/release.yml`，自动产出 macOS (arm64/x64) 与 Windows (x64) 安装包。
+- **GitHub Actions 云端双平台一键构建（在 Mac 上也能直接产出 Windows 安装包）**：
+  - 推送 `v*` 标签自动创建草稿 Release，或在 GitHub Actions 页面手动触发 `Build & Release Desktop App (macOS & Windows)`，即可同时下载 **macOS Universal (`.dmg`)** 与 **Windows x64 (`.exe` / `.msi`)** 安装包。
 
 ## 本地 AI CLI 配置说明
 

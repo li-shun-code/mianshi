@@ -7,7 +7,10 @@
     "dev": "vite",
     "build": "vue-tsc --noEmit && vite build",
     "preview": "vite preview",
-    "tauri": "tauri"
+    "tauri": "tauri",
+    "build:mac": "tauri build --bundles dmg,app",
+    "build:mac:universal": "tauri build --target universal-apple-darwin --bundles dmg,app",
+    "build:win": "tauri build --bundles nsis,msi"
   },
   "dependencies": {
     "@element-plus/icons-vue": "^2.3.1",

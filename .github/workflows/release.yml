@@ -1,4 +1,4 @@
-name: Build & Release Desktop App
+name: Build & Release Desktop App (macOS & Windows)
 
 on:
   push:
@@ -14,12 +14,20 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - platform: macos-latest
-            args: '--target aarch64-apple-darwin'
-          - platform: macos-13
-            args: '--target x86_64-apple-darwin'
-          - platform: windows-latest
-            args: ''
+          - name: macos-universal
+            platform: macos-latest
+            rust_targets: 'aarch64-apple-darwin,x86_64-apple-darwin'
+            args: '--target universal-apple-darwin --bundles dmg,app'
+            artifact_paths: |
+              src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg
+              src-tauri/target/universal-apple-darwin/release/bundle/macos/*.app
+          - name: windows-x64
+            platform: windows-latest
+            rust_targets: 'x86_64-pc-windows-msvc'
+            args: '--target x86_64-pc-windows-msvc --bundles nsis,msi'
+            artifact_paths: |
+              src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
+              src-tauri/target/x86_64-pc-windows-msvc/release/bundle/msi/*.msi
 
     runs-on: ${{ matrix.platform }}
 
@@ -33,10 +41,10 @@ jobs:
           node-version: 20
           cache: 'npm'
 
-      - name: Install Rust stable
+      - name: Install Rust stable & targets
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.platform == 'macos-latest' && 'aarch64-apple-darwin' || (matrix.platform == 'macos-13' && 'x86_64-apple-darwin' || 'x86_64-pc-windows-msvc') }}
+          targets: ${{ matrix.rust_targets }}
 
       - name: Rust cache
         uses: swatinem/rust-cache@v2
@@ -46,14 +54,26 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci
 
-      - name: Build Tauri app
+      - name: Build Tauri installers (tag release)
+        if: startsWith(github.ref, 'refs/tags/v')
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           tagName: v__VERSION__
           releaseName: '智面 AI 桌面版 v__VERSION__'
-          releaseBody: '纯客户端跨平台桌面版（支持 macOS Apple Silicon / Intel 与 Windows x64）。'
-          releaseDraft: false
+          releaseBody: '纯客户端跨平台桌面版：包含 macOS Universal (.dmg，兼容 Apple Silicon & Intel) 与 Windows x64 (.exe / .msi)。'
+          releaseDraft: true
           prerelease: false
           args: ${{ matrix.args }}
+
+      - name: Build Tauri installers (manual workflow_dispatch)
+        if: github.event_name == 'workflow_dispatch'
+        run: npx tauri build ${{ matrix.args }}
+
+      - name: Upload installer artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: zhimian-ai-${{ matrix.name }}
+          path: ${{ matrix.artifact_paths }}
+          if-no-files-found: warn

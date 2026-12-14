@@ -17,7 +17,7 @@ Write-Host "==> 安装前端依赖..." -ForegroundColor Cyan
 npm install
 
 Write-Host "==> 构建 Windows 桌面安装包 (.exe NSIS / .msi)..." -ForegroundColor Cyan
-npm run tauri build
+npm run build:win
 
 Write-Host ""
 Write-Host "构建完成！产物位置：" -ForegroundColor Green
