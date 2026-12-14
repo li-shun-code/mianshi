@@ -2,7 +2,7 @@
 
 全本地运行的 AI 模拟面试、知识库 RAG 检索与简历工坊桌面应用。无需 Java 后端或 Docker 容器，开箱即用，原生支持 **macOS (Apple Silicon / Intel)** 与 **Windows (x64)**。
 
-> 原 Spring Boot + Docker 服务端版本已完整保留在 `main` 分支，当前 `tauri-desktop` 分支为纯桌面客户端重构版。
+> 当前 `main` 分支为纯桌面客户端版本；原 Spring Boot + Docker 服务端版本已完整备份在 `server-springboot` 分支。
 
 ## 核心特性
 
