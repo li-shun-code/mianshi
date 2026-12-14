@@ -1,8 +1,9 @@
 use rusqlite::Connection;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 pub struct DbState(pub Mutex<Connection>);
+pub struct DbPathState(pub PathBuf);
 
 pub fn init_db(data_dir: &Path) -> Result<Connection, String> {
     std::fs::create_dir_all(data_dir).map_err(|e| format!("创建数据目录失败: {e}"))?;
@@ -12,7 +13,9 @@ pub fn init_db(data_dir: &Path) -> Result<Connection, String> {
     conn.execute_batch(
         r#"
         PRAGMA journal_mode = WAL;
-        PRAGMA busy_timeout = 5000;
+        PRAGMA synchronous = NORMAL;
+        PRAGMA temp_store = MEMORY;
+        PRAGMA busy_timeout = 10000;
         PRAGMA foreign_keys = ON;
 
         CREATE TABLE IF NOT EXISTS ai_provider (
@@ -153,6 +156,12 @@ pub fn init_db(data_dir: &Path) -> Result<Connection, String> {
             created_at     TEXT NOT NULL,
             FOREIGN KEY (resume_id) REFERENCES resume_doc(id) ON DELETE CASCADE
         );
+
+        CREATE INDEX IF NOT EXISTS idx_knowledge_folder_parent ON knowledge_folder(parent_id);
+        CREATE INDEX IF NOT EXISTS idx_knowledge_doc_folder ON knowledge_doc(folder_id);
+        CREATE INDEX IF NOT EXISTS idx_knowledge_doc_name ON knowledge_doc(file_name);
+        CREATE INDEX IF NOT EXISTS idx_knowledge_chunk_doc ON knowledge_chunk(doc_id);
+        CREATE INDEX IF NOT EXISTS idx_interview_msg_session ON interview_message(session_id);
         "#,
     )
     .map_err(|e| format!("初始化 SQLite 表结构失败: {e}"))?;

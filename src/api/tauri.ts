@@ -56,6 +56,24 @@ export interface FolderItem {
   parentId: number;
   name: string;
   fullPath: string;
+  docCount: number;
+}
+
+export interface KnowledgeFolderSummary {
+  folders: FolderItem[];
+  totalDocs: number;
+  totalChunks: number;
+}
+
+export interface PagedDocsResult {
+  items: DocItem[];
+  total: number;
+}
+
+export interface KnowledgeImportProgress {
+  current: number;
+  total: number;
+  fileName: string;
 }
 
 export interface DocItem {
@@ -177,13 +195,19 @@ export const tauriApi = {
   saveInterviewer: (req: Record<string, unknown>) => invoke<number>('save_interviewer', { req }),
   deleteInterviewer: (id: number) => invoke<void>('delete_interviewer', { id }),
 
-  // Knowledge Base
+  // Knowledge Base (Paginated & Async Batch)
   getKnowledgeOverview: () => invoke<{ folders: FolderItem[]; docs: DocItem[] }>('get_knowledge_overview'),
+  listKnowledgeFolders: () => invoke<KnowledgeFolderSummary>('list_knowledge_folders'),
+  listKnowledgeDocs: (folderId: number, keyword = '', page = 1, pageSize = 30) =>
+    invoke<PagedDocsResult>('list_knowledge_docs', { folderId, keyword, page, pageSize }),
   createKnowledgeFolder: (parentId: number, name: string) =>
     invoke<number>('create_knowledge_folder', { parentId, name }),
   deleteKnowledgeFolder: (folderId: number) => invoke<void>('delete_knowledge_folder', { folderId }),
+  clearKnowledgeBase: () => invoke<void>('clear_knowledge_base'),
   importKnowledgeFiles: (folderId: number, paths: string[]) =>
     invoke<number>('import_knowledge_files', { folderId, paths }),
+  onKnowledgeImportProgress: (cb: (payload: KnowledgeImportProgress) => void): Promise<UnlistenFn> =>
+    listen<KnowledgeImportProgress>('knowledge-import-progress', (ev) => cb(ev.payload)),
   deleteKnowledgeDoc: (docId: number) => invoke<void>('delete_knowledge_doc', { docId }),
   getDocChunks: (docId: number) =>
     invoke<Array<{ id: number; chunkIndex: number; headingPath: string; content: string }>>('get_doc_chunks', {

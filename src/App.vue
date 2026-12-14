@@ -1,6 +1,16 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref } from 'vue';
+import { markRaw, onBeforeUnmount, onMounted, ref, type Component } from 'vue';
 import { ElMessage } from 'element-plus';
+import {
+  Cpu,
+  DataAnalysis,
+  Document,
+  FolderOpened,
+  Microphone,
+  Monitor,
+  Refresh,
+  User,
+} from '@element-plus/icons-vue';
 import type { UnlistenFn } from '@tauri-apps/api/event';
 import {
   tauriApi,
@@ -24,7 +34,6 @@ const activeProvider = ref<AiProviderView | null>(null);
 const presetResumeText = ref<string>('');
 const presetCandidateName = ref<string>('');
 
-// GitHub 自动更新状态
 const appVersion = ref('1.0.0');
 const checkingUpdate = ref(false);
 const downloadingUpdate = ref(false);
@@ -33,13 +42,13 @@ const updateInfo = ref<UpdateCheckResult | null>(null);
 const downloadProgress = ref<UpdateDownloadProgress>({ downloaded: 0, total: 0, percent: 0 });
 let unlistenProgress: UnlistenFn | null = null;
 
-const navItems: Array<{ key: TabKey; label: string; icon: string }> = [
-  { key: 'hall', label: '面试大厅', icon: '🎯' },
-  { key: 'interviewers', label: '面试官管理', icon: '🧑‍💼' },
-  { key: 'knowledge', label: '树形资料库', icon: '📚' },
-  { key: 'resume', label: '简历工坊', icon: '📄' },
-  { key: 'history', label: '复盘历史', icon: '📊' },
-  { key: 'ai-settings', label: 'AI 引擎配置', icon: '⚡' },
+const navItems: Array<{ key: TabKey; label: string; icon: Component }> = [
+  { key: 'hall', label: '面试大厅', icon: markRaw(Monitor) },
+  { key: 'interviewers', label: '面试官管理', icon: markRaw(User) },
+  { key: 'knowledge', label: '本地资料库', icon: markRaw(FolderOpened) },
+  { key: 'resume', label: '简历工坊', icon: markRaw(Document) },
+  { key: 'history', label: '复盘历史', icon: markRaw(DataAnalysis) },
+  { key: 'ai-settings', label: 'AI 引擎配置', icon: markRaw(Cpu) },
 ];
 
 async function refreshActiveProvider() {
@@ -60,17 +69,6 @@ function providerTypeLabel(t?: string): string {
     custom_cli: '自定义 CLI',
   };
   return (t && map[t]) || '未配置';
-}
-
-function openSession(sessionId: number) {
-  activeSessionId.value = sessionId;
-  activeTab.value = 'interview';
-}
-
-function launchFromResume(payload: { candidateName: string; resumeText: string }) {
-  presetCandidateName.value = payload.candidateName;
-  presetResumeText.value = payload.resumeText;
-  activeTab.value = 'hall';
 }
 
 function formatBytes(bytes: number): string {
@@ -131,6 +129,17 @@ async function openReleasePage() {
   }
 }
 
+function openSession(sessionId: number) {
+  activeSessionId.value = sessionId;
+  activeTab.value = 'interview';
+}
+
+function launchFromResume(payload: { candidateName: string; resumeText: string }) {
+  presetCandidateName.value = payload.candidateName;
+  presetResumeText.value = payload.resumeText;
+  activeTab.value = 'hall';
+}
+
 onMounted(async () => {
   await refreshActiveProvider();
   try {
@@ -155,34 +164,36 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="h-screen w-screen flex overflow-hidden bg-blue-mesh text-slate-900">
-    <!-- 左侧纯白桌面导航栏 -->
-    <aside class="w-60 shrink-0 bg-white border-r border-blue-100 flex flex-col justify-between shadow-sm">
+  <div class="h-screen w-screen flex overflow-hidden bg-blue-mesh text-slate-900 select-none">
+    <!-- 左侧纯白极简桌面导航栏 -->
+    <aside class="w-56 shrink-0 bg-white/95 backdrop-blur border-r border-slate-200/80 flex flex-col justify-between">
       <div>
-        <div class="px-5 py-5 border-b border-blue-50 flex items-center gap-3">
-          <div class="w-10 h-10 rounded-xl bg-gradient-to-br from-blue-600 to-sky-500 text-white flex items-center justify-center font-bold text-lg shadow-md shadow-blue-500/25">
+        <!-- Brand -->
+        <div class="px-4 py-5 border-b border-slate-100 flex items-center gap-3">
+          <div class="w-9 h-9 rounded-xl bg-gradient-to-br from-blue-600 to-sky-500 text-white flex items-center justify-center font-bold text-base shadow-sm shadow-blue-600/25">
             智
           </div>
-          <div>
-            <div class="font-bold text-slate-900 text-[15px] tracking-tight">智面 AI 桌面版</div>
-            <div class="text-[10px] text-blue-500 font-semibold tracking-wider">LOCAL DESKTOP APP</div>
+          <div class="min-w-0">
+            <div class="font-bold text-slate-900 text-[15px] leading-tight tracking-tight">智面 AI</div>
+            <div class="text-[11px] text-slate-400 mt-0.5">本地面试与简历工坊</div>
           </div>
         </div>
 
+        <!-- Navigation -->
         <nav class="p-3 space-y-1">
           <button
             v-for="item in navItems"
             :key="item.key"
             type="button"
             @click="activeTab = item.key"
-            class="w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-medium transition cursor-pointer"
+            class="w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-[13px] font-medium transition-all cursor-pointer"
             :class="
               activeTab === item.key
-                ? 'bg-blue-600 text-white shadow-sm shadow-blue-500/25'
-                : 'text-slate-600 hover:bg-blue-50 hover:text-blue-700'
+                ? 'bg-blue-600 text-white shadow-sm shadow-blue-600/20'
+                : 'text-slate-600 hover:bg-blue-50/80 hover:text-blue-700'
             "
           >
-            <span class="text-base">{{ item.icon }}</span>
+            <el-icon :size="16"><component :is="item.icon" /></el-icon>
             <span>{{ item.label }}</span>
           </button>
 
@@ -190,63 +201,63 @@ onBeforeUnmount(() => {
             v-if="activeSessionId"
             type="button"
             @click="activeTab = 'interview'"
-            class="w-full flex items-center gap-3 px-3.5 py-2.5 rounded-xl text-sm font-medium transition cursor-pointer mt-2 border"
+            class="w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-[13px] font-medium transition-all cursor-pointer mt-2 border"
             :class="
               activeTab === 'interview'
-                ? 'bg-sky-500 text-white border-sky-500 shadow-sm'
-                : 'bg-blue-50/70 text-blue-700 border-blue-200 hover:bg-blue-100'
+                ? 'bg-sky-600 text-white border-sky-600 shadow-sm'
+                : 'bg-blue-50/70 text-blue-700 border-blue-200/80 hover:bg-blue-100/70'
             "
           >
-            <span>🎙️</span>
-            <span>当前面试间 #{{ activeSessionId }}</span>
+            <el-icon :size="16"><Microphone /></el-icon>
+            <span class="truncate">面试间 #{{ activeSessionId }}</span>
           </button>
         </nav>
       </div>
 
-      <!-- 底部当前 AI 引擎状态卡 + 版本与更新检查 -->
-      <div class="p-3.5 border-t border-blue-50 space-y-2.5">
+      <!-- 底部 AI 引擎状态卡 + 版本与更新检查 -->
+      <div class="p-3 border-t border-slate-100 space-y-2.5">
         <div
           @click="activeTab = 'ai-settings'"
-          class="rounded-2xl p-3 border cursor-pointer transition"
+          class="rounded-xl p-3 border cursor-pointer transition-all"
           :class="
             activeProvider
-              ? 'bg-blue-50/70 border-blue-200 hover:bg-blue-50'
-              : 'bg-amber-50 border-amber-200 hover:bg-amber-100/70'
+              ? 'bg-slate-50/90 border-slate-200/80 hover:border-blue-300 hover:bg-blue-50/40'
+              : 'bg-amber-50/80 border-amber-200 hover:bg-amber-50'
           "
         >
           <div class="flex items-center justify-between text-[11px] font-semibold">
             <span class="flex items-center gap-1.5" :class="activeProvider ? 'text-blue-700' : 'text-amber-700'">
               <span
                 class="w-2 h-2 rounded-full"
-                :class="activeProvider ? 'bg-emerald-500 animate-pulse' : 'bg-amber-500'"
+                :class="activeProvider ? 'bg-emerald-500' : 'bg-amber-500'"
               />
-              {{ activeProvider ? providerTypeLabel(activeProvider.providerType) : '未配置 AI 引擎' }}
+              {{ activeProvider ? providerTypeLabel(activeProvider.providerType) : '未配置引擎' }}
             </span>
-            <span class="text-[10px] text-slate-400">切换 →</span>
+            <span class="text-[10px] text-slate-400">切换</span>
           </div>
-          <div class="text-xs font-bold text-slate-900 truncate mt-1">
-            {{ activeProvider ? activeProvider.name : '点击接入模型 / 本地 CLI' }}
+          <div class="text-xs font-semibold text-slate-800 truncate mt-1">
+            {{ activeProvider ? activeProvider.name : '点击接入模型 / CLI' }}
           </div>
-          <div v-if="activeProvider?.modelName" class="text-[11px] font-mono text-slate-500 truncate mt-0.5">
+          <div v-if="activeProvider?.modelName" class="text-[11px] font-mono text-slate-400 truncate mt-0.5">
             {{ activeProvider.modelName }}
           </div>
         </div>
 
-        <div class="flex items-center justify-between px-1.5 text-[11px] text-slate-500">
+        <div class="flex items-center justify-between px-1 text-[11px] text-slate-400">
           <span class="font-mono">v{{ appVersion }}</span>
           <button
             type="button"
             :disabled="checkingUpdate"
             @click="updateInfo?.hasUpdate ? (updateDialogVisible = true) : checkForUpdates(false)"
-            class="inline-flex items-center gap-1.5 text-blue-600 hover:text-blue-700 font-medium cursor-pointer disabled:opacity-50"
+            class="inline-flex items-center gap-1 text-blue-600 hover:text-blue-700 font-medium cursor-pointer disabled:opacity-50"
           >
-            <span v-if="updateInfo?.hasUpdate" class="w-2 h-2 rounded-full bg-blue-600 animate-ping" />
+            <el-icon :size="12" :class="{ 'animate-spin': checkingUpdate }"><Refresh /></el-icon>
             <span>
               {{
                 checkingUpdate
-                  ? '检查中...'
+                  ? '检查中'
                   : updateInfo?.hasUpdate
-                    ? `新版本 v${updateInfo.latestVersion}`
+                    ? `更新 v${updateInfo.latestVersion}`
                     : '检查更新'
               }}
             </span>
@@ -256,7 +267,7 @@ onBeforeUnmount(() => {
     </aside>
 
     <!-- 主内容区 -->
-    <main class="flex-1 min-w-0 h-full overflow-y-auto">
+    <main class="flex-1 min-w-0 h-full overflow-y-auto select-text">
       <HallView
         v-if="activeTab === 'hall'"
         :active-provider="activeProvider"
@@ -277,7 +288,7 @@ onBeforeUnmount(() => {
       <AiSettingsView v-else-if="activeTab === 'ai-settings'" @updated="refreshActiveProvider" />
     </main>
 
-    <!-- GitHub 自动更新弹窗（Element Plus 蓝白样式） -->
+    <!-- GitHub 自动更新弹窗 -->
     <el-dialog
       v-model="updateDialogVisible"
       title="发现新版本"
@@ -286,16 +297,14 @@ onBeforeUnmount(() => {
       :show-close="!downloadingUpdate"
     >
       <div v-if="updateInfo" class="space-y-4">
-        <div class="rounded-xl bg-blue-50/80 border border-blue-100 p-3.5 flex items-center justify-between">
+        <div class="rounded-xl bg-blue-50/70 border border-blue-100 p-3.5 flex items-center justify-between">
           <div>
             <div class="text-xs text-slate-500">GitHub 最新正式版</div>
             <div class="text-base font-bold text-slate-900 mt-0.5">{{ updateInfo.releaseName }}</div>
           </div>
-          <div class="text-right">
-            <span class="inline-flex items-center px-2.5 py-1 rounded-full text-xs font-semibold bg-blue-600 text-white">
-              v{{ updateInfo.currentVersion }} → v{{ updateInfo.latestVersion }}
-            </span>
-          </div>
+          <span class="inline-flex items-center px-2.5 py-1 rounded-full text-xs font-semibold bg-blue-600 text-white">
+            v{{ updateInfo.currentVersion }} → v{{ updateInfo.latestVersion }}
+          </span>
         </div>
 
         <div v-if="updateInfo.assetName" class="text-xs text-slate-600 flex items-center justify-between bg-slate-50 rounded-lg px-3 py-2 border border-slate-100">

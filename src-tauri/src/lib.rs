@@ -7,7 +7,7 @@ mod updater;
 
 use commands::CryptoState;
 use crypto::CryptoService;
-use db::DbState;
+use db::{DbPathState, DbState};
 use std::sync::Mutex;
 use tauri::Manager;
 
@@ -27,6 +27,7 @@ pub fn run() {
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
 
             app.manage(CryptoState(crypto));
+            app.manage(DbPathState(data_dir.join("zhimian.db")));
             app.manage(DbState(Mutex::new(conn)));
             Ok(())
         })
@@ -41,8 +42,11 @@ pub fn run() {
             commands::save_interviewer,
             commands::delete_interviewer,
             commands::get_knowledge_overview,
+            commands::list_knowledge_folders,
+            commands::list_knowledge_docs,
             commands::create_knowledge_folder,
             commands::delete_knowledge_folder,
+            commands::clear_knowledge_base,
             commands::import_knowledge_files,
             commands::delete_knowledge_doc,
             commands::get_doc_chunks,

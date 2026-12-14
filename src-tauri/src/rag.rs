@@ -201,74 +201,125 @@ pub fn ingest_text_doc(
     Ok(doc_id)
 }
 
-pub fn import_local_file(conn: &Connection, folder_id: i64, path: &Path) -> Result<usize, String> {
-    let file_name = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("document.txt");
-    let ext = path
-        .extension()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
+pub fn import_local_files_batch<F>(
+    conn: &mut Connection,
+    folder_id: i64,
+    paths: &[String],
+    mut on_progress: F,
+) -> Result<usize, String>
+where
+    F: FnMut(usize, usize, &str),
+{
+    let mut total_imported = 0usize;
+    let total_paths = paths.len();
 
-    if ext == "zip" {
-        let file = File::open(path).map_err(|e| format!("打开 ZIP 文件失败: {e}"))?;
-        let mut archive = zip::ZipArchive::new(file).map_err(|e| format!("解析 ZIP 失败: {e}"))?;
-        let mut imported = 0usize;
-        for i in 0..archive.len() {
-            let mut entry = archive.by_index(i).map_err(|e| format!("读取压缩项失败: {e}"))?;
-            if entry.is_dir() {
-                continue;
+    for (p_idx, raw_path) in paths.iter().enumerate() {
+        let path = Path::new(raw_path);
+        let file_name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("document.txt");
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+
+        if ext == "zip" {
+            let file = File::open(path).map_err(|e| format!("打开 ZIP 文件失败: {e}"))?;
+            let mut archive =
+                zip::ZipArchive::new(file).map_err(|e| format!("解析 ZIP 失败: {e}"))?;
+            let archive_len = archive.len();
+            // 分批事务提交（每 200 篇提交一次），避免几千篇文档逐条 fsync 卡死，同时保持 WAL 体积可控
+            let mut idx = 0usize;
+            while idx < archive_len {
+                let batch_end = (idx + 200).min(archive_len);
+                let tx = conn
+                    .transaction()
+                    .map_err(|e| format!("开启批量导入事务失败: {e}"))?;
+                for i in idx..batch_end {
+                    let mut entry = archive
+                        .by_index(i)
+                        .map_err(|e| format!("读取压缩项失败: {e}"))?;
+                    if entry.is_dir() {
+                        continue;
+                    }
+                    let raw_name = entry.name().replace('\\', "/");
+                    if raw_name.contains("..")
+                        || raw_name.starts_with('/')
+                        || raw_name.contains("__MACOSX")
+                    {
+                        continue;
+                    }
+                    let entry_ext = Path::new(&raw_name)
+                        .extension()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    if !matches!(
+                        entry_ext.as_str(),
+                        "md" | "markdown" | "txt" | "json" | "yaml" | "yml"
+                    ) {
+                        continue;
+                    }
+                    let mut buf = String::new();
+                    if entry.read_to_string(&mut buf).is_err() || buf.trim().is_empty() {
+                        continue;
+                    }
+                    let parts: Vec<&str> = raw_name.split('/').filter(|s| !s.is_empty()).collect();
+                    if parts.is_empty() {
+                        continue;
+                    }
+                    let sub_dirs = &parts[..parts.len() - 1];
+                    let leaf = parts[parts.len() - 1];
+                    let target_folder = ensure_folder_path(&tx, folder_id, sub_dirs)?;
+                    ingest_text_doc(&tx, target_folder, leaf, &raw_name, &entry_ext, &buf)?;
+                    total_imported += 1;
+                    if total_imported % 25 == 0 || i + 1 == archive_len {
+                        on_progress(i + 1, archive_len, leaf);
+                    }
+                }
+                tx.commit()
+                    .map_err(|e| format!("提交批量导入事务失败: {e}"))?;
+                idx = batch_end;
             }
-            let raw_name = entry.name().replace('\\', "/");
-            if raw_name.contains("..") || raw_name.starts_with('/') || raw_name.contains("__MACOSX") {
-                continue;
-            }
-            let entry_ext = Path::new(&raw_name)
-                .extension()
-                .and_then(|s| s.to_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            if !matches!(entry_ext.as_str(), "md" | "markdown" | "txt" | "json" | "yaml" | "yml") {
-                continue;
-            }
-            let mut buf = String::new();
-            if entry.read_to_string(&mut buf).is_err() || buf.trim().is_empty() {
-                continue;
-            }
-            let parts: Vec<&str> = raw_name.split('/').filter(|s| !s.is_empty()).collect();
-            if parts.is_empty() {
-                continue;
-            }
-            let sub_dirs = &parts[..parts.len() - 1];
-            let leaf = parts[parts.len() - 1];
-            let target_folder = ensure_folder_path(conn, folder_id, sub_dirs)?;
-            ingest_text_doc(conn, target_folder, leaf, &raw_name, &entry_ext, &buf)?;
-            imported += 1;
+        } else {
+            let content = std::fs::read_to_string(path)
+                .map_err(|e| format!("读取文件内容失败（支持 UTF-8 文本/Markdown/ZIP）：{e}"))?;
+            let tx = conn
+                .transaction()
+                .map_err(|e| format!("开启导入事务失败: {e}"))?;
+            let folder_prefix = if folder_id == 0 {
+                String::new()
+            } else {
+                tx.query_row(
+                    "SELECT full_path FROM knowledge_folder WHERE id = ?1",
+                    params![folder_id],
+                    |r| r.get::<_, String>(0),
+                )
+                .unwrap_or_default()
+            };
+            let rel_path = if folder_prefix.is_empty() {
+                file_name.to_string()
+            } else {
+                format!("{folder_prefix}/{file_name}")
+            };
+            ingest_text_doc(
+                &tx,
+                folder_id,
+                file_name,
+                &rel_path,
+                if ext.is_empty() { "txt" } else { &ext },
+                &content,
+            )?;
+            tx.commit()
+                .map_err(|e| format!("提交导入事务失败: {e}"))?;
+            total_imported += 1;
+            on_progress(p_idx + 1, total_paths.max(1), file_name);
         }
-        return Ok(imported);
     }
 
-    let content = std::fs::read_to_string(path)
-        .map_err(|e| format!("读取文件内容失败（当前支持 UTF-8 文本/Markdown/ZIP）：{e}"))?;
-    let folder_prefix = if folder_id == 0 {
-        String::new()
-    } else {
-        conn.query_row(
-            "SELECT full_path FROM knowledge_folder WHERE id = ?1",
-            params![folder_id],
-            |r| r.get::<_, String>(0),
-        )
-        .unwrap_or_default()
-    };
-    let rel_path = if folder_prefix.is_empty() {
-        file_name.to_string()
-    } else {
-        format!("{folder_prefix}/{file_name}")
-    };
-    ingest_text_doc(conn, folder_id, file_name, &rel_path, if ext.is_empty() { "txt" } else { &ext }, &content)?;
-    Ok(1)
+    Ok(total_imported)
 }
 
 pub fn collect_descendant_folder_ids(conn: &Connection, root_folder_id: i64) -> Vec<i64> {

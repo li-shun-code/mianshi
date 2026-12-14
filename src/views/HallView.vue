@@ -2,6 +2,14 @@
 import { onMounted, ref, watch } from 'vue';
 import { ElMessage } from 'element-plus';
 import {
+  ArrowRight,
+  Cpu,
+  Document,
+  FolderOpened,
+  Paperclip,
+  User,
+} from '@element-plus/icons-vue';
+import {
   tauriApi,
   type AiProviderView,
   type InterviewerView,
@@ -22,6 +30,7 @@ const emit = defineEmits<{
 
 const interviewers = ref<InterviewerView[]>([]);
 const resumes = ref<ResumeSummary[]>([]);
+const totalDocs = ref(0);
 const startDialogVisible = ref(false);
 const starting = ref(false);
 const selectedInterviewer = ref<InterviewerView | null>(null);
@@ -31,9 +40,14 @@ const selectedResumeId = ref<number | undefined>(undefined);
 
 async function loadData() {
   try {
-    const [iv, rs] = await Promise.all([tauriApi.listInterviewers(), tauriApi.listResumes()]);
+    const [iv, rs, kb] = await Promise.all([
+      tauriApi.listInterviewers(),
+      tauriApi.listResumes(),
+      tauriApi.listKnowledgeFolders(),
+    ]);
     interviewers.value = iv;
     resumes.value = rs;
+    totalDocs.value = kb.totalDocs;
   } catch (e: unknown) {
     ElMessage.error(String(e));
   }
@@ -106,72 +120,119 @@ onMounted(loadData);
 </script>
 
 <template>
-  <div class="max-w-6xl mx-auto px-6 py-7 space-y-6">
-    <!-- 蓝白 Hero 横幅 -->
-    <div class="relative overflow-hidden rounded-3xl bg-gradient-to-br from-blue-700 via-blue-600 to-sky-500 text-white p-7 shadow-lg shadow-blue-600/15">
+  <div class="max-w-7xl mx-auto px-6 py-6 space-y-6">
+    <!-- 极简高级蓝白 Hero 横幅 -->
+    <div class="relative overflow-hidden rounded-2xl bg-gradient-to-r from-blue-600 via-blue-600 to-sky-500 text-white px-7 py-6 shadow-md shadow-blue-600/15">
+      <div class="pointer-events-none absolute -right-12 -top-12 w-56 h-56 rounded-full bg-white/10 blur-2xl" />
       <div class="relative flex flex-col md:flex-row md:items-center md:justify-between gap-5">
         <div class="max-w-2xl">
-          <div class="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-white/15 border border-white/20 text-xs text-blue-50 mb-3">
-            <span class="w-2 h-2 rounded-full bg-emerald-300 animate-pulse" />
-            <span>
-              纯客户端桌面引擎 · 当前 AI：
-              <strong class="text-white">{{ activeProvider ? activeProvider.name : '未配置（请先接入）' }}</strong>
-            </span>
+          <div class="inline-flex items-center gap-2 px-2.5 py-1 rounded-full bg-white/15 border border-white/20 text-[11px] text-blue-50 mb-3">
+            <span class="w-1.5 h-1.5 rounded-full bg-emerald-300" />
+            <span>当前引擎：{{ activeProvider ? activeProvider.name : '未配置（请先接入）' }}</span>
           </div>
           <h1 class="text-2xl font-bold tracking-tight">开启一场真实、犀利的本地 AI 模拟面试</h1>
           <p class="text-xs text-blue-50/90 mt-2 leading-relaxed">
-            数据与知识库 100% 存储在本地 SQLite（WAL + FTS5 无向量检索），支持直连本机 Claude Code / Codex / Pi 或加密 API 模型。
+            全本地 SQLite + FTS5 资料库检索，支持直连本机 Claude Code / Codex / Pi 或加密 API 模型，面试记录与密钥完全留在本地。
           </p>
         </div>
-        <div class="flex flex-wrap gap-2 shrink-0">
-          <el-button class="!bg-white !text-blue-700 !border-none font-semibold" @click="emit('go-tab', 'resume')">
-            📄 简历工坊
+        <div class="flex flex-wrap gap-2.5 shrink-0">
+          <el-button class="!bg-white !text-blue-700 !border-none !font-semibold" :icon="Document" @click="emit('go-tab', 'resume')">
+            简历工坊
           </el-button>
-          <el-button class="!bg-white/15 !text-white !border-white/25 hover:!bg-white/25" @click="emit('go-tab', 'ai-settings')">
-            ⚡ AI 引擎配置
+          <el-button class="!bg-white/15 !text-white !border-white/25 hover:!bg-white/25" :icon="Cpu" @click="emit('go-tab', 'ai-settings')">
+            AI 引擎配置
           </el-button>
         </div>
       </div>
     </div>
 
-    <div class="flex items-center justify-between">
-      <h2 class="text-lg font-bold text-slate-900">选择你的专属 AI 面试官</h2>
-      <span class="text-xs text-slate-500">共 {{ interviewers.length }} 位面试官</span>
+    <!-- 快捷数据总览条 -->
+    <div class="grid grid-cols-1 sm:grid-cols-3 gap-4">
+      <div class="app-card px-4 py-3.5 flex items-center justify-between cursor-pointer app-card-hover" @click="emit('go-tab', 'interviewers')">
+        <div>
+          <div class="text-xs text-slate-500">可用面试官</div>
+          <div class="text-xl font-bold text-slate-900 mt-0.5 font-mono">{{ interviewers.length }}</div>
+        </div>
+        <div class="w-9 h-9 rounded-xl bg-blue-50 text-blue-600 flex items-center justify-center">
+          <el-icon :size="18"><User /></el-icon>
+        </div>
+      </div>
+      <div class="app-card px-4 py-3.5 flex items-center justify-between cursor-pointer app-card-hover" @click="emit('go-tab', 'knowledge')">
+        <div>
+          <div class="text-xs text-slate-500">资料库文档</div>
+          <div class="text-xl font-bold text-slate-900 mt-0.5 font-mono">{{ totalDocs.toLocaleString() }}</div>
+        </div>
+        <div class="w-9 h-9 rounded-xl bg-sky-50 text-sky-600 flex items-center justify-center">
+          <el-icon :size="18"><FolderOpened /></el-icon>
+        </div>
+      </div>
+      <div class="app-card px-4 py-3.5 flex items-center justify-between cursor-pointer app-card-hover" @click="emit('go-tab', 'resume')">
+        <div>
+          <div class="text-xs text-slate-500">已保存简历</div>
+          <div class="text-xl font-bold text-slate-900 mt-0.5 font-mono">{{ resumes.length }}</div>
+        </div>
+        <div class="w-9 h-9 rounded-xl bg-blue-50 text-blue-600 flex items-center justify-center">
+          <el-icon :size="18"><Document /></el-icon>
+        </div>
+      </div>
     </div>
 
-    <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
-      <div
-        v-for="item in interviewers"
-        :key="item.id"
-        class="bg-white rounded-2xl border border-blue-100 overflow-hidden shadow-xs hover:shadow-lg hover:border-blue-300 transition flex flex-col justify-between"
-      >
-        <div class="h-1.5 bg-gradient-to-r from-blue-600 to-sky-400" />
-        <div class="p-5 flex-1 flex flex-col justify-between">
+    <!-- 面试官卡片区 -->
+    <div class="space-y-3.5">
+      <div class="flex items-center justify-between">
+        <h2 class="text-base font-bold text-slate-900">选择你的专属 AI 面试官</h2>
+        <el-button text type="primary" size="small" @click="emit('go-tab', 'interviewers')">
+          管理面试官
+        </el-button>
+      </div>
+
+      <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
+        <div
+          v-for="item in interviewers"
+          :key="item.id"
+          class="app-card app-card-hover p-5 flex flex-col justify-between"
+        >
           <div>
             <div class="flex items-start justify-between gap-2">
-              <div class="flex items-center gap-3">
-                <div class="w-11 h-11 rounded-2xl bg-blue-50 border border-blue-100 flex items-center justify-center text-2xl">
-                  {{ item.avatarEmoji }}
+              <div class="flex items-center gap-3 min-w-0">
+                <div class="w-11 h-11 rounded-xl bg-blue-50 text-blue-700 border border-blue-100 flex items-center justify-center font-bold text-base shrink-0">
+                  {{ item.name.slice(0, 1) }}
                 </div>
-                <div>
-                  <h3 class="font-bold text-slate-900 text-base">{{ item.name }}</h3>
-                  <p class="text-xs text-slate-500">{{ item.roleTitle }}</p>
+                <div class="min-w-0">
+                  <h3 class="font-bold text-slate-900 text-[15px] truncate">{{ item.name }}</h3>
+                  <p class="text-xs text-slate-500 truncate mt-0.5">{{ item.roleTitle }}</p>
                 </div>
               </div>
-              <el-tag size="small" type="info" round>{{ item.difficulty }}</el-tag>
+              <el-tag size="small" type="primary" effect="light" round>{{ item.difficulty }}</el-tag>
             </div>
-            <p class="mt-3.5 text-xs text-slate-600 line-clamp-3 leading-relaxed">{{ item.systemPrompt }}</p>
+
+            <p class="mt-3.5 text-xs text-slate-600 line-clamp-3 leading-relaxed min-h-[54px]">
+              {{ item.systemPrompt }}
+            </p>
+
             <div class="mt-3 flex flex-wrap gap-1.5">
-              <el-tag v-for="dim in item.dimensions" :key="dim" size="small" effect="plain">{{ dim }}</el-tag>
+              <span
+                v-for="dim in item.dimensions.slice(0, 4)"
+                :key="dim"
+                class="px-2 py-0.5 rounded-md bg-slate-50 border border-slate-200/80 text-[11px] text-slate-600"
+              >
+                {{ dim }}
+              </span>
             </div>
           </div>
 
           <div class="mt-5 pt-3.5 border-t border-slate-100 space-y-3">
             <div class="flex items-center justify-between text-xs text-slate-500">
               <span>最多 {{ item.maxRounds }} 轮深度追问</span>
-              <el-tag size="small" type="success" effect="light" round>📚 资料 {{ item.resolvedDocCount }} 篇</el-tag>
+              <span class="inline-flex items-center gap-1 text-blue-600 font-medium">
+                <el-icon :size="13"><FolderOpened /></el-icon>
+                资料 {{ item.resolvedDocCount }} 篇
+              </span>
             </div>
-            <el-button type="primary" class="w-full" @click="openStartDialog(item)">开始模拟面试 →</el-button>
+            <el-button type="primary" class="w-full" @click="openStartDialog(item)">
+              <span>开始模拟面试</span>
+              <el-icon class="ml-1"><ArrowRight /></el-icon>
+            </el-button>
           </div>
         </div>
       </div>
@@ -181,7 +242,7 @@ onMounted(loadData);
     <el-dialog
       v-model="startDialogVisible"
       :title="selectedInterviewer ? `向 ${selectedInterviewer.name} 发起面试` : '发起面试'"
-      width="580px"
+      width="560px"
     >
       <el-form label-position="top" class="space-y-2">
         <el-form-item label="你的称呼">
@@ -203,7 +264,9 @@ onMounted(loadData);
         <el-form-item label="候选人简历文本（可选，用于项目深挖）">
           <div class="w-full space-y-2">
             <div class="flex justify-end">
-              <el-button size="small" type="primary" text @click="importLocalResumeFile">📎 从本地导入 .md/.txt 文件</el-button>
+              <el-button size="small" type="primary" text :icon="Paperclip" @click="importLocalResumeFile">
+                从本地导入 .md/.txt 文件
+              </el-button>
             </div>
             <el-input
               v-model="resumeText"
@@ -218,7 +281,7 @@ onMounted(loadData);
       <template #footer>
         <el-button @click="startDialogVisible = false">取消</el-button>
         <el-button type="primary" :loading="starting" @click="startInterview">
-          {{ starting ? 'AI 面试官准备中...' : '进入面试间 →' }}
+          {{ starting ? 'AI 面试官准备中...' : '进入面试间' }}
         </el-button>
       </template>
     </el-dialog>

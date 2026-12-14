@@ -1,11 +1,13 @@
 <script setup lang="ts">
 import { onMounted, ref } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
+import { FolderOpened, Plus } from '@element-plus/icons-vue';
 import { tauriApi, type DocItem, type FolderItem, type InterviewerView } from '../api/tauri';
 
 const interviewers = ref<InterviewerView[]>([]);
 const folders = ref<FolderItem[]>([]);
-const docs = ref<DocItem[]>([]);
+const docOptions = ref<DocItem[]>([]);
+const searchingDocs = ref(false);
 const dialogVisible = ref(false);
 const saving = ref(false);
 
@@ -25,13 +27,23 @@ const form = ref({
 });
 
 async function loadAll() {
-  const [ivs, kb] = await Promise.all([tauriApi.listInterviewers(), tauriApi.getKnowledgeOverview()]);
+  // 仅加载面试官与目录树，绝不一次性拉取数千文档，秒开无卡顿
+  const [ivs, kb] = await Promise.all([tauriApi.listInterviewers(), tauriApi.listKnowledgeFolders()]);
   interviewers.value = ivs;
   folders.value = kb.folders;
-  docs.value = kb.docs;
 }
 
-function openCreate() {
+async function searchDocsRemote(query: string) {
+  searchingDocs.value = true;
+  try {
+    const res = await tauriApi.listKnowledgeDocs(0, query.trim(), 1, 50);
+    docOptions.value = res.items;
+  } finally {
+    searchingDocs.value = false;
+  }
+}
+
+async function openCreate() {
   form.value = {
     id: null,
     name: '',
@@ -47,9 +59,10 @@ function openCreate() {
     boundDocIds: [],
   };
   dialogVisible.value = true;
+  void searchDocsRemote('');
 }
 
-function openEdit(item: InterviewerView) {
+async function openEdit(item: InterviewerView) {
   form.value = {
     id: item.id,
     name: item.name,
@@ -65,6 +78,7 @@ function openEdit(item: InterviewerView) {
     boundDocIds: [...item.boundDocIds],
   };
   dialogVisible.value = true;
+  void searchDocsRemote('');
 }
 
 async function save() {
@@ -121,48 +135,56 @@ onMounted(loadAll);
 </script>
 
 <template>
-  <div class="max-w-6xl mx-auto px-6 py-7 space-y-6">
+  <div class="max-w-7xl mx-auto px-6 py-6 space-y-6">
     <div class="flex items-center justify-between">
       <div>
-        <h1 class="text-2xl font-bold text-slate-900">多面试官管理</h1>
-        <p class="text-xs text-slate-500 mt-1">自定义不同岗位的面试官人设、考察维度与专属资料库绑定</p>
+        <h1 class="text-xl font-bold text-slate-900 tracking-tight">面试官管理</h1>
+        <p class="text-xs text-slate-500 mt-1">自定义不同岗位的面试官人设、考察维度与专属资料库范围</p>
       </div>
-      <el-button type="primary" @click="openCreate">+ 新建面试官</el-button>
+      <el-button type="primary" :icon="Plus" @click="openCreate">新建面试官</el-button>
     </div>
 
     <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
       <div
         v-for="item in interviewers"
         :key="item.id"
-        class="bg-white rounded-2xl border border-blue-100 overflow-hidden shadow-xs flex flex-col justify-between"
+        class="app-card app-card-hover p-5 flex flex-col justify-between"
       >
-        <div class="h-1.5 bg-gradient-to-r from-blue-600 to-sky-400" />
-        <div class="p-5 flex-1 flex flex-col justify-between">
-          <div>
-            <div class="flex items-start justify-between gap-2">
-              <div class="flex items-center gap-3">
-                <div class="w-11 h-11 rounded-2xl bg-blue-50 border border-blue-100 flex items-center justify-center text-2xl">
-                  {{ item.avatarEmoji }}
-                </div>
-                <div>
-                  <h3 class="font-bold text-slate-900 text-base">{{ item.name }}</h3>
-                  <p class="text-xs text-slate-500">{{ item.roleTitle }}</p>
-                </div>
+        <div>
+          <div class="flex items-start justify-between gap-2">
+            <div class="flex items-center gap-3 min-w-0">
+              <div class="w-11 h-11 rounded-xl bg-blue-50 text-blue-700 border border-blue-100 flex items-center justify-center font-bold text-base shrink-0">
+                {{ item.name.slice(0, 1) }}
               </div>
-              <el-tag size="small" type="info" round>{{ item.difficulty }}</el-tag>
+              <div class="min-w-0">
+                <h3 class="font-bold text-slate-900 text-[15px] truncate">{{ item.name }}</h3>
+                <p class="text-xs text-slate-500 truncate mt-0.5">{{ item.roleTitle }}</p>
+              </div>
             </div>
-            <p class="mt-3 text-xs text-slate-600 line-clamp-3 leading-relaxed">{{ item.systemPrompt }}</p>
-            <div class="mt-3 flex flex-wrap gap-1.5">
-              <el-tag v-for="dim in item.dimensions" :key="dim" size="small" effect="plain">{{ dim }}</el-tag>
-            </div>
+            <el-tag size="small" type="primary" effect="light" round>{{ item.difficulty }}</el-tag>
           </div>
+          <p class="mt-3.5 text-xs text-slate-600 line-clamp-3 leading-relaxed min-h-[54px]">
+            {{ item.systemPrompt }}
+          </p>
+          <div class="mt-3 flex flex-wrap gap-1.5">
+            <span
+              v-for="dim in item.dimensions.slice(0, 4)"
+              :key="dim"
+              class="px-2 py-0.5 rounded-md bg-slate-50 border border-slate-200/80 text-[11px] text-slate-600"
+            >
+              {{ dim }}
+            </span>
+          </div>
+        </div>
 
-          <div class="mt-4 pt-3 border-t border-slate-100 flex items-center justify-between">
-            <el-tag size="small" type="success" effect="light" round>📚 {{ item.resolvedDocCount }} 篇资料</el-tag>
-            <div class="flex items-center gap-1">
-              <el-button size="small" type="primary" text @click="openEdit(item)">编辑</el-button>
-              <el-button size="small" type="danger" text @click="remove(item)">删除</el-button>
-            </div>
+        <div class="mt-4 pt-3.5 border-t border-slate-100 flex items-center justify-between">
+          <span class="inline-flex items-center gap-1 text-xs text-blue-600 font-medium">
+            <el-icon :size="13"><FolderOpened /></el-icon>
+            资料 {{ item.resolvedDocCount }} 篇
+          </span>
+          <div class="flex items-center gap-1">
+            <el-button size="small" type="primary" text @click="openEdit(item)">编辑</el-button>
+            <el-button size="small" type="danger" text @click="remove(item)">删除</el-button>
           </div>
         </div>
       </div>
@@ -170,10 +192,7 @@ onMounted(loadAll);
 
     <el-dialog v-model="dialogVisible" :title="form.id ? '编辑面试官' : '新建专属面试官'" width="680px" destroy-on-close>
       <el-form label-position="top" class="space-y-1">
-        <div class="grid grid-cols-4 gap-3">
-          <el-form-item label="头像 Emoji">
-            <el-input v-model="form.avatarEmoji" />
-          </el-form-item>
+        <div class="grid grid-cols-3 gap-3">
           <el-form-item label="名称" class="col-span-2">
             <el-input v-model="form.name" placeholder="例如：林架构" />
           </el-form-item>
@@ -205,14 +224,30 @@ onMounted(loadAll);
         </el-form-item>
 
         <div class="grid grid-cols-2 gap-4">
-          <el-form-item label="绑定资料文件夹（自动覆盖子目录）">
-            <el-select v-model="form.boundFolderIds" multiple collapse-tags class="w-full" placeholder="选择文件夹">
-              <el-option v-for="f in folders" :key="f.id" :label="'📂 ' + f.fullPath" :value="f.id" />
+          <el-form-item label="绑定资料文件夹（推荐，自动覆盖子目录）">
+            <el-select v-model="form.boundFolderIds" multiple filterable collapse-tags class="w-full" placeholder="搜索或选择文件夹">
+              <el-option
+                v-for="f in folders"
+                :key="f.id"
+                :label="`${f.fullPath} (${f.docCount}篇)`"
+                :value="f.id"
+              />
             </el-select>
           </el-form-item>
-          <el-form-item label="绑定单个文档">
-            <el-select v-model="form.boundDocIds" multiple collapse-tags class="w-full" placeholder="选择文档">
-              <el-option v-for="d in docs" :key="d.id" :label="'📄 ' + d.relativePath" :value="d.id" />
+          <el-form-item label="绑定单个文档（输入关键词检索）">
+            <el-select
+              v-model="form.boundDocIds"
+              multiple
+              filterable
+              remote
+              reserve-keyword
+              collapse-tags
+              :remote-method="searchDocsRemote"
+              :loading="searchingDocs"
+              class="w-full"
+              placeholder="输入文件名搜索（最多展示50条）"
+            >
+              <el-option v-for="d in docOptions" :key="d.id" :label="d.relativePath" :value="d.id" />
             </el-select>
           </el-form-item>
         </div>
