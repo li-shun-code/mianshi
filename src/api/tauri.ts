@@ -144,6 +144,25 @@ export interface ResumeSummary {
   versions: ResumeVersionItem[];
 }
 
+export interface UpdateCheckResult {
+  currentVersion: string;
+  latestVersion: string;
+  hasUpdate: boolean;
+  releaseName: string;
+  releaseNotes: string;
+  publishedAt: string;
+  releaseUrl: string;
+  assetName: string;
+  downloadUrl: string;
+  assetSize: number;
+}
+
+export interface UpdateDownloadProgress {
+  downloaded: number;
+  total: number;
+  percent: number;
+}
+
 export const tauriApi = {
   // AI Providers & Local CLIs
   detectLocalClis: () => invoke<LocalCliStatus[]>('detect_local_ai_clis'),
@@ -244,4 +263,13 @@ export const tauriApi = {
   },
   readLocalTextFile: (path: string) => invoke<string>('read_local_text_file', { path }),
   saveTextFile: (path: string, content: string) => invoke<void>('save_text_file', { path, content }),
+
+  // GitHub Releases Auto-Updater
+  getAppVersion: () => invoke<string>('get_app_version'),
+  checkGithubUpdate: () => invoke<UpdateCheckResult>('check_github_update'),
+  downloadAndInstallUpdate: (downloadUrl: string, assetName: string) =>
+    invoke<string>('download_and_install_update', { downloadUrl, assetName }),
+  openExternalUrl: (url: string) => invoke<void>('open_external_url', { url }),
+  onUpdateDownloadProgress: (cb: (payload: UpdateDownloadProgress) => void): Promise<UnlistenFn> =>
+    listen<UpdateDownloadProgress>('update-download-progress', (ev) => cb(ev.payload)),
 };

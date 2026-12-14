@@ -1,6 +1,13 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue';
-import { tauriApi, type AiProviderView } from './api/tauri';
+import { onBeforeUnmount, onMounted, ref } from 'vue';
+import { ElMessage } from 'element-plus';
+import type { UnlistenFn } from '@tauri-apps/api/event';
+import {
+  tauriApi,
+  type AiProviderView,
+  type UpdateCheckResult,
+  type UpdateDownloadProgress,
+} from './api/tauri';
 import HallView from './views/HallView.vue';
 import InterviewView from './views/InterviewView.vue';
 import InterviewersView from './views/InterviewersView.vue';
@@ -16,6 +23,15 @@ const activeSessionId = ref<number | null>(null);
 const activeProvider = ref<AiProviderView | null>(null);
 const presetResumeText = ref<string>('');
 const presetCandidateName = ref<string>('');
+
+// GitHub 自动更新状态
+const appVersion = ref('1.0.0');
+const checkingUpdate = ref(false);
+const downloadingUpdate = ref(false);
+const updateDialogVisible = ref(false);
+const updateInfo = ref<UpdateCheckResult | null>(null);
+const downloadProgress = ref<UpdateDownloadProgress>({ downloaded: 0, total: 0, percent: 0 });
+let unlistenProgress: UnlistenFn | null = null;
 
 const navItems: Array<{ key: TabKey; label: string; icon: string }> = [
   { key: 'hall', label: '面试大厅', icon: '🎯' },
@@ -57,7 +73,85 @@ function launchFromResume(payload: { candidateName: string; resumeText: string }
   activeTab.value = 'hall';
 }
 
-onMounted(refreshActiveProvider);
+function formatBytes(bytes: number): string {
+  if (!bytes || bytes <= 0) return '未知大小';
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+async function checkForUpdates(silent = false) {
+  if (checkingUpdate.value) return;
+  checkingUpdate.value = true;
+  try {
+    const res = await tauriApi.checkGithubUpdate();
+    updateInfo.value = res;
+    if (res.hasUpdate) {
+      updateDialogVisible.value = true;
+    } else if (!silent) {
+      ElMessage.success(`当前已是最新版本 v${res.currentVersion}`);
+    }
+  } catch (err) {
+    if (!silent) {
+      ElMessage.warning(String(err));
+    }
+  } finally {
+    checkingUpdate.value = false;
+  }
+}
+
+async function startDownloadUpdate() {
+  if (!updateInfo.value || downloadingUpdate.value) return;
+  if (!updateInfo.value.downloadUrl) {
+    await openReleasePage();
+    return;
+  }
+  downloadingUpdate.value = true;
+  downloadProgress.value = { downloaded: 0, total: updateInfo.value.assetSize || 0, percent: 0 };
+  try {
+    const savedPath = await tauriApi.downloadAndInstallUpdate(
+      updateInfo.value.downloadUrl,
+      updateInfo.value.assetName || `ZhimianAI-${updateInfo.value.latestVersion}`,
+    );
+    ElMessage.success(`安装包已下载并启动安装：${savedPath}`);
+    updateDialogVisible.value = false;
+  } catch (err) {
+    ElMessage.error(String(err));
+  } finally {
+    downloadingUpdate.value = false;
+  }
+}
+
+async function openReleasePage() {
+  const url = updateInfo.value?.releaseUrl;
+  if (!url) return;
+  try {
+    await tauriApi.openExternalUrl(url);
+  } catch (err) {
+    ElMessage.error(String(err));
+  }
+}
+
+onMounted(async () => {
+  await refreshActiveProvider();
+  try {
+    appVersion.value = await tauriApi.getAppVersion();
+    unlistenProgress = await tauriApi.onUpdateDownloadProgress((p) => {
+      downloadProgress.value = p;
+    });
+  } catch {
+    // 非 Tauri 环境忽略
+  }
+  window.setTimeout(() => {
+    void checkForUpdates(true);
+  }, 2500);
+});
+
+onBeforeUnmount(() => {
+  if (unlistenProgress) {
+    unlistenProgress();
+    unlistenProgress = null;
+  }
+});
 </script>
 
 <template>
@@ -109,8 +203,8 @@ onMounted(refreshActiveProvider);
         </nav>
       </div>
 
-      <!-- 底部当前 AI 引擎状态卡 -->
-      <div class="p-3.5 border-t border-blue-50">
+      <!-- 底部当前 AI 引擎状态卡 + 版本与更新检查 -->
+      <div class="p-3.5 border-t border-blue-50 space-y-2.5">
         <div
           @click="activeTab = 'ai-settings'"
           class="rounded-2xl p-3 border cursor-pointer transition"
@@ -137,6 +231,27 @@ onMounted(refreshActiveProvider);
             {{ activeProvider.modelName }}
           </div>
         </div>
+
+        <div class="flex items-center justify-between px-1.5 text-[11px] text-slate-500">
+          <span class="font-mono">v{{ appVersion }}</span>
+          <button
+            type="button"
+            :disabled="checkingUpdate"
+            @click="updateInfo?.hasUpdate ? (updateDialogVisible = true) : checkForUpdates(false)"
+            class="inline-flex items-center gap-1.5 text-blue-600 hover:text-blue-700 font-medium cursor-pointer disabled:opacity-50"
+          >
+            <span v-if="updateInfo?.hasUpdate" class="w-2 h-2 rounded-full bg-blue-600 animate-ping" />
+            <span>
+              {{
+                checkingUpdate
+                  ? '检查中...'
+                  : updateInfo?.hasUpdate
+                    ? `新版本 v${updateInfo.latestVersion}`
+                    : '检查更新'
+              }}
+            </span>
+          </button>
+        </div>
       </div>
     </aside>
 
@@ -161,5 +276,60 @@ onMounted(refreshActiveProvider);
       <HistoryView v-else-if="activeTab === 'history'" @resume-session="openSession" />
       <AiSettingsView v-else-if="activeTab === 'ai-settings'" @updated="refreshActiveProvider" />
     </main>
+
+    <!-- GitHub 自动更新弹窗（Element Plus 蓝白样式） -->
+    <el-dialog
+      v-model="updateDialogVisible"
+      title="发现新版本"
+      width="480px"
+      :close-on-click-modal="!downloadingUpdate"
+      :show-close="!downloadingUpdate"
+    >
+      <div v-if="updateInfo" class="space-y-4">
+        <div class="rounded-xl bg-blue-50/80 border border-blue-100 p-3.5 flex items-center justify-between">
+          <div>
+            <div class="text-xs text-slate-500">GitHub 最新正式版</div>
+            <div class="text-base font-bold text-slate-900 mt-0.5">{{ updateInfo.releaseName }}</div>
+          </div>
+          <div class="text-right">
+            <span class="inline-flex items-center px-2.5 py-1 rounded-full text-xs font-semibold bg-blue-600 text-white">
+              v{{ updateInfo.currentVersion }} → v{{ updateInfo.latestVersion }}
+            </span>
+          </div>
+        </div>
+
+        <div v-if="updateInfo.assetName" class="text-xs text-slate-600 flex items-center justify-between bg-slate-50 rounded-lg px-3 py-2 border border-slate-100">
+          <span class="font-mono truncate mr-3">{{ updateInfo.assetName }}</span>
+          <span class="shrink-0 text-slate-500">{{ formatBytes(updateInfo.assetSize) }}</span>
+        </div>
+
+        <div v-if="updateInfo.releaseNotes" class="max-h-44 overflow-y-auto rounded-lg border border-slate-200 bg-white p-3 text-xs text-slate-700 whitespace-pre-wrap leading-relaxed">
+          {{ updateInfo.releaseNotes }}
+        </div>
+
+        <div v-if="downloadingUpdate" class="space-y-1.5">
+          <div class="flex items-center justify-between text-xs text-blue-700 font-medium">
+            <span>正在从 GitHub 下载安装包...</span>
+            <span>{{ formatBytes(downloadProgress.downloaded) }} / {{ formatBytes(downloadProgress.total) }}</span>
+          </div>
+          <el-progress :percentage="downloadProgress.percent" :stroke-width="10" status="success" />
+        </div>
+      </div>
+
+      <template #footer>
+        <div class="flex items-center justify-between w-full">
+          <el-button v-if="updateInfo?.releaseUrl" text type="primary" :disabled="downloadingUpdate" @click="openReleasePage">
+            前往 GitHub Release
+          </el-button>
+          <span v-else />
+          <div class="flex gap-2">
+            <el-button :disabled="downloadingUpdate" @click="updateDialogVisible = false">稍后再说</el-button>
+            <el-button type="primary" :loading="downloadingUpdate" @click="startDownloadUpdate">
+              {{ downloadingUpdate ? '下载中...' : '立即下载并安装' }}
+            </el-button>
+          </div>
+        </div>
+      </template>
+    </el-dialog>
   </div>
 </template>

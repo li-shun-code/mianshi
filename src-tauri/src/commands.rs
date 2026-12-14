@@ -4,6 +4,7 @@ use crate::ai_engine::{
 use crate::crypto::CryptoService;
 use crate::db::DbState;
 use crate::rag::{self, RagHit};
+use crate::updater::{self, UpdateCheckResult};
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -1609,4 +1610,32 @@ pub fn read_local_text_file(path: String) -> Result<String, String> {
 #[tauri::command]
 pub fn save_text_file(path: String, content: String) -> Result<(), String> {
     std::fs::write(&path, content).map_err(|e| format!("写入本地文件失败: {e}"))
+}
+
+// ============================================================
+// 6. GitHub Releases 自动检查与下载更新
+// ============================================================
+
+#[tauri::command]
+pub fn get_app_version() -> String {
+    updater::current_app_version()
+}
+
+#[tauri::command]
+pub async fn check_github_update() -> Result<UpdateCheckResult, String> {
+    updater::check_latest_release().await
+}
+
+#[tauri::command]
+pub async fn download_and_install_update(
+    app: AppHandle,
+    download_url: String,
+    asset_name: String,
+) -> Result<String, String> {
+    updater::download_and_install(app, download_url, asset_name).await
+}
+
+#[tauri::command]
+pub fn open_external_url(url: String) -> Result<(), String> {
+    updater::open_external_url(&url)
 }
