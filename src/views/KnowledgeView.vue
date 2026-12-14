@@ -6,6 +6,7 @@ import {
   Document,
   Folder,
   FolderAdd,
+  FolderOpened,
   Search,
   Upload,
 } from '@element-plus/icons-vue';
@@ -184,6 +185,23 @@ async function importFiles() {
   }
 }
 
+async function importDirectory() {
+  const dir = await tauriApi.pickDirectory();
+  if (!dir) return;
+  importing.value = true;
+  importProgress.value = { current: 0, total: 1, fileName: '正在扫描目录结构并递归索引...' };
+  try {
+    const count = await tauriApi.importKnowledgeDirectory(selectedFolderId.value, dir);
+    page.value = 1;
+    await reloadAll();
+    ElMessage.success(`整目录导入完成，共索引 ${count} 篇文档（已自动保留子目录结构）`);
+  } catch (e: unknown) {
+    ElMessage.error(String(e));
+  } finally {
+    importing.value = false;
+  }
+}
+
 async function removeDoc(doc: DocItem) {
   try {
     await ElMessageBox.confirm(`确认删除文档「${doc.fileName}」及其检索索引吗？`, '删除文档', {
@@ -252,9 +270,10 @@ onBeforeUnmount(() => {
           支持海量 Markdown / TXT / ZIP 后台事务批量导入与 SQLite FTS5 秒级分页检索
         </p>
       </div>
-      <div class="flex items-center gap-2">
+      <div class="flex flex-wrap items-center gap-2">
         <el-button :icon="Search" @click="ragDrawerVisible = true">FTS5 召回测试</el-button>
         <el-button :icon="FolderAdd" @click="createFolder">新建目录</el-button>
+        <el-button :icon="FolderOpened" :loading="importing" @click="importDirectory">导入整个文件夹</el-button>
         <el-button type="primary" :icon="Upload" :loading="importing" @click="importFiles">
           导入文件 / ZIP
         </el-button>

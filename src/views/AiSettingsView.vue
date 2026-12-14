@@ -15,8 +15,11 @@ import {
   type LocalCliStatus,
   type ProviderTestResult,
 } from '../api/tauri';
+import { useAiProviderStore } from '../utils/aiProviderStore';
 
 const emit = defineEmits<{ (e: 'updated'): void }>();
+
+const { refreshProviders: syncGlobalProviders } = useAiProviderStore();
 
 const loadingProviders = ref(true);
 const scanning = ref(false);
@@ -28,6 +31,9 @@ const dialogVisible = ref(false);
 const saving = ref(false);
 const testingForm = ref(false);
 const formTestResult = ref<ProviderTestResult | null>(null);
+const fetchedModels = ref<string[]>([]);
+const fetchingModels = ref(false);
+const fetchModelsHint = ref('');
 
 const form = ref({
   id: null as number | null,
@@ -36,7 +42,7 @@ const form = ref({
   baseUrl: 'https://api.openai.com/v1',
   apiKey: '',
   apiKeyMasked: '',
-  modelName: 'agnes-3.0-flash',
+  modelName: '',
   cliCommand: '',
   cliArgs: '',
   workingDir: '',
@@ -55,7 +61,7 @@ const providerTypeOptions = [
 async function loadProviders() {
   loadingProviders.value = true;
   try {
-    providers.value = await tauriApi.listAiProviders();
+    providers.value = await syncGlobalProviders();
   } catch (e: unknown) {
     ElMessage.error(String(e));
   } finally {
@@ -78,8 +84,61 @@ async function rescanClis(silent = false) {
   }
 }
 
+async function fetchFormModels(silent = false): Promise<string[]> {
+  if (form.value.providerType !== 'openai_api') return [];
+  if (!form.value.baseUrl.trim()) {
+    if (!silent) ElMessage.warning('请先填写 API Base URL');
+    return [];
+  }
+  if (!form.value.id && !form.value.apiKey.trim()) {
+    if (!silent) ElMessage.warning('请先填写 API Key');
+    return [];
+  }
+  fetchingModels.value = true;
+  fetchModelsHint.value = '';
+  try {
+    const list = await tauriApi.fetchAiProviderModels({
+      id: form.value.id,
+      baseUrl: form.value.baseUrl.trim(),
+      apiKey: form.value.apiKey.trim(),
+      timeoutSeconds: form.value.timeoutSeconds,
+    });
+    fetchedModels.value = list;
+    if (list.length > 0) {
+      if (!form.value.modelName.trim()) {
+        form.value.modelName = list[0];
+      }
+      fetchModelsHint.value = `已自动获取 ${list.length} 个模型${form.value.modelName ? `，当前选用：${form.value.modelName}` : ''}`;
+      if (!silent) {
+        ElMessage.success(`已获取 ${list.length} 个可用模型`);
+      }
+    }
+    return list;
+  } catch (e: unknown) {
+    fetchModelsHint.value = '';
+    if (!silent) ElMessage.error(String(e));
+    return [];
+  } finally {
+    fetchingModels.value = false;
+  }
+}
+
+function handleApiCredentialBlur() {
+  if (
+    form.value.providerType === 'openai_api' &&
+    form.value.baseUrl.trim() &&
+    (form.value.apiKey.trim() || form.value.id) &&
+    fetchedModels.value.length === 0 &&
+    !fetchingModels.value
+  ) {
+    void fetchFormModels(true);
+  }
+}
+
 function openCreate(presetType: AiProviderView['providerType'] = 'openai_api', cli?: LocalCliStatus) {
   formTestResult.value = null;
+  fetchedModels.value = [];
+  fetchModelsHint.value = '';
   const isApi = presetType === 'openai_api';
   form.value = {
     id: null,
@@ -88,7 +147,7 @@ function openCreate(presetType: AiProviderView['providerType'] = 'openai_api', c
     baseUrl: isApi ? 'https://api.openai.com/v1' : '',
     apiKey: '',
     apiKeyMasked: '',
-    modelName: isApi ? 'agnes-3.0-flash' : '',
+    modelName: '',
     cliCommand: cli?.resolvedPath || (isApi ? '' : cli?.command || ''),
     cliArgs: '',
     workingDir: '',
@@ -100,6 +159,8 @@ function openCreate(presetType: AiProviderView['providerType'] = 'openai_api', c
 
 function openEdit(item: AiProviderView) {
   formTestResult.value = null;
+  fetchedModels.value = [];
+  fetchModelsHint.value = '';
   form.value = {
     id: item.id,
     name: item.name,
@@ -115,6 +176,9 @@ function openEdit(item: AiProviderView) {
     active: item.active,
   };
   dialogVisible.value = true;
+  if (item.providerType === 'openai_api') {
+    void fetchFormModels(true);
+  }
 }
 
 async function saveForm() {
@@ -123,13 +187,22 @@ async function saveForm() {
     return;
   }
   if (form.value.providerType === 'openai_api') {
-    if (!form.value.baseUrl.trim() || !form.value.modelName.trim()) {
-      ElMessage.warning('请填写 API Base URL 和模型名称');
+    if (!form.value.baseUrl.trim()) {
+      ElMessage.warning('请填写 API Base URL');
       return;
     }
     if (!form.value.id && !form.value.apiKey.trim()) {
       ElMessage.warning('新建自定义 API 配置必须填写 API Key');
       return;
+    }
+    if (!form.value.modelName.trim()) {
+      const list = await fetchFormModels(true);
+      if (list.length > 0) {
+        form.value.modelName = list[0];
+      } else {
+        ElMessage.warning('未能自动获取模型列表，请手动选择或输入一个模型名称');
+        return;
+      }
     }
   }
   saving.value = true;
@@ -191,6 +264,12 @@ async function testSaved(item: AiProviderView) {
 }
 
 async function testForm() {
+  if (form.value.providerType === 'openai_api' && !form.value.modelName.trim()) {
+    const list = await fetchFormModels(true);
+    if (list.length > 0) {
+      form.value.modelName = list[0];
+    }
+  }
   testingForm.value = true;
   formTestResult.value = null;
   try {
@@ -386,21 +465,43 @@ onMounted(() => {
 
         <template v-if="form.providerType === 'openai_api'">
           <el-form-item label="API Base URL">
-            <el-input v-model="form.baseUrl" placeholder="https://api.openai.com/v1" />
+            <el-input
+              v-model="form.baseUrl"
+              placeholder="https://api.openai.com/v1"
+              @blur="handleApiCredentialBlur"
+            />
           </el-form-item>
-          <div class="grid grid-cols-2 gap-4">
-            <el-form-item label="模型名称 (Model)">
-              <el-input v-model="form.modelName" placeholder="deepseek-chat / gpt-4o" />
-            </el-form-item>
-            <el-form-item :label="form.id ? 'API Key（留空保持原加密密钥）' : 'API Key（AES-256-GCM 加密存库）'">
-              <el-input
-                v-model="form.apiKey"
-                type="password"
-                show-password
-                :placeholder="form.id ? `当前：${form.apiKeyMasked}` : 'sk-...'"
-              />
-            </el-form-item>
-          </div>
+          <el-form-item :label="form.id ? 'API Key（留空保持原加密密钥）' : 'API Key（AES-256-GCM 加密存库）'">
+            <el-input
+              v-model="form.apiKey"
+              type="password"
+              show-password
+              :placeholder="form.id ? `当前：${form.apiKeyMasked}` : 'sk-...'"
+              @blur="handleApiCredentialBlur"
+            />
+          </el-form-item>
+          <el-form-item label="模型名称（可自动拉取列表，留空保存将自动选用首个可用模型）">
+            <div class="flex items-center gap-2 w-full">
+              <el-select
+                v-model="form.modelName"
+                filterable
+                allow-create
+                default-first-option
+                clearable
+                class="flex-1"
+                :loading="fetchingModels"
+                placeholder="自动获取或从下拉列表选择（也可手动输入）"
+              >
+                <el-option v-for="m in fetchedModels" :key="m" :label="m" :value="m" />
+              </el-select>
+              <el-button :icon="Refresh" :loading="fetchingModels" @click="fetchFormModels(false)">
+                获取模型列表
+              </el-button>
+            </div>
+            <div v-if="fetchModelsHint" class="text-[11px] text-emerald-600 mt-1">
+              {{ fetchModelsHint }}
+            </div>
+          </el-form-item>
         </template>
 
         <template v-else>

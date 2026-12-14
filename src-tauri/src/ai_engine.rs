@@ -378,9 +378,15 @@ struct ClaudeStreamState {
 }
 
 impl ClaudeStreamState {
-    fn handle_line<F>(&mut self, line: &str, full: &mut String, on_delta: &mut F)
-    where
+    fn handle_line<F, A>(
+        &mut self,
+        line: &str,
+        full: &mut String,
+        on_delta: &mut F,
+        on_activity: &mut A,
+    ) where
         F: FnMut(&str),
+        A: FnMut(&str),
     {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -413,16 +419,28 @@ impl ClaudeStreamState {
                 }
             }
             "assistant" => {
-                if !self.saw_partial {
-                    if let Some(blocks) = ev.pointer("/message/content").and_then(|v| v.as_array())
-                    {
-                        for b in blocks {
-                            if b.get("type").and_then(|v| v.as_str()) == Some("text") {
-                                if let Some(text) = b.get("text").and_then(|v| v.as_str()) {
-                                    if !text.is_empty() {
-                                        full.push_str(text);
-                                        on_delta(text);
-                                    }
+                if let Some(blocks) = ev.pointer("/message/content").and_then(|v| v.as_array()) {
+                    for b in blocks {
+                        let btype = b.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                        if btype == "tool_use" {
+                            let name = b.get("name").and_then(|v| v.as_str()).unwrap_or("Tool");
+                            let target = b
+                                .pointer("/input/file_path")
+                                .or_else(|| b.pointer("/input/path"))
+                                .or_else(|| b.pointer("/input/pattern"))
+                                .or_else(|| b.pointer("/input/command"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("");
+                            if target.is_empty() {
+                                on_activity(&format!("{name}"));
+                            } else {
+                                on_activity(&format!("{name}: {target}"));
+                            }
+                        } else if btype == "text" && !self.saw_partial {
+                            if let Some(text) = b.get("text").and_then(|v| v.as_str()) {
+                                if !text.is_empty() {
+                                    full.push_str(text);
+                                    on_delta(text);
                                 }
                             }
                         }
@@ -499,9 +517,15 @@ impl CodexStreamState {
         None
     }
 
-    fn handle_line<F>(&mut self, line: &str, full: &mut String, on_delta: &mut F)
-    where
+    fn handle_line<F, A>(
+        &mut self,
+        line: &str,
+        full: &mut String,
+        on_delta: &mut F,
+        on_activity: &mut A,
+    ) where
         F: FnMut(&str),
+        A: FnMut(&str),
     {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -513,11 +537,32 @@ impl CodexStreamState {
         let etype = ev.get("type").and_then(|v| v.as_str()).unwrap_or("");
 
         match etype {
+            "item.started" => {
+                if let Some(item) = ev.get("item") {
+                    if item.get("type").and_then(|v| v.as_str()) == Some("command_execution") {
+                        if let Some(cmd_str) = item.get("command").and_then(|v| v.as_str()) {
+                            let snippet: String = cmd_str.trim().chars().take(100).collect();
+                            if !snippet.is_empty() {
+                                on_activity(&format!("Exec: {snippet}"));
+                            }
+                        }
+                    }
+                }
+            }
             "item.updated" | "item.completed" => {
                 let Some(item) = ev.get("item") else {
                     return;
                 };
                 let item_type = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                if item_type == "command_execution" && etype == "item.completed" {
+                    if let Some(cmd_str) = item.get("command").and_then(|v| v.as_str()) {
+                        let snippet: String = cmd_str.trim().chars().take(100).collect();
+                        if !snippet.is_empty() {
+                            on_activity(&format!("Exec: {snippet}"));
+                        }
+                    }
+                    return;
+                }
                 if !matches!(item_type, "agent_message" | "message") {
                     return;
                 }
@@ -686,6 +731,15 @@ where
     }
 }
 
+pub const STREAM_CANCELLED_ERR: &str = "__STREAM_CANCELLED__";
+
+#[derive(Debug, Clone, Default)]
+pub struct StreamOptions {
+    pub temperature: f32,
+    pub workspace_dirs: Vec<String>,
+    pub read_only_tools: bool,
+}
+
 pub async fn chat_complete(
     provider: &RuntimeProvider,
     messages: &[ChatMessage],
@@ -703,24 +757,95 @@ pub async fn stream_chat<F>(
     provider: &RuntimeProvider,
     messages: &[ChatMessage],
     temperature: f32,
-    mut on_delta: F,
+    on_delta: F,
 ) -> Result<String, String>
 where
     F: FnMut(&str),
 {
+    stream_chat_with_cancel(provider, messages, temperature, None, on_delta).await
+}
+
+pub async fn stream_chat_with_cancel<F>(
+    provider: &RuntimeProvider,
+    messages: &[ChatMessage],
+    temperature: f32,
+    cancel_rx: Option<tokio::sync::watch::Receiver<bool>>,
+    on_delta: F,
+) -> Result<String, String>
+where
+    F: FnMut(&str),
+{
+    let opts = StreamOptions {
+        temperature,
+        workspace_dirs: Vec::new(),
+        read_only_tools: false,
+    };
+    stream_chat_agentic(provider, messages, opts, cancel_rx, on_delta, |_| {}).await
+}
+
+pub async fn stream_chat_agentic<F, A>(
+    provider: &RuntimeProvider,
+    messages: &[ChatMessage],
+    opts: StreamOptions,
+    cancel_rx: Option<tokio::sync::watch::Receiver<bool>>,
+    mut on_delta: F,
+    mut on_activity: A,
+) -> Result<String, String>
+where
+    F: FnMut(&str),
+    A: FnMut(&str),
+{
     match provider.provider_type.as_str() {
-        "openai_api" => stream_openai_api(provider, messages, temperature, &mut on_delta).await,
+        "openai_api" => {
+            if opts.read_only_tools && !opts.workspace_dirs.is_empty() {
+                run_openai_tool_agent(
+                    provider,
+                    messages,
+                    &opts,
+                    cancel_rx,
+                    &mut on_delta,
+                    &mut on_activity,
+                )
+                .await
+            } else {
+                stream_openai_api(provider, messages, opts.temperature, cancel_rx, &mut on_delta)
+                    .await
+            }
+        }
         "claude_code" | "codex" | "pi" | "custom_cli" => {
-            stream_local_cli(provider, messages, &mut on_delta).await
+            stream_local_cli(
+                provider,
+                messages,
+                &opts,
+                cancel_rx,
+                &mut on_delta,
+                &mut on_activity,
+            )
+            .await
         }
         other => Err(format!("不支持的 AI 引擎类型: {other}")),
     }
+}
+
+async fn wait_cancelled(cancel_rx: &mut Option<tokio::sync::watch::Receiver<bool>>) {
+    if let Some(rx) = cancel_rx.as_mut() {
+        if *rx.borrow() {
+            return;
+        }
+        while rx.changed().await.is_ok() {
+            if *rx.borrow() {
+                return;
+            }
+        }
+    }
+    std::future::pending::<()>().await
 }
 
 async fn stream_openai_api<F>(
     provider: &RuntimeProvider,
     messages: &[ChatMessage],
     temperature: f32,
+    mut cancel_rx: Option<tokio::sync::watch::Receiver<bool>>,
     on_delta: &mut F,
 ) -> Result<String, String>
 where
@@ -756,10 +881,10 @@ where
         req = req.header("Authorization", format!("Bearer {}", provider.api_key.trim()));
     }
 
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| format!("请求大模型接口失败: {e}"))?;
+    let resp = tokio::select! {
+        _ = wait_cancelled(&mut cancel_rx) => return Err(STREAM_CANCELLED_ERR.to_string()),
+        res = req.send() => res.map_err(|e| format!("请求大模型接口失败: {e}"))?,
+    };
 
     let status = resp.status();
     if !status.is_success() {
@@ -772,7 +897,14 @@ where
     let mut byte_stream = resp.bytes_stream();
     let mut line_buf = String::new();
 
-    while let Some(chunk_res) = byte_stream.next().await {
+    loop {
+        let next_chunk = tokio::select! {
+            _ = wait_cancelled(&mut cancel_rx) => return Err(STREAM_CANCELLED_ERR.to_string()),
+            chunk = byte_stream.next() => chunk,
+        };
+        let Some(chunk_res) = next_chunk else {
+            break;
+        };
         let chunk = chunk_res.map_err(|e| format!("读取流式响应失败: {e}"))?;
         let text = String::from_utf8_lossy(&chunk);
         line_buf.push_str(&text);
@@ -790,13 +922,585 @@ where
     Ok(full)
 }
 
-async fn stream_local_cli<F>(
+fn is_ignored_agent_dir(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        ".git"
+            | "node_modules"
+            | "target"
+            | "dist"
+            | "build"
+            | ".next"
+            | ".nuxt"
+            | "venv"
+            | ".venv"
+            | ".venv-tts"
+            | "__pycache__"
+            | "vendor"
+            | ".gradle"
+            | ".idea"
+            | ".vscode"
+    )
+}
+
+fn is_sensitive_agent_file(path: &Path) -> bool {
+    let lower_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    lower_name.starts_with(".env")
+        || lower_name.ends_with(".key")
+        || lower_name.ends_with(".pem")
+        || lower_name.ends_with(".p12")
+        || lower_name.contains("secret")
+        || lower_name.contains("credential")
+}
+
+fn resolve_safe_workspace_path(roots: &[PathBuf], rel_or_abs: &str) -> Result<PathBuf, String> {
+    let primary = roots
+        .first()
+        .ok_or_else(|| "未指定有效的项目根目录".to_string())?;
+    let trimmed = rel_or_abs.trim();
+    let candidate = if trimmed.is_empty() || trimmed == "." {
+        primary.clone()
+    } else {
+        let p = Path::new(trimmed);
+        if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            let mut matched = primary.join(p);
+            if !matched.exists() && roots.len() > 1 {
+                for r in roots.iter().skip(1) {
+                    let alt = r.join(p);
+                    if alt.exists() {
+                        matched = alt;
+                        break;
+                    }
+                    if let Some(dir_name) = r.file_name().and_then(|n| n.to_str()) {
+                        if let Some(rest) = trimmed.strip_prefix(&format!("{dir_name}/")) {
+                            let alt2 = r.join(rest);
+                            if alt2.exists() {
+                                matched = alt2;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            matched
+        }
+    };
+    let canon = candidate
+        .canonicalize()
+        .map_err(|_| format!("路径不存在或无法访问: {rel_or_abs}"))?;
+
+    for r in roots {
+        if let Ok(rc) = r.canonicalize() {
+            if canon.starts_with(&rc) {
+                if is_sensitive_agent_file(&canon) {
+                    return Err("安全策略禁止读取敏感密钥文件".to_string());
+                }
+                return Ok(canon);
+            }
+        }
+    }
+    Err("安全策略拒绝访问项目目录之外的路径".to_string())
+}
+
+fn tool_list_dir(roots: &[PathBuf], path_arg: &str, max_depth: usize) -> String {
+    let target = match resolve_safe_workspace_path(roots, path_arg) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    if !target.is_dir() {
+        return format!("`{path_arg}` 不是目录");
+    }
+    let mut lines = Vec::new();
+    fn walk(dir: &Path, depth: usize, max_depth: usize, lines: &mut Vec<String>) {
+        if depth > max_depth || lines.len() >= 220 {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let mut items: Vec<_> = entries.flatten().collect();
+        items.sort_by_key(|e| e.file_name());
+        for entry in items {
+            if lines.len() >= 220 {
+                lines.push("... (truncated)".to_string());
+                break;
+            }
+            let p = entry.path();
+            let name = entry.file_name().to_string_lossy().to_string();
+            let indent = "  ".repeat(depth);
+            if p.is_dir() {
+                if is_ignored_agent_dir(&name) {
+                    continue;
+                }
+                lines.push(format!("{indent}{name}/"));
+                walk(&p, depth + 1, max_depth, lines);
+            } else {
+                if is_sensitive_agent_file(&p) {
+                    continue;
+                }
+                let size = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+                lines.push(format!("{indent}{name} ({size}B)"));
+            }
+        }
+    }
+    walk(&target, 0, max_depth.clamp(1, 5), &mut lines);
+    if lines.is_empty() {
+        "(空目录)".to_string()
+    } else {
+        lines.join("\n")
+    }
+}
+
+fn tool_find_files(roots: &[PathBuf], pattern: &str, dir_arg: &str) -> String {
+    let target = match resolve_safe_workspace_path(roots, dir_arg) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    let pat = pattern.trim().to_ascii_lowercase();
+    let mut found = Vec::new();
+    fn walk(root: &Path, dir: &Path, pat: &str, depth: usize, found: &mut Vec<String>) {
+        if depth > 10 || found.len() >= 150 {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let mut items: Vec<_> = entries.flatten().collect();
+        items.sort_by_key(|e| e.file_name());
+        for entry in items {
+            if found.len() >= 150 {
+                break;
+            }
+            let p = entry.path();
+            let name = entry.file_name().to_string_lossy().to_string();
+            if p.is_dir() {
+                if is_ignored_agent_dir(&name) {
+                    continue;
+                }
+                walk(root, &p, pat, depth + 1, found);
+            } else if p.is_file() && !is_sensitive_agent_file(&p) {
+                let rel = p.strip_prefix(root).unwrap_or(&p).to_string_lossy().replace('\\', "/");
+                if pat.is_empty() || pat == "*" || rel.to_ascii_lowercase().contains(pat) {
+                    found.push(rel);
+                }
+            }
+        }
+    }
+    walk(&target, &target, &pat, 0, &mut found);
+    if found.is_empty() {
+        "未找到匹配文件".to_string()
+    } else {
+        found.join("\n")
+    }
+}
+
+fn tool_read_file(roots: &[PathBuf], path_arg: &str, start_line: usize, end_line: usize) -> String {
+    let target = match resolve_safe_workspace_path(roots, path_arg) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    if !target.is_file() {
+        return format!("`{path_arg}` 不是可读文件");
+    }
+    if let Ok(meta) = std::fs::metadata(&target) {
+        if meta.len() > 1024 * 1024 {
+            return format!("文件过大 ({} bytes)，请改用 search_code 定位片段", meta.len());
+        }
+    }
+    let Ok(text) = std::fs::read_to_string(&target) else {
+        return "文件为二进制或非 UTF-8 编码，无法作为文本读取".to_string();
+    };
+    let lines: Vec<&str> = text.lines().collect();
+    let total = lines.len();
+    let start = start_line.max(1);
+    let end = end_line.max(start).min(start + 259).min(total);
+    if start > total {
+        return format!("文件总计 {total} 行，起始行 {start} 超出范围");
+    }
+    let mut out = format!("File: {path_arg} (lines {start}-{end} of {total})\n");
+    for idx in start..=end {
+        out.push_str(&format!("{idx}: {}\n", lines[idx - 1]));
+    }
+    out
+}
+
+fn tool_search_code(roots: &[PathBuf], query: &str, dir_arg: &str) -> String {
+    let q = query.trim();
+    if q.is_empty() {
+        return "请提供搜索关键词".to_string();
+    }
+    let target = match resolve_safe_workspace_path(roots, dir_arg) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    let q_lower = q.to_ascii_lowercase();
+    let mut matches = Vec::new();
+    fn walk(root: &Path, dir: &Path, q_lower: &str, depth: usize, matches: &mut Vec<String>) {
+        if depth > 10 || matches.len() >= 50 {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let mut items: Vec<_> = entries.flatten().collect();
+        items.sort_by_key(|e| e.file_name());
+        for entry in items {
+            if matches.len() >= 50 {
+                break;
+            }
+            let p = entry.path();
+            let name = entry.file_name().to_string_lossy().to_string();
+            if p.is_dir() {
+                if is_ignored_agent_dir(&name) {
+                    continue;
+                }
+                walk(root, &p, q_lower, depth + 1, matches);
+            } else if p.is_file() && !is_sensitive_agent_file(&p) {
+                if let Ok(meta) = std::fs::metadata(&p) {
+                    if meta.len() > 512 * 1024 {
+                        continue;
+                    }
+                }
+                let Ok(text) = std::fs::read_to_string(&p) else {
+                    continue;
+                };
+                let rel = p.strip_prefix(root).unwrap_or(&p).to_string_lossy().replace('\\', "/");
+                for (i, line) in text.lines().enumerate() {
+                    if line.to_ascii_lowercase().contains(q_lower) {
+                        let snippet: String = line.trim().chars().take(160).collect();
+                        matches.push(format!("{rel}:{}: {snippet}", i + 1));
+                        if matches.len() >= 50 {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    walk(&target, &target, &q_lower, 0, &mut matches);
+    if matches.is_empty() {
+        format!("未找到包含 `{query}` 的源码行")
+    } else {
+        matches.join("\n")
+    }
+}
+
+fn tool_git_log(roots: &[PathBuf], limit: usize) -> String {
+    let Some(root) = roots.first() else {
+        return "无项目根目录".to_string();
+    };
+    let n = limit.clamp(1, 30).to_string();
+    let mut cmd = std::process::Command::new("git");
+    cmd.args(["log", "-n", &n, "--oneline", "--no-decorate"])
+        .current_dir(root);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    match cmd.output() {
+        Ok(out) if out.status.success() => {
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if s.is_empty() {
+                "暂无 Git 提交记录".to_string()
+            } else {
+                s
+            }
+        }
+        _ => "当前目录不是 Git 仓库或未安装 git".to_string(),
+    }
+}
+
+fn openai_workspace_tools_schema() -> serde_json::Value {
+    serde_json::json!([
+        {
+            "type": "function",
+            "function": {
+                "name": "list_dir",
+                "description": "List directory structure and file sizes inside the user's project directory.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "description": "Relative path from project root (use '.' for root)" },
+                        "max_depth": { "type": "integer", "description": "Traversal depth 1-5 (default 2)" }
+                    }
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "find_files",
+                "description": "Find files in the project whose path or filename contains a pattern (e.g. '.rs', 'Controller', 'views/').",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "pattern": { "type": "string", "description": "Substring or extension filter (empty for all)" },
+                        "dir": { "type": "string", "description": "Relative start directory (default '.')" }
+                    }
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "read_file",
+                "description": "Read source file lines from the project (up to 260 lines per call).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": { "type": "string", "description": "Relative file path to read" },
+                        "start_line": { "type": "integer", "description": "1-based start line (default 1)" },
+                        "end_line": { "type": "integer", "description": "1-based end line (default 220)" }
+                    },
+                    "required": ["path"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "search_code",
+                "description": "Search for a symbol, route, table name, or keyword across project source files.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string", "description": "Search keyword" },
+                        "dir": { "type": "string", "description": "Relative start directory (default '.')" }
+                    },
+                    "required": ["query"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "git_log",
+                "description": "Read recent git commit messages to understand development history.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "limit": { "type": "integer", "description": "Number of commits (default 20)" }
+                    }
+                }
+            }
+        }
+    ])
+}
+
+async fn run_openai_tool_agent<F, A>(
     provider: &RuntimeProvider,
     messages: &[ChatMessage],
+    opts: &StreamOptions,
+    mut cancel_rx: Option<tokio::sync::watch::Receiver<bool>>,
     on_delta: &mut F,
+    on_activity: &mut A,
 ) -> Result<String, String>
 where
     F: FnMut(&str),
+    A: FnMut(&str),
+{
+    let base = provider.base_url.trim().trim_end_matches('/');
+    if base.is_empty() {
+        return Err("尚未配置 API Base URL，请先在「AI 引擎配置」中完善。".to_string());
+    }
+    if provider.model_name.trim().is_empty() {
+        return Err("尚未配置模型名称。".to_string());
+    }
+
+    let roots: Vec<PathBuf> = opts
+        .workspace_dirs
+        .iter()
+        .map(|s| PathBuf::from(s.trim()))
+        .filter(|p| p.is_dir())
+        .collect();
+    if roots.is_empty() {
+        return stream_openai_api(provider, messages, opts.temperature, cancel_rx, on_delta).await;
+    }
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(provider.timeout_seconds.max(30)))
+        .build()
+        .map_err(|e| format!("创建 HTTP 客户端失败: {e}"))?;
+
+    let mut conv: Vec<serde_json::Value> = messages
+        .iter()
+        .map(|m| serde_json::json!({ "role": m.role, "content": m.content }))
+        .collect();
+    let tools_schema = openai_workspace_tools_schema();
+
+    for round in 0..14 {
+        let payload = serde_json::json!({
+            "model": provider.model_name.trim(),
+            "messages": conv,
+            "temperature": opts.temperature,
+            "tools": tools_schema,
+            "tool_choice": "auto",
+            "stream": false
+        });
+
+        let mut req = client
+            .post(format!("{base}/chat/completions"))
+            .header("Content-Type", "application/json")
+            .json(&payload);
+        if !provider.api_key.trim().is_empty() {
+            req = req.header("Authorization", format!("Bearer {}", provider.api_key.trim()));
+        }
+
+        let resp = tokio::select! {
+            _ = wait_cancelled(&mut cancel_rx) => return Err(STREAM_CANCELLED_ERR.to_string()),
+            res = req.send() => res.map_err(|e| format!("请求大模型接口失败: {e}"))?,
+        };
+
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            // 若模型/网关不支持 tools 参数，第一轮即平滑回退为附带顶层目录的普通流式请求
+            if round == 0 && (status.as_u16() == 400 || status.as_u16() == 422) {
+                on_activity("当前 API 不支持 Function Calling，切换为目录摘要流式分析...");
+                let mut fallback_msgs = messages.to_vec();
+                let tree = tool_list_dir(&roots, ".", 3);
+                fallback_msgs.push(ChatMessage {
+                    role: "user".to_string(),
+                    content: format!("【项目目录结构】\n{tree}"),
+                });
+                return stream_openai_api(
+                    provider,
+                    &fallback_msgs,
+                    opts.temperature,
+                    cancel_rx,
+                    on_delta,
+                )
+                .await;
+            }
+            let snippet: String = body.chars().take(280).collect();
+            return Err(format!("大模型返回 HTTP {status}: {snippet}"));
+        }
+
+        let json: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| format!("解析模型响应 JSON 失败: {e}"))?;
+        let Some(msg) = json.pointer("/choices/0/message").cloned() else {
+            return Err("大模型未返回有效消息结构".to_string());
+        };
+
+        let tool_calls = msg
+            .get("tool_calls")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+
+        if tool_calls.is_empty() {
+            let content = msg
+                .get("content")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if !content.is_empty() {
+                on_delta(&content);
+            }
+            return Ok(content);
+        }
+
+        conv.push(msg);
+
+        for tc in tool_calls {
+            let tc_id = tc.get("id").and_then(|v| v.as_str()).unwrap_or("call_1");
+            let fn_name = tc
+                .pointer("/function/name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let args_raw = tc
+                .pointer("/function/arguments")
+                .and_then(|v| v.as_str())
+                .unwrap_or("{}");
+            let args_val: serde_json::Value =
+                serde_json::from_str(args_raw).unwrap_or_else(|_| serde_json::json!({}));
+
+            let output = match fn_name {
+                "list_dir" => {
+                    let p = args_val.get("path").and_then(|v| v.as_str()).unwrap_or(".");
+                    let d = args_val.get("max_depth").and_then(|v| v.as_u64()).unwrap_or(2) as usize;
+                    on_activity(&format!("list_dir: {p}"));
+                    tool_list_dir(&roots, p, d)
+                }
+                "find_files" => {
+                    let pat = args_val.get("pattern").and_then(|v| v.as_str()).unwrap_or("");
+                    let dir = args_val.get("dir").and_then(|v| v.as_str()).unwrap_or(".");
+                    on_activity(&format!("find_files: {pat}"));
+                    tool_find_files(&roots, pat, dir)
+                }
+                "read_file" => {
+                    let p = args_val.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                    let s = args_val.get("start_line").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
+                    let e = args_val.get("end_line").and_then(|v| v.as_u64()).unwrap_or(220) as usize;
+                    on_activity(&format!("read_file: {p} ({s}-{e})"));
+                    tool_read_file(&roots, p, s, e)
+                }
+                "search_code" => {
+                    let q = args_val.get("query").and_then(|v| v.as_str()).unwrap_or("");
+                    let dir = args_val.get("dir").and_then(|v| v.as_str()).unwrap_or(".");
+                    on_activity(&format!("search_code: {q}"));
+                    tool_search_code(&roots, q, dir)
+                }
+                "git_log" => {
+                    let lim = args_val.get("limit").and_then(|v| v.as_u64()).unwrap_or(20) as usize;
+                    on_activity("git_log");
+                    tool_git_log(&roots, lim)
+                }
+                other => format!("未知工具: {other}"),
+            };
+
+            conv.push(serde_json::json!({
+                "role": "tool",
+                "tool_call_id": tc_id,
+                "content": output
+            }));
+        }
+    }
+
+    // 达到工具调用轮次上限，最后做一次流式总结输出
+    on_activity("正在整理最终分析报告...");
+    let summary_msgs: Vec<ChatMessage> = conv
+        .iter()
+        .filter_map(|v| {
+            let role = v.get("role")?.as_str()?;
+            let content = v.get("content")?.as_str()?;
+            if role == "tool" {
+                Some(ChatMessage {
+                    role: "user".to_string(),
+                    content: format!("[工具检索结果]\n{}", content.chars().take(2400).collect::<String>()),
+                })
+            } else {
+                Some(ChatMessage {
+                    role: role.to_string(),
+                    content: content.to_string(),
+                })
+            }
+        })
+        .collect();
+    stream_openai_api(provider, &summary_msgs, opts.temperature, cancel_rx, on_delta).await
+}
+
+async fn stream_local_cli<F, A>(
+    provider: &RuntimeProvider,
+    messages: &[ChatMessage],
+    opts: &StreamOptions,
+    mut cancel_rx: Option<tokio::sync::watch::Receiver<bool>>,
+    on_delta: &mut F,
+    on_activity: &mut A,
+) -> Result<String, String>
+where
+    F: FnMut(&str),
+    A: FnMut(&str),
 {
     let default_bin = match provider.provider_type.as_str() {
         "claude_code" => "claude",
@@ -823,6 +1527,13 @@ where
     let mut use_stdin = true;
     let stream_mode: CliStreamMode;
 
+    let valid_dirs: Vec<String> = opts
+        .workspace_dirs
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && Path::new(s).is_dir())
+        .collect();
+
     match provider.provider_type.as_str() {
         "claude_code" => {
             // 默认启用 stream-json + --verbose + --include-partial-messages 实现毫秒级逐 token 真流式输出
@@ -846,7 +1557,22 @@ where
                 }
                 stream_mode = CliStreamMode::ClaudeStreamJson;
             }
-            if !has_cli_flag(&extra, "--tools")
+            if opts.read_only_tools && !valid_dirs.is_empty() {
+                if !has_cli_flag(&extra, "--tools") {
+                    args.push("--tools".to_string());
+                    args.push("Read,Glob,Grep".to_string());
+                }
+                if !has_cli_flag(&extra, "--allowedTools") && !has_cli_flag(&extra, "--allowed-tools") {
+                    args.push("--allowedTools".to_string());
+                    args.push("Read,Glob,Grep".to_string());
+                }
+                if !has_cli_flag(&extra, "--add-dir") {
+                    for d in &valid_dirs {
+                        args.push("--add-dir".to_string());
+                        args.push(d.clone());
+                    }
+                }
+            } else if !has_cli_flag(&extra, "--tools")
                 && !has_cli_flag(&extra, "--allowedTools")
                 && !has_cli_flag(&extra, "--allowed-tools")
                 && !has_cli_flag(&extra, "--permission-mode")
@@ -869,6 +1595,16 @@ where
             }
             if !has_cli_flag(&extra, "--json") && !has_cli_flag(&extra, "--experimental-json") {
                 args.push("--json".to_string());
+            }
+            if opts.read_only_tools && !valid_dirs.is_empty() {
+                if !has_cli_flag(&extra, "--sandbox") {
+                    args.push("--sandbox".to_string());
+                    args.push("read-only".to_string());
+                }
+                if !has_cli_flag(&extra, "-C") && !has_cli_flag(&extra, "--cd") {
+                    args.push("-C".to_string());
+                    args.push(valid_dirs[0].clone());
+                }
             }
             if !model.is_empty()
                 && !has_cli_flag(&extra, "-m")
@@ -919,6 +1655,10 @@ where
         if wd.is_dir() {
             cmd.current_dir(wd);
         }
+    } else if opts.read_only_tools {
+        if let Some(first_dir) = valid_dirs.first() {
+            cmd.current_dir(Path::new(first_dir));
+        }
     }
 
     cmd.stdin(if use_stdin { Stdio::piped() } else { Stdio::null() })
@@ -959,16 +1699,27 @@ where
     let mut claude_state = ClaudeStreamState::default();
     let mut codex_state = CodexStreamState::default();
     let mut raw_state = RawUtf8StreamState::default();
+    let mut was_cancelled = false;
 
     let read_result = tokio::time::timeout(timeout_dur, async {
         match stream_mode {
             CliStreamMode::ClaudeStreamJson | CliStreamMode::CodexJsonl => {
                 let mut reader = BufReader::new(stdout).lines();
-                while let Ok(Some(line)) = reader.next_line().await {
+                loop {
+                    let next_line = tokio::select! {
+                        _ = wait_cancelled(&mut cancel_rx) => {
+                            was_cancelled = true;
+                            break;
+                        }
+                        res = reader.next_line() => res,
+                    };
+                    let Ok(Some(line)) = next_line else {
+                        break;
+                    };
                     if stream_mode == CliStreamMode::ClaudeStreamJson {
-                        claude_state.handle_line(&line, &mut full, on_delta);
+                        claude_state.handle_line(&line, &mut full, on_delta, on_activity);
                     } else {
-                        codex_state.handle_line(&line, &mut full, on_delta);
+                        codex_state.handle_line(&line, &mut full, on_delta, on_activity);
                     }
                 }
             }
@@ -976,14 +1727,27 @@ where
                 let mut reader = stdout;
                 let mut buf = [0u8; 1024];
                 loop {
-                    match reader.read(&mut buf).await {
+                    let read_n = tokio::select! {
+                        _ = wait_cancelled(&mut cancel_rx) => {
+                            was_cancelled = true;
+                            break;
+                        }
+                        res = reader.read(&mut buf) => res,
+                    };
+                    match read_n {
                         Ok(0) => break,
                         Ok(n) => raw_state.push_bytes(&buf[..n], &mut full, on_delta),
                         Err(_) => break,
                     }
                 }
-                raw_state.flush_remaining(&mut full, on_delta);
+                if !was_cancelled {
+                    raw_state.flush_remaining(&mut full, on_delta);
+                }
             }
+        }
+        if was_cancelled {
+            let _ = child.kill().await;
+            return Ok(std::process::ExitStatus::default());
         }
         child.wait().await
     })
@@ -994,6 +1758,10 @@ where
         .ok()
         .and_then(|r| r.ok())
         .unwrap_or_default();
+
+    if was_cancelled {
+        return Err(STREAM_CANCELLED_ERR.to_string());
+    }
 
     let structured_error = claude_state
         .error_message
@@ -1019,6 +1787,93 @@ where
             Ok(full.trim().to_string())
         }
     }
+}
+
+pub async fn fetch_openai_models(
+    base_url: &str,
+    api_key: &str,
+    timeout_seconds: u64,
+) -> Result<Vec<String>, String> {
+    let base = base_url.trim().trim_end_matches('/');
+    if base.is_empty() {
+        return Err("请先填写 API Base URL".to_string());
+    }
+
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(timeout_seconds.clamp(10, 60)))
+        .build()
+        .map_err(|e| format!("创建 HTTP 客户端失败: {e}"))?;
+
+    let mut urls = vec![format!("{base}/models")];
+    if !base.ends_with("/v1") && !base.ends_with("/v1beta") {
+        urls.push(format!("{base}/v1/models"));
+    }
+
+    let mut last_err = String::new();
+    for url in urls {
+        let mut req = client.get(&url).header("Accept", "application/json");
+        if !api_key.trim().is_empty() {
+            req = req.header("Authorization", format!("Bearer {}", api_key.trim()));
+        }
+
+        let resp = match req.send().await {
+            Ok(r) => r,
+            Err(e) => {
+                last_err = format!("请求模型列表失败: {e}");
+                continue;
+            }
+        };
+
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            let snippet: String = body.chars().take(200).collect();
+            last_err = format!("获取模型列表返回 HTTP {status}: {snippet}");
+            if status.as_u16() == 404 || status.as_u16() == 405 {
+                continue;
+            }
+            return Err(last_err);
+        }
+
+        let json: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| format!("解析模型列表 JSON 失败: {e}"))?;
+
+        let mut models: Vec<String> = Vec::new();
+        let arr = json
+            .get("data")
+            .and_then(|v| v.as_array())
+            .or_else(|| json.get("models").and_then(|v| v.as_array()))
+            .or_else(|| json.as_array());
+
+        if let Some(items) = arr {
+            for item in items {
+                let id = item
+                    .as_str()
+                    .or_else(|| item.get("id").and_then(|v| v.as_str()))
+                    .or_else(|| item.get("name").and_then(|v| v.as_str()));
+                if let Some(raw_id) = id {
+                    let clean = raw_id.trim().trim_start_matches("models/").to_string();
+                    if !clean.is_empty() && !models.iter().any(|m| m == &clean) {
+                        models.push(clean);
+                    }
+                }
+            }
+        }
+
+        if models.is_empty() {
+            return Err("接口返回成功，但未解析到可用模型列表".to_string());
+        }
+        models.sort();
+        return Ok(models);
+    }
+
+    Err(if last_err.is_empty() {
+        "未能获取到模型列表，请检查 Base URL 与 API Key".to_string()
+    } else {
+        last_err
+    })
 }
 
 pub async fn test_provider(provider: &RuntimeProvider) -> ProviderTestResult {
@@ -1073,7 +1928,7 @@ mod tests {
         let mut full = String::new();
         let mut deltas = Vec::new();
         for l in lines {
-            state.handle_line(l, &mut full, &mut |d| deltas.push(d.to_string()));
+            state.handle_line(l, &mut full, &mut |d| deltas.push(d.to_string()), &mut |_| {});
         }
 
         assert_eq!(deltas, vec!["你好", "，面试官"]);
@@ -1095,11 +1950,39 @@ mod tests {
         let mut full = String::new();
         let mut deltas = Vec::new();
         for l in lines {
-            state.handle_line(l, &mut full, &mut |d| deltas.push(d.to_string()));
+            state.handle_line(l, &mut full, &mut |d| deltas.push(d.to_string()), &mut |_| {});
         }
 
         assert_eq!(deltas, vec!["第一句", "，第二句", "。"]);
         assert_eq!(full, "第一句，第二句。");
+    }
+
+    #[test]
+    fn test_workspace_sandbox_tools_block_escape_and_secrets() {
+        let tmp = std::env::temp_dir().join(format!(
+            "zhimian_agent_tool_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("src")).unwrap();
+        std::fs::write(tmp.join(".env"), "API_KEY=secret").unwrap();
+        std::fs::write(tmp.join("src/main.rs"), "fn main() {\n    println!(\"hello\");\n}\n").unwrap();
+
+        let roots = vec![tmp.clone()];
+        assert!(resolve_safe_workspace_path(&roots, ".env").is_err());
+        assert!(resolve_safe_workspace_path(&roots, "../").is_err());
+        let listing = tool_list_dir(&roots, ".", 2);
+        assert!(listing.contains("src/"));
+        assert!(!listing.contains(".env"));
+        let code = tool_read_file(&roots, "src/main.rs", 1, 10);
+        assert!(code.contains("println!"));
+        let hits = tool_search_code(&roots, "println!", ".");
+        assert!(hits.contains("src/main.rs:2:"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]

@@ -322,6 +322,127 @@ where
     Ok(total_imported)
 }
 
+fn collect_dir_text_files(root: &Path, dir: &Path, depth: usize, out: &mut Vec<(String, std::path::PathBuf)>) {
+    if depth > 10 || out.len() >= 10000 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut items: Vec<_> = entries.flatten().collect();
+    items.sort_by_key(|e| e.file_name());
+
+    for entry in items {
+        if out.len() >= 10000 {
+            break;
+        }
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        let lower = name.to_ascii_lowercase();
+        if path.is_dir() {
+            if lower.starts_with('.')
+                || matches!(
+                    lower.as_str(),
+                    "node_modules" | "target" | "dist" | "build" | "__macosx" | "venv" | ".venv" | "__pycache__"
+                )
+            {
+                continue;
+            }
+            collect_dir_text_files(root, &path, depth + 1, out);
+        } else if path.is_file() {
+            let ext = path
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if !matches!(ext.as_str(), "md" | "markdown" | "txt" | "json" | "yaml" | "yml") {
+                continue;
+            }
+            if let Ok(meta) = std::fs::metadata(&path) {
+                if meta.len() > 2 * 1024 * 1024 {
+                    continue;
+                }
+            }
+            if let Ok(rel) = path.strip_prefix(root) {
+                let rel_str = rel.to_string_lossy().replace('\\', "/");
+                out.push((rel_str, path));
+            }
+        }
+    }
+}
+
+pub fn import_local_directory<F>(
+    conn: &mut Connection,
+    folder_id: i64,
+    dir_path_str: &str,
+    mut on_progress: F,
+) -> Result<usize, String>
+where
+    F: FnMut(usize, usize, &str),
+{
+    let dir_path = Path::new(dir_path_str.trim());
+    if !dir_path.exists() || !dir_path.is_dir() {
+        return Err(format!("所选目录不存在或无法访问: {dir_path_str}"));
+    }
+
+    let root_folder_name = dir_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("导入目录")
+        .to_string();
+
+    let mut files = Vec::new();
+    collect_dir_text_files(dir_path, dir_path, 0, &mut files);
+    let total = files.len();
+    if total == 0 {
+        return Err("所选目录下未找到可导入的 Markdown / TXT / JSON / YAML 文档".to_string());
+    }
+
+    let mut total_imported = 0usize;
+    let mut idx = 0usize;
+    while idx < total {
+        let batch_end = (idx + 200).min(total);
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("开启目录导入事务失败: {e}"))?;
+        let base_target = ensure_folder_path(&tx, folder_id, &[root_folder_name.as_str()])?;
+
+        for (i, (rel_path, full_path)) in files[idx..batch_end].iter().enumerate() {
+            let Ok(content) = std::fs::read_to_string(full_path) else {
+                continue;
+            };
+            if content.trim().is_empty() {
+                continue;
+            }
+            let parts: Vec<&str> = rel_path.split('/').filter(|s| !s.is_empty()).collect();
+            if parts.is_empty() {
+                continue;
+            }
+            let sub_dirs = &parts[..parts.len() - 1];
+            let leaf = parts[parts.len() - 1];
+            let ext = full_path
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("txt")
+                .to_ascii_lowercase();
+            let target_folder = ensure_folder_path(&tx, base_target, sub_dirs)?;
+            let display_rel = format!("{root_folder_name}/{rel_path}");
+            ingest_text_doc(&tx, target_folder, leaf, &display_rel, &ext, &content)?;
+            total_imported += 1;
+            let done_num = idx + i + 1;
+            if done_num % 20 == 0 || done_num == total {
+                on_progress(done_num, total, leaf);
+            }
+        }
+
+        tx.commit()
+            .map_err(|e| format!("提交目录导入事务失败: {e}"))?;
+        idx = batch_end;
+    }
+
+    Ok(total_imported)
+}
+
 pub fn collect_descendant_folder_ids(conn: &Connection, root_folder_id: i64) -> Vec<i64> {
     let mut result = vec![root_folder_id];
     let mut queue = vec![root_folder_id];

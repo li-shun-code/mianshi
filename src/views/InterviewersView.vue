@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue';
+import { onActivated, onMounted, ref } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
 import { FolderOpened, Plus } from '@element-plus/icons-vue';
 import { tauriApi, type DocItem, type FolderItem, type InterviewerView } from '../api/tauri';
@@ -138,6 +138,7 @@ function difficultyTagType(d: string): 'success' | 'primary' | 'warning' | 'dang
 }
 
 onMounted(loadAll);
+onActivated(loadAll);
 </script>
 
 <template>

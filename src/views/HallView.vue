@@ -1,14 +1,12 @@
 <script setup lang="ts">
-import { onMounted, ref, watch } from 'vue';
+import { onActivated, ref, watch } from 'vue';
 import { ElMessage } from 'element-plus';
 import {
   ArrowRight,
   Cpu,
   Document,
-  EditPen,
   FolderOpened,
   Paperclip,
-  User,
 } from '@element-plus/icons-vue';
 import {
   tauriApi,
@@ -19,19 +17,27 @@ import {
 import { resumeToPlainText, type ResumeContent } from '../utils/resumeTemplates';
 
 const props = defineProps<{
+  focus: string;
   activeProvider: AiProviderView | null;
   presetCandidateName: string;
   presetResumeText: string;
 }>();
 
 const emit = defineEmits<{
+  (e: 'update:focus', value: string): void;
   (e: 'open-session', id: number): void;
   (e: 'go-tab', tab: 'interviewers' | 'knowledge' | 'resume' | 'quiz' | 'ai-settings'): void;
 }>();
 
 const interviewers = ref<InterviewerView[]>([]);
 const resumes = ref<ResumeSummary[]>([]);
-const totalDocs = ref(0);
+const mode = ref('综合面试');
+const modes = [
+  ['综合面试', '从自我介绍到岗位能力'],
+  ['项目深挖', '围绕个人贡献、取舍和成果追问'],
+  ['技术专项', '围绕指定知识点逐层深入'],
+  ['HR 面试', '练习求职动机、沟通和职业规划'],
+];
 const startDialogVisible = ref(false);
 const starting = ref(false);
 const selectedInterviewer = ref<InterviewerView | null>(null);
@@ -41,14 +47,12 @@ const selectedResumeId = ref<number | undefined>(undefined);
 
 async function loadData() {
   try {
-    const [iv, rs, kb] = await Promise.all([
+    const [iv, rs] = await Promise.all([
       tauriApi.listInterviewers(),
       tauriApi.listResumes(),
-      tauriApi.listKnowledgeFolders(),
     ]);
     interviewers.value = iv;
     resumes.value = rs;
-    totalDocs.value = kb.totalDocs;
   } catch (e: unknown) {
     ElMessage.error(String(e));
   }
@@ -58,7 +62,8 @@ watch(
   () => [props.presetCandidateName, props.presetResumeText],
   ([name, text]) => {
     if (name) candidateName.value = name;
-    if (text) resumeText.value = text;
+    selectedResumeId.value = undefined;
+    resumeText.value = text;
   },
   { immediate: true },
 );
@@ -75,10 +80,15 @@ function openStartDialog(item: InterviewerView) {
 
 function onSelectResume(rid: number | undefined) {
   const found = resumes.value.find((r) => r.id === rid);
-  if (!found || found.versions.length === 0) return;
+  if (!found || found.versions.length === 0) {
+    resumeText.value = '';
+    candidateName.value = '候选人';
+    return;
+  }
   try {
     const parsed = JSON.parse(found.versions[0].contentJson) as ResumeContent;
     resumeText.value = resumeToPlainText(parsed);
+    candidateName.value = '候选人';
     if (parsed.basicInfo?.name && parsed.basicInfo.name !== '候选人姓名') {
       candidateName.value = parsed.basicInfo.name;
     }
@@ -93,6 +103,7 @@ async function importLocalResumeFile() {
   if (files.length === 0) return;
   try {
     resumeText.value = await tauriApi.readLocalTextFile(files[0]);
+    selectedResumeId.value = undefined;
     ElMessage.success('已导入本地简历文本');
   } catch (e: unknown) {
     ElMessage.error(String(e));
@@ -103,12 +114,18 @@ async function startInterview() {
   if (!selectedInterviewer.value) return;
   starting.value = true;
   try {
+    const direction = modes.find(([name]) => name === mode.value)!;
+    const focus = [mode.value === '综合面试' ? '' : direction.join('，'), props.focus.trim()].filter(Boolean).join('\n');
     const sid = await tauriApi.startInterview(
       selectedInterviewer.value.id,
       candidateName.value,
-      resumeText.value,
+      focus
+        ? `【本轮练习重点，请围绕此内容提问并追问】${focus}\n【简历】\n${resumeText.value}`
+        : resumeText.value,
     );
     startDialogVisible.value = false;
+    mode.value = '综合面试';
+    emit('update:focus', '');
     emit('open-session', sid);
   } catch (e: unknown) {
     ElMessage.error(String(e));
@@ -123,79 +140,50 @@ function difficultyTagType(d: string): 'success' | 'primary' | 'warning' | 'dang
   return 'primary';
 }
 
-onMounted(loadData);
+
+onActivated(loadData);
 </script>
 
 <template>
   <div class="max-w-7xl mx-auto px-6 py-6 space-y-6">
-    <!-- 浅底高级蓝白欢迎头（告别刺眼大蓝块） -->
-    <div class="app-card relative overflow-hidden px-6 py-5">
-      <div class="pointer-events-none absolute -right-10 -top-12 w-56 h-56 rounded-full bg-blue-100/50 blur-3xl" />
-      <div class="relative flex flex-col md:flex-row md:items-center md:justify-between gap-4">
-        <div class="max-w-2xl">
-          <div class="inline-flex items-center gap-2 px-2.5 py-0.5 rounded-full bg-blue-50 border border-blue-100 text-[11px] font-medium text-blue-700 mb-2.5">
-            <span class="w-1.5 h-1.5 rounded-full" :class="activeProvider ? 'bg-emerald-500' : 'bg-amber-500'" />
-            <span>当前引擎：{{ activeProvider ? activeProvider.name : '未配置（点击右侧接入）' }}</span>
-          </div>
-          <h1 class="text-xl font-bold text-slate-900 tracking-tight">开启一场真实、犀利的本地 AI 模拟面试</h1>
-          <p class="text-xs text-slate-500 mt-1.5 leading-relaxed">
-            全本地 SQLite + FTS5 资料库检索，支持直连本机 Claude Code / Codex / Pi 或加密 API 模型，简历与面试记录完全留在本地。
-          </p>
-        </div>
-        <div class="flex flex-wrap gap-2 shrink-0">
-          <el-button type="primary" :icon="EditPen" @click="emit('go-tab', 'quiz')">
-            专项刷题
-          </el-button>
-          <el-button :icon="Document" @click="emit('go-tab', 'resume')">
-            简历工坊
-          </el-button>
-          <el-button :icon="Cpu" @click="emit('go-tab', 'ai-settings')">
-            AI 引擎
-          </el-button>
-        </div>
+    <header class="flex justify-between items-center">
+      <h1 class="text-2xl font-bold">模拟面试</h1>
+      <div>
+        <el-button :icon="Document" @click="emit('go-tab','resume')">简历中心</el-button>
+        <el-button :icon="Cpu" @click="emit('go-tab','ai-settings')">{{ activeProvider?.name || '接入 AI' }}</el-button>
       </div>
-    </div>
-
-    <!-- 快捷数据总览条 -->
-    <div class="grid grid-cols-1 sm:grid-cols-3 gap-4">
-      <div class="app-card px-4 py-3.5 flex items-center justify-between cursor-pointer app-card-hover" @click="emit('go-tab', 'interviewers')">
-        <div>
-          <div class="text-xs text-slate-500">可用面试官</div>
-          <div class="text-xl font-bold text-slate-900 mt-0.5 font-mono">{{ interviewers.length }}</div>
-        </div>
-        <div class="w-9 h-9 rounded-xl bg-blue-50 text-blue-600 flex items-center justify-center">
-          <el-icon :size="18"><User /></el-icon>
-        </div>
+    </header>
+    <section class="app-card p-5">
+      <h2 class="font-semibold mb-4">这次想练什么？</h2>
+      <div class="grid grid-cols-4 gap-3">
+        <button v-for="[name, desc] in modes" :key="name" :aria-label="name" :aria-pressed="name === mode"
+          class="flex flex-col p-3 rounded-xl border text-left hover:border-indigo-400"
+          :class="name === mode ? 'bg-indigo-50 border-indigo-500 text-indigo-800' : 'border-slate-200'"
+          @click="mode = name">
+          <strong>{{ name }}</strong>
+          <span class="block text-xs text-slate-500 leading-5 mt-1">{{ desc }}</span>
+        </button>
       </div>
-      <div class="app-card px-4 py-3.5 flex items-center justify-between cursor-pointer app-card-hover" @click="emit('go-tab', 'knowledge')">
-        <div>
-          <div class="text-xs text-slate-500">资料库文档</div>
-          <div class="text-xl font-bold text-slate-900 mt-0.5 font-mono">{{ totalDocs.toLocaleString() }}</div>
-        </div>
-        <div class="w-9 h-9 rounded-xl bg-sky-50 text-sky-600 flex items-center justify-center">
-          <el-icon :size="18"><FolderOpened /></el-icon>
-        </div>
-      </div>
-      <div class="app-card px-4 py-3.5 flex items-center justify-between cursor-pointer app-card-hover" @click="emit('go-tab', 'resume')">
-        <div>
-          <div class="text-xs text-slate-500">已保存简历</div>
-          <div class="text-xl font-bold text-slate-900 mt-0.5 font-mono">{{ resumes.length }}</div>
-        </div>
-        <div class="w-9 h-9 rounded-xl bg-blue-50 text-blue-600 flex items-center justify-center">
-          <el-icon :size="18"><Document /></el-icon>
-        </div>
-      </div>
-    </div>
+      <label class="block mt-4 text-sm">
+        <span>练习重点（可选）</span>
+        <el-input class="mt-2" :model-value="focus" @update:model-value="emit('update:focus', $event)"
+          type="textarea" :rows="2" placeholder="输入岗位要求或想练的题目" />
+      </label>
+      <p v-if="focus.length > 500" class="mt-2 text-amber-700 text-sm">建议将重点精简到 500 字以内，给面试官留出更多简历阅读空间。</p>
+      <p v-if="resumeText" class="mt-3 text-sm text-teal-700">已带入 {{ candidateName }} 的简历，可在开始前核对。</p>
+      <p v-if="!activeProvider" class="mt-3 text-sm text-slate-500">首次面试请先接入 AI，配置后回到这里继续。</p>
+    </section>
 
     <!-- 面试官卡片区 -->
     <div class="space-y-3.5">
       <div class="flex items-center justify-between">
-        <h2 class="text-[15px] font-bold text-slate-900">选择你的专属 AI 面试官</h2>
+        <h2 class="text-[15px] font-bold text-slate-900">选择面试官</h2>
         <el-button text type="primary" size="small" @click="emit('go-tab', 'interviewers')">
           管理面试官
         </el-button>
       </div>
 
+      <el-button v-if="!interviewers.length" @click="emit('go-tab','interviewers')">添加第一位面试官</el-button>
       <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
         <div
           v-for="item in interviewers"
@@ -252,14 +240,18 @@ onMounted(loadData);
     <el-dialog
       v-model="startDialogVisible"
       :title="selectedInterviewer ? `向 ${selectedInterviewer.name} 发起面试` : '发起面试'"
-      width="560px"
+      width="560px" top="4vh" append-to-body
     >
       <el-form label-position="top" class="space-y-2">
+        <p class="text-sm mb-3">{{ mode }} · 练习重点和简历将发送给 {{ activeProvider?.name }}</p>
+        <el-form-item label="本轮练习重点（可选）">
+          <el-input :model-value="focus" @update:model-value="emit('update:focus', $event)" type="textarea" placeholder="确认本轮练习重点" />
+        </el-form-item>
         <el-form-item label="你的称呼">
           <el-input v-model="candidateName" placeholder="例如：李明" />
         </el-form-item>
 
-        <el-form-item v-if="resumes.length > 0" label="从简历工坊快速带入">
+        <el-form-item v-if="resumes.length > 0" label="从简历中心快速带入">
           <el-select
             v-model="selectedResumeId"
             clearable
@@ -281,7 +273,7 @@ onMounted(loadData);
             <el-input
               v-model="resumeText"
               type="textarea"
-              :rows="6"
+              :rows="4"
               placeholder="选择上方简历自动填入，或直接粘贴你的简历文本与核心项目经历..."
             />
           </div>

@@ -2,23 +2,28 @@
 import { markRaw, onBeforeUnmount, onMounted, ref, type Component } from 'vue';
 import { ElMessage } from 'element-plus';
 import {
+  House, Reading, Suitcase, TrendCharts,
   Cpu,
   DataAnalysis,
   Document,
   EditPen,
   FolderOpened,
   Microphone,
-  Monitor,
   Refresh,
   User,
 } from '@element-plus/icons-vue';
 import type { UnlistenFn } from '@tauri-apps/api/event';
 import {
   tauriApi,
-  type AiProviderView,
   type UpdateCheckResult,
   type UpdateDownloadProgress,
 } from './api/tauri';
+import { useAiProviderStore } from './utils/aiProviderStore';
+import JobsView from './views/JobsView.vue';
+import LibraryView from './views/LibraryView.vue';
+import TodayView from './views/TodayView.vue';
+import { now } from './utils/training';
+import PracticeView from './views/PracticeView.vue';
 import HallView from './views/HallView.vue';
 import InterviewView from './views/InterviewView.vue';
 import InterviewersView from './views/InterviewersView.vue';
@@ -28,11 +33,19 @@ import QuizView from './views/QuizView.vue';
 import HistoryView from './views/HistoryView.vue';
 import AiSettingsView from './views/AiSettingsView.vue';
 
-type TabKey = 'hall' | 'interview' | 'interviewers' | 'knowledge' | 'resume' | 'quiz' | 'history' | 'ai-settings';
+type TabKey = 'jobs' | 'library' | 'growth' | 'today' | 'practice' | 'hall' | 'interview' | 'interviewers' | 'knowledge' | 'resume' | 'quiz' | 'history' | 'ai-settings';
 
-const activeTab = ref<TabKey>('hall');
+const focused = ref(false);
+const activeTab = ref<TabKey>('today');
 const activeSessionId = ref<number | null>(null);
-const activeProvider = ref<AiProviderView | null>(null);
+const { activeProvider, refreshProviders } = useAiProviderStore();
+const incomingCard = ref<{ question: string; answer: string }>();
+function collectCard(question: string, answer: string) {
+  incomingCard.value = { question, answer };
+  activeTab.value = 'practice';
+}
+
+const focusQuestion = ref('');
 const presetResumeText = ref<string>('');
 const presetCandidateName = ref<string>('');
 
@@ -45,9 +58,13 @@ const downloadProgress = ref<UpdateDownloadProgress>({ downloaded: 0, total: 0, 
 let unlistenProgress: UnlistenFn | null = null;
 
 const primaryNavItems: Array<{ key: TabKey; label: string; icon: Component }> = [
-  { key: 'hall', label: '面试大厅', icon: markRaw(Monitor) },
-  { key: 'resume', label: '简历工坊', icon: markRaw(Document) },
-  { key: 'quiz', label: '专项刷题', icon: markRaw(EditPen) },
+  { key: 'today', label: '今日备战', icon: markRaw(House) },
+  { key: 'library', label: '面试题库', icon: markRaw(Reading) },
+  { key: 'practice', label: '背题训练', icon: markRaw(EditPen) },
+  { key: 'resume', label: '简历中心', icon: markRaw(Document) },
+  { key: 'hall', label: '模拟面试', icon: markRaw(Microphone) },
+  { key: 'jobs', label: '求职管理', icon: markRaw(Suitcase) },
+  { key: 'growth', label: '成长分析', icon: markRaw(TrendCharts) },
   { key: 'history', label: '复盘历史', icon: markRaw(DataAnalysis) },
 ];
 
@@ -59,10 +76,9 @@ const configNavItems: Array<{ key: TabKey; label: string; icon: Component }> = [
 
 async function refreshActiveProvider() {
   try {
-    const list = await tauriApi.listAiProviders();
-    activeProvider.value = list.find((p) => p.active) || list[0] || null;
+    await refreshProviders();
   } catch {
-    activeProvider.value = null;
+    // ignore
   }
 }
 
@@ -135,18 +151,33 @@ async function openReleasePage() {
   }
 }
 
+const finishedSessionId = ref<number | null>(null);
+function practiceFocus(text: string) {
+  focusQuestion.value = text;
+  activeTab.value = 'hall';
+}
+
+function showReport() {
+  finishedSessionId.value = activeSessionId.value;
+  activeSessionId.value = null;
+  activeTab.value = 'history';
+}
+
 function openSession(sessionId: number) {
   activeSessionId.value = sessionId;
   activeTab.value = 'interview';
 }
 
 function launchFromResume(payload: { candidateName: string; resumeText: string }) {
+  focusQuestion.value = '';
   presetCandidateName.value = payload.candidateName;
   presetResumeText.value = payload.resumeText;
   activeTab.value = 'hall';
 }
 
+let clockTimer: number;
 onMounted(async () => {
+  clockTimer = window.setInterval(() => now.value = Date.now(), 30000);
   await refreshActiveProvider();
   try {
     appVersion.value = await tauriApi.getAppVersion();
@@ -162,6 +193,7 @@ onMounted(async () => {
 });
 
 onBeforeUnmount(() => {
+  clearInterval(clockTimer);
   if (unlistenProgress) {
     unlistenProgress();
     unlistenProgress = null;
@@ -170,35 +202,35 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="h-screen w-screen flex overflow-hidden bg-blue-mesh text-slate-900 select-none">
+  <div class="h-screen w-screen flex overflow-hidden bg-[#f4f6fa] text-slate-900 select-none">
     <!-- 左侧纯白极简桌面导航栏 -->
-    <aside class="w-56 shrink-0 bg-white border-r border-slate-200/80 flex flex-col h-full">
+    <aside v-show="!focused || activeTab !== 'practice'" class="w-48 xl:w-56 shrink-0 bg-white border-r border-slate-200/80 flex flex-col h-full">
       <!-- Brand -->
       <div class="px-4 py-4 border-b border-slate-100 flex items-center gap-3 shrink-0">
-        <div class="w-8 h-8 rounded-xl bg-gradient-to-br from-blue-600 to-sky-500 text-white flex items-center justify-center font-bold text-sm shadow-sm shadow-blue-600/20">
+        <div class="w-8 h-8 rounded-xl bg-indigo-600 -rotate-6 text-white flex items-center justify-center font-bold text-sm shadow-sm shadow-blue-600/20">
           智
         </div>
         <div class="min-w-0">
           <div class="font-bold text-slate-900 text-[14px] leading-tight tracking-tight">智面 AI</div>
-          <div class="text-[11px] text-slate-500 mt-0.5">本地面试与简历工坊</div>
+          <div class="text-[11px] text-slate-500 mt-0.5">个人面试教练</div>
         </div>
       </div>
 
       <!-- Navigation -->
       <nav class="flex-1 min-h-0 overflow-y-auto p-2.5 space-y-4">
-        <div class="space-y-0.5">
+        <div class="space-y-1">
           <div class="px-3 pb-1 text-[10px] font-semibold uppercase tracking-wider text-slate-500">
-            核心工作台
+            备战工作台
           </div>
           <button
             v-for="item in primaryNavItems"
             :key="item.key"
             type="button"
             @click="activeTab = item.key"
-            class="relative w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-[13px] transition-all cursor-pointer"
+            class="relative w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-sm transition-colors cursor-pointer"
             :class="
               activeTab === item.key
-                ? 'bg-blue-50/95 text-blue-700 font-semibold shadow-xs'
+                ? 'bg-indigo-50 text-indigo-700 font-semibold'
                 : 'text-slate-600 font-medium hover:bg-slate-50 hover:text-slate-900'
             "
           >
@@ -216,7 +248,7 @@ onBeforeUnmount(() => {
             v-if="activeSessionId"
             type="button"
             @click="activeTab = 'interview'"
-            class="relative w-full flex items-center justify-between gap-2 px-3 py-2.5 rounded-xl text-[13px] transition-all cursor-pointer mt-1.5 border"
+            class="relative w-full flex items-center justify-between gap-2 px-3 py-2.5 rounded-xl text-sm transition-colors cursor-pointer mt-1.5 border"
             :class="
               activeTab === 'interview'
                 ? 'bg-blue-50 text-blue-700 border-blue-200 font-semibold'
@@ -231,19 +263,17 @@ onBeforeUnmount(() => {
           </button>
         </div>
 
-        <div class="space-y-0.5">
-          <div class="px-3 pb-1 text-[10px] font-semibold uppercase tracking-wider text-slate-500">
-            资源与配置
-          </div>
+        <details class="space-y-1" :open="configNavItems.some(item => item.key === activeTab)">
+          <summary class="px-3 py-2 text-sm cursor-pointer text-slate-500">资源与设置</summary>
           <button
             v-for="item in configNavItems"
             :key="item.key"
             type="button"
             @click="activeTab = item.key"
-            class="relative w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-[13px] transition-all cursor-pointer"
+            class="relative w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-sm transition-colors cursor-pointer"
             :class="
               activeTab === item.key
-                ? 'bg-blue-50/95 text-blue-700 font-semibold shadow-xs'
+                ? 'bg-indigo-50 text-indigo-700 font-semibold'
                 : 'text-slate-600 font-medium hover:bg-slate-50 hover:text-slate-900'
             "
           >
@@ -256,7 +286,7 @@ onBeforeUnmount(() => {
             </el-icon>
             <span>{{ item.label }}</span>
           </button>
-        </div>
+        </details>
       </nav>
 
       <!-- 底部 AI 引擎状态卡 + 版本与更新检查 -->
@@ -314,27 +344,41 @@ onBeforeUnmount(() => {
       </div>
     </aside>
 
-    <!-- 主内容区 -->
+    <!-- 主内容区（KeepAlive 保活各工作台，切页不丢草稿、刷题进度与扫描结果） -->
     <main class="flex-1 min-w-0 h-full overflow-y-auto select-text">
-      <HallView
-        v-if="activeTab === 'hall'"
-        :active-provider="activeProvider"
-        :preset-candidate-name="presetCandidateName"
-        :preset-resume-text="presetResumeText"
-        @open-session="openSession"
-        @go-tab="(t) => (activeTab = t)"
-      />
+      <KeepAlive>
+        <TodayView v-if="activeTab === 'today'" @go="t => activeTab = t" />
+        <JobsView v-else-if="activeTab === 'jobs'" @practice="practiceFocus" />
+        <LibraryView v-else-if="activeTab === 'library' || activeTab === 'growth'" :analysis="activeTab === 'growth'"
+          @go="t => activeTab = t" @add="collectCard('', '')" />
+        <PracticeView v-model:focused="focused" v-else-if="activeTab === 'practice'" :incoming="incomingCard" @practice="practiceFocus" />
+        <HallView
+          v-else-if="activeTab === 'hall'"
+          :active-provider="activeProvider"
+          v-model:focus="focusQuestion"
+          :preset-candidate-name="presetCandidateName"
+          :preset-resume-text="presetResumeText"
+          @open-session="openSession"
+          @go-tab="(t) => (activeTab = t)"
+        />
+        <InterviewersView v-else-if="activeTab === 'interviewers'" />
+        <KnowledgeView v-else-if="activeTab === 'knowledge'" />
+        <ResumeView v-else-if="activeTab === 'resume'" @launch-interview="launchFromResume" />
+        <QuizView @collect="collectCard" v-else-if="activeTab === 'quiz'" />
+        <HistoryView
+          v-else-if="activeTab === 'history'"
+          :finished-id="finishedSessionId"
+          @opened="finishedSessionId = null"
+          @collect="collectCard"
+          @resume-session="openSession"
+        />
+        <AiSettingsView v-else-if="activeTab === 'ai-settings'" @updated="refreshActiveProvider" />
+      </KeepAlive>
       <InterviewView
-        v-else-if="activeTab === 'interview' && activeSessionId"
+        v-if="activeTab === 'interview' && activeSessionId"
         :session-id="activeSessionId"
-        @finished="activeTab = 'history'"
+        @finished="showReport"
       />
-      <InterviewersView v-else-if="activeTab === 'interviewers'" />
-      <KnowledgeView v-else-if="activeTab === 'knowledge'" />
-      <ResumeView v-else-if="activeTab === 'resume'" @launch-interview="launchFromResume" />
-      <QuizView v-else-if="activeTab === 'quiz'" />
-      <HistoryView v-else-if="activeTab === 'history'" @resume-session="openSession" />
-      <AiSettingsView v-else-if="activeTab === 'ai-settings'" @updated="refreshActiveProvider" />
     </main>
 
     <!-- GitHub 自动更新弹窗 -->

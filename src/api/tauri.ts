@@ -229,9 +229,19 @@ export interface SimpleChatTurn {
   content: string;
 }
 
+export interface ChatAttachmentInput {
+  name: string;
+  content: string;
+}
+
 export interface ResumeChatReply {
   reply: string;
   updatedResumeJson: string | null;
+}
+
+export interface ProjectItemScanDelta {
+  key: string;
+  delta: string;
 }
 
 export interface QuizQuestionItem {
@@ -259,12 +269,44 @@ export interface QuizEvaluationResult {
   deepExplanation: string;
 }
 
+export interface QuizSessionView {
+  id: number;
+  title: string;
+  difficulty: string;
+  focusTopic: string;
+  resumeText: string;
+  folderId: number;
+  matchedDocsJson: string;
+  questionsJson: string;
+  statesJson: string;
+  activeIndex: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export const STREAM_CANCELLED_ERR = '__STREAM_CANCELLED__';
+
+export function isStreamCancelled(err: unknown): boolean {
+  return String(err).includes(STREAM_CANCELLED_ERR);
+}
+
 export const tauriApi = {
+  // Stream Control
+  cancelAiStream: (streamKey: string) => invoke<boolean>('cancel_ai_stream', { streamKey }),
+
   // AI Providers & Local CLIs
   detectLocalClis: () => invoke<LocalCliStatus[]>('detect_local_ai_clis'),
   listAiProviders: () => invoke<AiProviderView[]>('list_ai_providers'),
   saveAiProvider: (req: Record<string, unknown>) => invoke<AiProviderView>('save_ai_provider', { req }),
   activateAiProvider: (id: number) => invoke<void>('activate_ai_provider', { id }),
+  switchActiveProviderModel: (id: number, modelName?: string | null) =>
+    invoke<AiProviderView>('switch_active_provider_model', { id, modelName: modelName ?? null }),
+  fetchAiProviderModels: (req: {
+    id?: number | null;
+    baseUrl?: string;
+    apiKey?: string;
+    timeoutSeconds?: number;
+  }) => invoke<string[]>('fetch_ai_provider_models', { req }),
   deleteAiProvider: (id: number) => invoke<void>('delete_ai_provider', { id }),
   testAiProvider: (req: Record<string, unknown>) => invoke<ProviderTestResult>('test_ai_provider', { req }),
 
@@ -284,6 +326,8 @@ export const tauriApi = {
   clearKnowledgeBase: () => invoke<void>('clear_knowledge_base'),
   importKnowledgeFiles: (folderId: number, paths: string[]) =>
     invoke<number>('import_knowledge_files', { folderId, paths }),
+  importKnowledgeDirectory: (folderId: number, dirPath: string) =>
+    invoke<number>('import_knowledge_directory', { folderId, dirPath }),
   onKnowledgeImportProgress: (cb: (payload: KnowledgeImportProgress) => void): Promise<UnlistenFn> =>
     listen<KnowledgeImportProgress>('knowledge-import-progress', (ev) => cb(ev.payload)),
   deleteKnowledgeDoc: (docId: number) => invoke<void>('delete_knowledge_doc', { docId }),
@@ -297,15 +341,23 @@ export const tauriApi = {
   // Interview Room & History
   startInterview: (interviewerId: number, candidateName: string, resumeText: string) =>
     invoke<number>('start_interview', { interviewerId, candidateName, resumeText }),
+  generateInterviewOpening: (sessionId: number) =>
+    invoke<string>('generate_interview_opening', { sessionId }),
   getInterviewSession: (sessionId: number) => invoke<InterviewSessionDetail>('get_interview_session', { sessionId }),
   sendInterviewMessage: (sessionId: number, userContent: string) =>
     invoke<{ reply: string; stage: string; roundCount: number; finished: boolean; citations: RagHit[] }>(
       'send_interview_message',
       { sessionId, userContent },
     ),
+  retryLastInterviewReply: (sessionId: number) =>
+    invoke<{ reply: string; stage: string; roundCount: number; finished: boolean; citations: RagHit[] }>(
+      'retry_last_interview_reply',
+      { sessionId },
+    ),
   finishInterview: (sessionId: number) => invoke<InterviewReportView>('finish_interview', { sessionId }),
   listInterviewHistory: () => invoke<HistoryItem[]>('list_interview_history'),
   getInterviewReport: (sessionId: number) => invoke<InterviewReportView | null>('get_interview_report', { sessionId }),
+  deleteInterviewSession: (sessionId: number) => invoke<void>('delete_interview_session', { sessionId }),
   onInterviewStream: (cb: (payload: { sessionId: number; delta: string }) => void): Promise<UnlistenFn> =>
     listen<{ sessionId: number; delta: string }>('interview-stream', (ev) => cb(ev.payload)),
 
@@ -353,6 +405,29 @@ export const tauriApi = {
 
   // Local Project Scanner & Resume Co-Pilot Chat
   scanLocalProject: (path: string) => invoke<ProjectScanSummary>('scan_local_project', { path }),
+  aiScanProjectDirectory: (path: string, targetRole: string) =>
+    invoke<string>('ai_scan_project_directory', { path, targetRole }),
+  aiScanProjectItem: (params: {
+    path: string;
+    targetRole: string;
+    currentProjectJson?: string | null;
+    itemKey?: string | null;
+  }) =>
+    invoke<string>('ai_scan_project_item', {
+      path: params.path,
+      targetRole: params.targetRole,
+      currentProjectJson: params.currentProjectJson ?? null,
+      itemKey: params.itemKey ?? null,
+    }),
+  onProjectItemScanStream: (cb: (payload: ProjectItemScanDelta) => void): Promise<UnlistenFn> =>
+    listen<ProjectItemScanDelta>('project-item-scan-stream', (ev) => cb(ev.payload)),
+  onProjectItemScanActivity: (cb: (payload: ProjectItemScanDelta) => void): Promise<UnlistenFn> =>
+    listen<ProjectItemScanDelta>('project-item-scan-activity', (ev) => cb(ev.payload)),
+  extractResumeAttachmentText: (path: string) => invoke<string>('extract_resume_attachment_text', { path }),
+  onProjectAiScanStream: (cb: (payload: { delta: string }) => void): Promise<UnlistenFn> =>
+    listen<{ delta: string }>('project-ai-scan-stream', (ev) => cb(ev.payload)),
+  onProjectAiScanActivity: (cb: (payload: { delta: string }) => void): Promise<UnlistenFn> =>
+    listen<{ delta: string }>('project-ai-scan-activity', (ev) => cb(ev.payload)),
   analyzeProjectArchitecture: (projectContext: string, targetRole: string) =>
     invoke<string>('analyze_project_architecture', { projectContext, targetRole }),
   onProjectAnalysisStream: (cb: (payload: { delta: string }) => void): Promise<UnlistenFn> =>
@@ -365,6 +440,8 @@ export const tauriApi = {
     history: SimpleChatTurn[];
     userMessage: string;
     projectContext?: string | null;
+    projectPaths?: string[] | null;
+    attachments?: ChatAttachmentInput[] | null;
   }) =>
     invoke<ResumeChatReply>('resume_chat_refine', {
       resumeJson: params.resumeJson,
@@ -372,9 +449,13 @@ export const tauriApi = {
       history: params.history,
       userMessage: params.userMessage,
       projectContext: params.projectContext ?? null,
+      projectPaths: params.projectPaths ?? null,
+      attachments: params.attachments ?? null,
     }),
   onResumeChatStream: (cb: (payload: { delta: string }) => void): Promise<UnlistenFn> =>
     listen<{ delta: string }>('resume-chat-stream', (ev) => cb(ev.payload)),
+  onResumeChatActivity: (cb: (payload: { delta: string }) => void): Promise<UnlistenFn> =>
+    listen<{ delta: string }>('resume-chat-activity', (ev) => cb(ev.payload)),
 
   // Resume + Knowledge Base Quiz & Coaching
   generateQuizQuestions: (params: {
@@ -411,6 +492,20 @@ export const tauriApi = {
   }) => invoke<string>('explain_quiz_followup', params),
   onQuizExplainStream: (cb: (payload: { delta: string }) => void): Promise<UnlistenFn> =>
     listen<{ delta: string }>('quiz-explain-stream', (ev) => cb(ev.payload)),
+  listQuizSessions: () => invoke<QuizSessionView[]>('list_quiz_sessions'),
+  saveQuizSession: (req: {
+    id?: number | null;
+    title: string;
+    difficulty: string;
+    focusTopic: string;
+    resumeText: string;
+    folderId: number;
+    matchedDocsJson: string;
+    questionsJson: string;
+    statesJson: string;
+    activeIndex: number;
+  }) => invoke<number>('save_quiz_session', { req }),
+  deleteQuizSession: (id: number) => invoke<void>('delete_quiz_session', { id }),
 
   // Native Desktop File & Directory Dialogs
   pickDirectory: async (): Promise<string | null> => {

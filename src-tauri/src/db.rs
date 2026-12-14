@@ -157,6 +157,21 @@ pub fn init_db(data_dir: &Path) -> Result<Connection, String> {
             FOREIGN KEY (resume_id) REFERENCES resume_doc(id) ON DELETE CASCADE
         );
 
+        CREATE TABLE IF NOT EXISTS quiz_session (
+            id                INTEGER PRIMARY KEY AUTOINCREMENT,
+            title             TEXT NOT NULL,
+            difficulty        TEXT NOT NULL DEFAULT '中高级',
+            focus_topic       TEXT NOT NULL DEFAULT '',
+            resume_text       TEXT NOT NULL DEFAULT '',
+            folder_id         INTEGER NOT NULL DEFAULT 0,
+            matched_docs_json TEXT NOT NULL DEFAULT '[]',
+            questions_json    TEXT NOT NULL DEFAULT '[]',
+            states_json       TEXT NOT NULL DEFAULT '{}',
+            active_index      INTEGER NOT NULL DEFAULT 0,
+            created_at        TEXT NOT NULL,
+            updated_at        TEXT NOT NULL
+        );
+
         CREATE INDEX IF NOT EXISTS idx_knowledge_folder_parent ON knowledge_folder(parent_id);
         CREATE INDEX IF NOT EXISTS idx_knowledge_doc_folder ON knowledge_doc(folder_id);
         CREATE INDEX IF NOT EXISTS idx_knowledge_doc_name ON knowledge_doc(file_name);

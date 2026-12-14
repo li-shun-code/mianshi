@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
-import { ElMessage } from 'element-plus';
+import { computed, onActivated, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { ElMessage, ElMessageBox } from 'element-plus';
 import {
   ChatDotRound,
   Check,
+  Delete,
   Document,
   EditPen,
   FolderOpened,
@@ -18,13 +19,18 @@ import { marked } from 'marked';
 import type { UnlistenFn } from '@tauri-apps/api/event';
 import {
   tauriApi,
+  isStreamCancelled,
   type FolderItem,
   type QuizEvaluationResult,
   type QuizQuestionItem,
+  type QuizSessionView,
   type ResumeSummary,
   type SimpleChatTurn,
 } from '../api/tauri';
 import { resumeToPlainText, type ResumeContent } from '../utils/resumeTemplates';
+import ModelSwitcher from '../components/ModelSwitcher.vue';
+
+const emit = defineEmits<{ (e: 'collect', question: string, answer: string): void }>();
 
 interface QuestionState {
   answer: string;
@@ -54,6 +60,10 @@ const questions = ref<QuizQuestionItem[]>([]);
 const matchedDocs = ref<string[]>([]);
 const activeIndex = ref(0);
 const states = ref<Record<string, QuestionState>>({});
+const savedQuizzes = ref<QuizSessionView[]>([]);
+const activeQuizId = ref<number | null>(null);
+let quizSaveTimer: number | null = null;
+let hydratingQuiz = false;
 
 let unlistenExplain: UnlistenFn | null = null;
 
@@ -112,18 +122,124 @@ function onSelectResume(rid: number | undefined) {
   }
 }
 
-async function loadInitialData() {
+function applyQuizSession(sess: QuizSessionView) {
+  hydratingQuiz = true;
   try {
-    const [rs, kb] = await Promise.all([
+    activeQuizId.value = sess.id;
+    difficulty.value = sess.difficulty || '中高级';
+    focusTopic.value = sess.focusTopic || '';
+    resumeText.value = sess.resumeText || resumeText.value;
+    selectedFolderId.value = sess.folderId || 0;
+    matchedDocs.value = JSON.parse(sess.matchedDocsJson || '[]');
+    questions.value = JSON.parse(sess.questionsJson || '[]');
+    const parsedStates = JSON.parse(sess.statesJson || '{}') as Record<string, Partial<QuestionState>>;
+    const normalized: Record<string, QuestionState> = {};
+    for (const q of questions.value) {
+      const s = parsedStates[q.id] || {};
+      normalized[q.id] = {
+        answer: s.answer || '',
+        showHint: Boolean(s.showHint),
+        evaluating: false,
+        evaluation: s.evaluation || null,
+        followups: Array.isArray(s.followups) ? s.followups : [],
+        followupInput: s.followupInput || '',
+        explaining: false,
+        streamingReply: '',
+      };
+    }
+    states.value = normalized;
+    activeIndex.value = Math.min(Math.max(0, sess.activeIndex || 0), Math.max(0, questions.value.length - 1));
+    configExpanded.value = questions.value.length === 0;
+  } catch {
+    // ignore corrupt record
+  } finally {
+    hydratingQuiz = false;
+  }
+}
+
+async function persistCurrentQuiz() {
+  if (hydratingQuiz || questions.value.length === 0) return;
+  const titleBase = focusTopic.value.trim() || `${difficulty.value}专项练习`;
+  const title = `${titleBase} · ${questions.value.length}题`;
+  const cleanStates: Record<string, unknown> = {};
+  for (const [qid, st] of Object.entries(states.value)) {
+    cleanStates[qid] = {
+      answer: st.answer,
+      showHint: st.showHint,
+      evaluation: st.evaluation,
+      followups: st.followups,
+      followupInput: st.followupInput,
+    };
+  }
+  try {
+    const id = await tauriApi.saveQuizSession({
+      id: activeQuizId.value,
+      title,
+      difficulty: difficulty.value,
+      focusTopic: focusTopic.value,
+      resumeText: resumeText.value,
+      folderId: selectedFolderId.value,
+      matchedDocsJson: JSON.stringify(matchedDocs.value),
+      questionsJson: JSON.stringify(questions.value),
+      statesJson: JSON.stringify(cleanStates),
+      activeIndex: activeIndex.value,
+    });
+    activeQuizId.value = id;
+    savedQuizzes.value = await tauriApi.listQuizSessions();
+  } catch {
+    // ignore background save error
+  }
+}
+
+function scheduleQuizSave() {
+  if (hydratingQuiz || questions.value.length === 0) return;
+  if (quizSaveTimer) window.clearTimeout(quizSaveTimer);
+  quizSaveTimer = window.setTimeout(() => {
+    void persistCurrentQuiz();
+  }, 800);
+}
+
+watch([states, activeIndex], () => scheduleQuizSave(), { deep: true });
+
+async function removeQuizSession(id: number) {
+  try {
+    await ElMessageBox.confirm('确认删除该条刷题练习记录吗？', '删除练习记录', {
+      type: 'warning',
+      confirmButtonText: '确认删除',
+      cancelButtonText: '取消',
+      confirmButtonClass: 'el-button--danger',
+    });
+    await tauriApi.deleteQuizSession(id);
+    savedQuizzes.value = await tauriApi.listQuizSessions();
+    if (activeQuizId.value === id) {
+      activeQuizId.value = null;
+      questions.value = [];
+      states.value = {};
+      configExpanded.value = true;
+    }
+    ElMessage.success('已删除刷题记录');
+  } catch {
+    // cancelled
+  }
+}
+
+async function loadInitialData(restoreLatest = false) {
+  try {
+    const [rs, kb, qs] = await Promise.all([
       tauriApi.listResumes(),
       tauriApi.listKnowledgeFolders(),
+      tauriApi.listQuizSessions(),
     ]);
     resumes.value = rs;
     folders.value = kb.folders;
     totalDocs.value = kb.totalDocs;
+    savedQuizzes.value = qs;
     if (rs.length > 0 && !selectedResumeId.value) {
       selectedResumeId.value = rs[0].id;
       onSelectResume(rs[0].id);
+    }
+    if (restoreLatest && qs.length > 0 && questions.value.length === 0) {
+      applyQuizSession(qs[0]);
     }
   } catch (e: unknown) {
     ElMessage.error(String(e));
@@ -144,6 +260,7 @@ async function generateQuiz() {
       difficulty: difficulty.value,
       focusTopic: focusTopic.value,
     });
+    activeQuizId.value = null;
     questions.value = res.questions;
     matchedDocs.value = res.matchedDocs;
     states.value = {};
@@ -161,7 +278,8 @@ async function generateQuiz() {
     }
     activeIndex.value = 0;
     configExpanded.value = false;
-    ElMessage.success(`已生成 ${res.questions.length} 道专属测验题`);
+    await persistCurrentQuiz();
+    ElMessage.success(`已生成 ${res.questions.length} 道专属测验题并自动存档`);
   } catch (e: unknown) {
     ElMessage.error(String(e));
   } finally {
@@ -214,16 +332,43 @@ async function sendFollowup(preset?: string) {
       userQuestion: text,
     });
     st.followups.push({ role: 'assistant', content: reply });
+    await persistCurrentQuiz();
   } catch (e: unknown) {
-    ElMessage.error(String(e));
+    if (isStreamCancelled(e)) {
+      const partial = st.streamingReply.trim();
+      st.followups.push({
+        role: 'assistant',
+        content: partial ? `${partial}\n\n*（已停止生成）*` : '（已停止讲解生成）',
+      });
+    } else {
+      ElMessage.error(String(e));
+    }
   } finally {
     st.explaining = false;
     st.streamingReply = '';
   }
 }
 
+async function stopFollowup() {
+  await tauriApi.cancelAiStream('quiz-followup');
+}
+
+async function retryLastFollowup() {
+  const st = currentState.value;
+  if (!st || st.explaining) return;
+  const lastUser = [...st.followups].reverse().find((t) => t.role === 'user');
+  if (!lastUser) return;
+  if (st.followups[st.followups.length - 1]?.role === 'assistant') {
+    st.followups.pop();
+  }
+  if (st.followups[st.followups.length - 1]?.role === 'user') {
+    st.followups.pop();
+  }
+  await sendFollowup(lastUser.content);
+}
+
 onMounted(async () => {
-  await loadInitialData();
+  await loadInitialData(true);
   try {
     unlistenExplain = await tauriApi.onQuizExplainStream((payload) => {
       if (currentState.value && currentState.value.explaining) {
@@ -235,7 +380,12 @@ onMounted(async () => {
   }
 });
 
+onActivated(() => {
+  void loadInitialData(false);
+});
+
 onBeforeUnmount(() => {
+  if (quizSaveTimer) window.clearTimeout(quizSaveTimer);
   if (unlistenExplain) {
     unlistenExplain();
     unlistenExplain = null;
@@ -253,7 +403,27 @@ onBeforeUnmount(() => {
           结合你的简历项目与本地资料库（共 {{ totalDocs.toLocaleString() }} 篇）精准命题，支持自测评分与 1v1 追问讲解
         </p>
       </div>
-      <div class="flex items-center gap-2">
+      <div class="flex flex-wrap items-center gap-2">
+        <el-select
+          v-if="savedQuizzes.length > 0"
+          :model-value="activeQuizId ?? undefined"
+          size="small"
+          style="width: 240px"
+          placeholder="切换历史刷题记录"
+          @change="(id: number) => { const found = savedQuizzes.find((x) => x.id === id); if (found) applyQuizSession(found); }"
+        >
+          <el-option v-for="qs in savedQuizzes" :key="qs.id" :label="`${qs.title} (${qs.updatedAt.slice(5, 16)})`" :value="qs.id" />
+        </el-select>
+        <el-button
+          v-if="activeQuizId"
+          size="small"
+          type="danger"
+          text
+          :icon="Delete"
+          @click="removeQuizSession(activeQuizId)"
+        >
+          删除本套
+        </el-button>
         <el-button
           v-if="questions.length > 0"
           size="small"
@@ -276,7 +446,7 @@ onBeforeUnmount(() => {
           <el-select
             v-model="selectedResumeId"
             clearable
-            placeholder="从简历工坊选择，或在下方粘贴"
+            placeholder="从简历中心选择，或在下方粘贴"
             class="w-full"
             @change="onSelectResume"
           >
@@ -456,6 +626,11 @@ onBeforeUnmount(() => {
             {{ currentQuestion.title }}
           </h2>
 
+          <el-button size="small" type="primary" plain
+            @click="emit('collect', currentQuestion.title, currentState.evaluation?.standardAnswer || currentQuestion.keyPoints.join('；'))">
+            加入背题
+          </el-button>
+
           <!-- 思考切入提示 -->
           <div>
             <el-button
@@ -605,9 +780,12 @@ onBeforeUnmount(() => {
         <!-- 本题 1v1 追问讲解区 -->
         <div class="app-card p-5 space-y-3.5">
           <div class="flex flex-wrap items-center justify-between gap-2">
-            <div class="text-xs font-bold text-slate-900 flex items-center gap-1.5">
-              <el-icon class="text-blue-600"><ChatDotRound /></el-icon>
-              没完全听懂？向 AI 私教继续追问本题
+            <div class="flex items-center gap-2.5 flex-wrap">
+              <div class="text-xs font-bold text-slate-900 flex items-center gap-1.5">
+                <el-icon class="text-blue-600"><ChatDotRound /></el-icon>
+                没完全听懂？向 AI 私教继续追问本题
+              </div>
+              <ModelSwitcher :disabled="currentState.explaining" placement="bottom-start" compact />
             </div>
             <div class="flex flex-wrap gap-1.5">
               <button
@@ -669,19 +847,41 @@ onBeforeUnmount(() => {
             </div>
           </div>
 
-          <div class="flex gap-2">
-            <el-input
-              v-model="currentState.followupInput"
-              placeholder="输入你的疑问，例如：为什么这里不能用双删而要延迟双删？"
-              @keyup.enter="sendFollowup()"
-            />
+          <div class="flex items-center justify-between gap-2">
+            <div class="flex flex-1 gap-2">
+              <el-input
+                v-model="currentState.followupInput"
+                :disabled="currentState.explaining"
+                placeholder="输入你的疑问，例如：为什么这里不能用双删而要延迟双删？"
+                @keyup.enter="sendFollowup()"
+              />
+              <el-button
+                v-if="currentState.explaining"
+                type="danger"
+                plain
+                @click="stopFollowup"
+              >
+                停止
+              </el-button>
+              <el-button
+                v-else
+                type="primary"
+                :icon="Promotion"
+                :disabled="!currentState.followupInput.trim()"
+                @click="sendFollowup()"
+              >
+                追问
+              </el-button>
+            </div>
             <el-button
+              v-if="!currentState.explaining && currentState.followups.some((t) => t.role === 'user')"
+              size="small"
+              text
               type="primary"
-              :icon="Promotion"
-              :loading="currentState.explaining"
-              @click="sendFollowup()"
+              :icon="RefreshRight"
+              @click="retryLastFollowup"
             >
-              追问
+              重试
             </el-button>
           </div>
         </div>

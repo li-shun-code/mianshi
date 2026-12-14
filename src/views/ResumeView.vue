@@ -1,61 +1,178 @@
 <script setup lang="ts">
+import { target } from '../utils/training';
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
 import {
+  ArrowDown,
+  ArrowLeft,
   ChatDotRound,
   Check,
   Clock,
+  Close,
   CollectionTag,
   Cpu,
   Delete,
   Document,
-  DocumentAdd,
   Download,
   EditPen,
   FolderOpened,
   MagicStick,
   Microphone,
+  Paperclip,
   Plus,
   Printer,
-  Promotion,
   RefreshLeft,
   Search,
+  Top,
+  View,
 } from '@element-plus/icons-vue';
 import { marked } from 'marked';
 import type { UnlistenFn } from '@tauri-apps/api/event';
 import {
   tauriApi,
-  type ProjectScanSummary,
+  isStreamCancelled,
+  type ChatAttachmentInput,
   type ResumeSummary,
   type SimpleChatTurn,
 } from '../api/tauri';
 import { renderResumeHtml, resumeToPlainText, type ResumeContent } from '../utils/resumeTemplates';
+import ModelSwitcher from '../components/ModelSwitcher.vue';
+import ToolActivityTimeline from '../components/ToolActivityTimeline.vue';
 
 const emit = defineEmits<{
   (e: 'launch-interview', payload: { candidateName: string; resumeText: string }): void;
 }>();
 
+type ResumeProjectItem = ResumeContent['projectExperiences'][number];
+
 interface CoPilotMessage {
   role: 'user' | 'assistant';
   content: string;
+  attachments?: string[];
+  projectDirs?: string[];
+  activities?: string[];
   updatedResumeJson?: string | null;
   applied?: boolean;
+  autoApplied?: boolean;
+  cancelled?: boolean;
 }
 
-const resumes = ref<ResumeSummary[]>([]);
-const activeResumeId = ref<number | null>(null);
-const activeTab = ref<'chat' | 'scan' | 'edit' | 'optimize' | 'versions'>('chat');
-const previewScaleMode = ref<'fit' | number>('fit');
-const previewCanvasRef = ref<HTMLElement | null>(null);
-const previewCanvasWidth = ref(680);
-let canvasObserver: ResizeObserver | null = null;
+// 左侧简历表单默认采用「类预览」排版展示，点击对应区块才进入手动编辑，避免长文本在输入框中被遮挡
+const editingSection = ref<string | null>(null);
 
-const actualPreviewScale = computed(() => {
-  if (typeof previewScaleMode.value === 'number') {
-    return previewScaleMode.value;
+function isSectionEditing(key: string): boolean {
+  return editingSection.value === 'all' || editingSection.value === key;
+}
+
+function openEditSection(key: string) {
+  if (editingSection.value === 'all') return;
+  editingSection.value = key;
+}
+
+function closeEditSection() {
+  if (editingSection.value !== 'all') {
+    editingSection.value = null;
   }
-  const available = Math.max(360, previewCanvasWidth.value - 36);
-  return Number(Math.min(0.95, Math.max(0.54, available / 794)).toFixed(3));
+}
+
+const colorPresets = ['#2563eb', '#0284c7', '#1d4ed8', '#0f766e', '#0891b2', '#1e293b'];
+const templateOptions = [
+  { code: 'modern-minimal', label: '现代极简' },
+  { code: 'executive-two-col', label: '高管双栏' },
+  { code: 'tech-dev', label: '技术极客' },
+  { code: 'classic-clean', label: '经典名校' },
+];
+const supportedFileExts = ['txt', 'md', 'markdown', 'html', 'htm', 'docx', 'pdf'];
+
+function emptyResumeContent(): ResumeContent {
+  return {
+    basicInfo: { name: '', title: '', yearsOfExp: '', location: '', phone: '', email: '', website: '' },
+    summary: '',
+    skillGroups: [],
+    workExperiences: [],
+    projectExperiences: [],
+    educations: [],
+    certifications: [],
+  };
+}
+
+function normalizeResumeContent(raw: Partial<ResumeContent> | null | undefined): ResumeContent {
+  const base = emptyResumeContent();
+  if (!raw) return base;
+  return {
+    basicInfo: {
+      name: raw.basicInfo?.name || '',
+      title: raw.basicInfo?.title || '',
+      yearsOfExp: raw.basicInfo?.yearsOfExp || '',
+      location: raw.basicInfo?.location || '',
+      phone: raw.basicInfo?.phone || '',
+      email: raw.basicInfo?.email || '',
+      website: raw.basicInfo?.website || '',
+    },
+    summary: raw.summary || '',
+    skillGroups: Array.isArray(raw.skillGroups)
+      ? raw.skillGroups.map((g) => ({
+          category: g?.category || '',
+          items: Array.isArray(g?.items) ? g.items.filter(Boolean) : [],
+        }))
+      : [],
+    workExperiences: Array.isArray(raw.workExperiences)
+      ? raw.workExperiences.map((w) => ({
+          company: w?.company || '',
+          role: w?.role || '',
+          period: w?.period || '',
+          highlights: Array.isArray(w?.highlights) && w.highlights.length ? w.highlights : [''],
+        }))
+      : [],
+    projectExperiences: Array.isArray(raw.projectExperiences)
+      ? raw.projectExperiences.map((p) => ({
+          name: p?.name || '',
+          role: p?.role || '',
+          period: p?.period || '',
+          techStack: p?.techStack || '',
+          projectDir: p?.projectDir || '',
+          description: p?.description || '',
+          highlights: Array.isArray(p?.highlights) && p.highlights.length ? p.highlights : [''],
+        }))
+      : [],
+    educations: Array.isArray(raw.educations)
+      ? raw.educations.map((e) => ({
+          school: e?.school || '',
+          major: e?.major || '',
+          degree: e?.degree || '',
+          period: e?.period || '',
+          honors: e?.honors || '',
+        }))
+      : [],
+    certifications: Array.isArray(raw.certifications) ? raw.certifications : [],
+  };
+}
+
+function parseResumeJsonSafe(rawJson: string | undefined): ResumeContent {
+  if (!rawJson) return emptyResumeContent();
+  try {
+    return normalizeResumeContent(JSON.parse(rawJson) as Partial<ResumeContent>);
+  } catch {
+    return emptyResumeContent();
+  }
+}
+
+// 视图层级：list（简历卡片列表） / detail（简历详情双栏）
+const viewMode = ref<'list' | 'detail'>('list');
+const resumes = ref<ResumeSummary[]>([]);
+const listSearch = ref('');
+const activeResumeId = ref<number | null>(null);
+const activeTab = ref<'form' | 'versions'>('form');
+
+const filteredResumes = computed(() => {
+  const kw = listSearch.value.trim().toLowerCase();
+  if (!kw) return resumes.value;
+  return resumes.value.filter(
+    (r) =>
+      r.title.toLowerCase().includes(kw) ||
+      r.targetRole.toLowerCase().includes(kw) ||
+      (r.versions[0]?.contentJson || '').toLowerCase().includes(kw),
+  );
 });
 
 const doc = ref({
@@ -67,84 +184,120 @@ const doc = ref({
   currentVersionId: null as number | null,
   currentVersionNo: 1,
 });
-
-const content = ref<ResumeContent>({
-  basicInfo: { name: '', title: '', yearsOfExp: '', location: '', phone: '', email: '', website: '' },
-  summary: '',
-  skillGroups: [],
-  workExperiences: [],
-  projectExperiences: [],
-  educations: [],
-  certifications: [],
-});
-
+const content = ref<ResumeContent>(emptyResumeContent());
 const activeVersions = computed(() => resumes.value.find((r) => r.id === activeResumeId.value)?.versions || []);
-const previewHtml = computed(() => renderResumeHtml(content.value, doc.value.templateCode, doc.value.themeColor));
-const previewFrameRef = ref<HTMLIFrameElement | null>(null);
 
-// AI 实时对话状态
-const chatMessages = ref<CoPilotMessage[]>([
-  {
-    role: 'assistant',
-    content:
-      '你好！我是你的简历实时打磨顾问。你可以直接告诉我你想改哪一段、补充什么经历，或者点击上方「扫描本机项目」深入分析整个代码仓库并提炼高分 STAR 项目经历。',
-  },
-]);
+// 新建简历极简弹窗
+const createDialogVisible = ref(false);
+const creatingResume = ref(false);
+const createForm = ref({
+  title: '',
+  targetRole: '',
+  uploadedFileName: '',
+  uploadedFilePath: '',
+  uploadedFileText: '',
+});
+const parsingUploadInCreate = ref(false);
+
+// 预览弹窗（支持从列表卡片或详情页左侧打开）
+const previewModalVisible = ref(false);
+const previewTargetResumeId = ref<number | null>(null);
+const previewScale = ref(0.84);
+const modalPreviewContent = ref<ResumeContent>(emptyResumeContent());
+const modalTemplateCode = ref('modern-minimal');
+const modalThemeColor = ref('#2563eb');
+const modalTitle = ref('简历预览');
+const previewFrameRef = ref<HTMLIFrameElement | null>(null);
+const hiddenPrintFrameRef = ref<HTMLIFrameElement | null>(null);
+const hiddenPrintHtml = ref('');
+
+const modalPreviewHtml = computed(() =>
+  renderResumeHtml(modalPreviewContent.value, modalTemplateCode.value, modalThemeColor.value),
+);
+
+// 右侧 AI 助手状态
+const initialAssistantGreeting: CoPilotMessage = {
+  role: 'assistant',
+  content:
+    '你好！我是你的 **AI 简历助手**。我可以直接：\n- **扫描指定项目生成简历**：在左侧项目经历中关联本机目录，点击「生成简历」，我会自动读取源码并提炼 STAR 亮点；\n- **分析与改写简历**：评估岗位匹配度、按 STAR 法则润色并一键同步到左侧表单；\n- **解析上传文件**：上传旧简历、JD 或参考文档，快速整理填充。',
+};
+const chatMessages = ref<CoPilotMessage[]>([{ ...initialAssistantGreeting }]);
 const chatInput = ref('');
 const chatSending = ref(false);
 const chatStreaming = ref('');
+const chatActivities = ref<string[]>([]);
+const chatAttachments = ref<ChatAttachmentInput[]>([]);
+const chatCustomDirs = ref<string[]>([]);
 const chatScrollRef = ref<HTMLElement | null>(null);
-let unlistenResumeChat: UnlistenFn | null = null;
-let unlistenProjectAnalysis: UnlistenFn | null = null;
-let unlistenResumeGenerate: UnlistenFn | null = null;
+const chatTextareaRef = ref<HTMLTextAreaElement | null>(null);
+const lastAppliedBackup = ref<ResumeContent | null>(null);
+
+const canSendChat = computed(
+  () => !chatSending.value && (chatInput.value.trim().length > 0 || chatAttachments.value.length > 0),
+);
+
+const formBoundDirs = computed(() => {
+  const seen = new Set<string>();
+  const dirs: string[] = [];
+  for (const p of content.value.projectExperiences) {
+    const d = (p.projectDir || '').trim();
+    if (d && !seen.has(d)) {
+      seen.add(d);
+      dirs.push(d);
+    }
+  }
+  return dirs;
+});
+
+const effectiveAssistantDirs = computed(() => {
+  const seen = new Set<string>();
+  const all: string[] = [];
+  for (const d of [...formBoundDirs.value, ...chatCustomDirs.value]) {
+    const clean = d.trim();
+    if (clean && !seen.has(clean)) {
+      seen.add(clean);
+      all.push(clean);
+    }
+  }
+  return all;
+});
 
 const streamingView = computed(() => {
   const raw = chatStreaming.value;
   if (!raw) return { text: '', generatingJson: false };
   const jsonIdx = raw.indexOf('```resume_json');
   if (jsonIdx !== -1) {
-    return {
-      text: raw.slice(0, jsonIdx).trim(),
-      generatingJson: true,
-    };
+    return { text: raw.slice(0, jsonIdx).trim(), generatingJson: true };
   }
   return { text: raw, generatingJson: false };
 });
 
-// 本机项目扫描与深度分析状态
-const scanningProject = ref(false);
-const scannedProject = ref<ProjectScanSummary | null>(null);
-const selectedCorePaths = ref<string[]>([]);
-const attachProjectToChat = ref(true);
-const analyzingProject = ref(false);
-const projectAnalysisStream = ref('');
-const projectArchitectureReport = ref('');
+// 自动保存（1.5s 防抖静默保存）
+const autoSaveState = ref<'idle' | 'dirty' | 'saving' | 'saved' | 'error'>('idle');
+const lastSavedTime = ref('');
+let isHydratingResume = false;
+let autoSaveTimer: number | null = null;
 
-// AI 从零生成弹窗
-const genDialogVisible = ref(false);
-const generating = ref(false);
-const genStreamingCount = ref(0);
-const genForm = ref({ title: '', targetRole: '', targetJd: '', rawBackground: '' });
-
-// AI 诊断状态
-const optimizing = ref(false);
-const optResult = ref<{
-  diagnosisScore: number;
-  summaryComment: string;
-  missingKeywords: string[];
-  suggestions: Array<{ id: string; section: string; label: string; reason: string; before: string; after: string }>;
-} | null>(null);
-
-const colorPresets = ['#2563eb', '#0284c7', '#1d4ed8', '#0f766e', '#0891b2', '#1e293b'];
-const templateOptions = [
-  { code: 'modern-minimal', label: '现代极简' },
-  { code: 'executive-two-col', label: '高管双栏' },
-  { code: 'tech-dev', label: '技术极客' },
-  { code: 'classic-clean', label: '经典名校' },
-];
+let unlistenResumeChat: UnlistenFn | null = null;
+let unlistenResumeChatActivity: UnlistenFn | null = null;
 
 function renderMd(md: string): string {
   return marked.parse(md || '', { async: false }) as string;
+}
+
+function templateLabel(code: string): string {
+  return templateOptions.find((t) => t.code === code)?.label || '现代极简';
+}
+
+function basenameOfPath(p: string): string {
+  const normalized = p.replace(/\\/g, '/').replace(/\/+$/, '');
+  const idx = normalized.lastIndexOf('/');
+  return idx >= 0 ? normalized.slice(idx + 1) : normalized;
+}
+
+function nowTimeLabel(): string {
+  const d = new Date();
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}:${String(d.getSeconds()).padStart(2, '0')}`;
 }
 
 function scrollChatToBottom() {
@@ -155,19 +308,33 @@ function scrollChatToBottom() {
   });
 }
 
+function renderCardPreviewHtml(r: ResumeSummary): string {
+  const parsed = parseResumeJsonSafe(r.versions[0]?.contentJson);
+  return renderResumeHtml(parsed, r.templateCode, r.themeColor);
+}
+
 async function refreshList(selectId?: number) {
   resumes.value = await tauriApi.listResumes();
-  const target = selectId
-    ? resumes.value.find((r) => r.id === selectId)
-    : resumes.value.find((r) => r.id === activeResumeId.value) || resumes.value[0];
-  if (target) {
-    selectResume(target);
-  } else {
-    activeResumeId.value = null;
+  if (selectId) {
+    const found = resumes.value.find((r) => r.id === selectId);
+    if (found) hydrateDetail(found);
+  } else if (activeResumeId.value) {
+    const found = resumes.value.find((r) => r.id === activeResumeId.value);
+    if (found) {
+      hydrateDetail(found);
+    } else {
+      activeResumeId.value = null;
+      viewMode.value = 'list';
+    }
   }
 }
 
-function selectResume(r: ResumeSummary) {
+function hydrateDetail(r: ResumeSummary, resetChat = false) {
+  isHydratingResume = true;
+  if (autoSaveTimer) {
+    window.clearTimeout(autoSaveTimer);
+    autoSaveTimer = null;
+  }
   activeResumeId.value = r.id;
   doc.value = {
     title: r.title,
@@ -178,21 +345,173 @@ function selectResume(r: ResumeSummary) {
     currentVersionId: r.currentVersionId,
     currentVersionNo: r.currentVersionNo,
   };
-  const latest = r.versions[0];
-  if (latest) {
-    try {
-      content.value = JSON.parse(latest.contentJson) as ResumeContent;
-    } catch {
-      // ignore
-    }
+  content.value = parseResumeJsonSafe(r.versions[0]?.contentJson);
+  editingSection.value = null;
+  autoSaveState.value = 'idle';
+  if (resetChat) {
+    chatMessages.value = [{ ...initialAssistantGreeting }];
+    chatInput.value = '';
+    chatAttachments.value = [];
+    chatCustomDirs.value = [];
+    chatStreaming.value = '';
+    chatActivities.value = [];
+    lastAppliedBackup.value = null;
+    void nextTick(() => autoResizeChatInput());
   }
-  optResult.value = null;
+  nextTick(() => {
+    isHydratingResume = false;
+  });
 }
 
-async function createBlank() {
-  const id = await tauriApi.createResume('我的专业简历', '高级 Java 后端开发工程师');
-  await refreshList(id);
-  ElMessage.success('已创建示例简历');
+function openResumeDetail(r: ResumeSummary) {
+  const switched = activeResumeId.value !== r.id;
+  hydrateDetail(r, switched);
+  activeTab.value = 'form';
+  viewMode.value = 'detail';
+}
+
+async function backToResumeList() {
+  if (autoSaveTimer) {
+    window.clearTimeout(autoSaveTimer);
+    autoSaveTimer = null;
+    await performSilentAutoSave();
+  } else if (autoSaveState.value === 'dirty') {
+    await performSilentAutoSave();
+  }
+  await refreshList();
+  viewMode.value = 'list';
+}
+
+async function performSilentAutoSave() {
+  if (!activeResumeId.value || isHydratingResume) return;
+  autoSaveState.value = 'saving';
+  try {
+    const serialized = JSON.stringify(content.value);
+    await tauriApi.saveResumeVersion({
+      resumeId: activeResumeId.value,
+      title: doc.value.title,
+      targetRole: doc.value.targetRole,
+      targetJd: doc.value.targetJd,
+      templateCode: doc.value.templateCode,
+      themeColor: doc.value.themeColor,
+      versionTag: '',
+      changeSummary: '',
+      sourceType: 'MANUAL_SAVE',
+      contentJson: serialized,
+      createNewVersion: false,
+    });
+    const idx = resumes.value.findIndex((x) => x.id === activeResumeId.value);
+    if (idx !== -1) {
+      const target = resumes.value[idx];
+      target.title = doc.value.title;
+      target.targetRole = doc.value.targetRole;
+      target.targetJd = doc.value.targetJd;
+      target.templateCode = doc.value.templateCode;
+      target.themeColor = doc.value.themeColor;
+      if (target.versions[0]) {
+        target.versions[0].contentJson = serialized;
+      }
+    }
+    autoSaveState.value = 'saved';
+    lastSavedTime.value = nowTimeLabel();
+  } catch {
+    autoSaveState.value = 'error';
+  }
+}
+
+watch(
+  [doc, content],
+  () => {
+    if (isHydratingResume || !activeResumeId.value || viewMode.value !== 'detail') return;
+    autoSaveState.value = 'dirty';
+    if (autoSaveTimer) window.clearTimeout(autoSaveTimer);
+    autoSaveTimer = window.setTimeout(() => {
+      void performSilentAutoSave();
+    }, 1500);
+  },
+  { deep: true },
+);
+
+// 新建简历极简弹窗逻辑
+function openCreateDialog() {
+  createForm.value = {
+    title: '',
+    targetRole: target.value.role,
+    uploadedFileName: '',
+    uploadedFilePath: '',
+    uploadedFileText: '',
+  };
+  createDialogVisible.value = true;
+}
+
+async function pickResumeFileForCreate() {
+  const files = await tauriApi.pickFiles(false, supportedFileExts);
+  if (!files.length) return;
+  const path = files[0];
+  parsingUploadInCreate.value = true;
+  try {
+    const text = await tauriApi.extractResumeAttachmentText(path);
+    const fname = basenameOfPath(path);
+    createForm.value.uploadedFilePath = path;
+    createForm.value.uploadedFileName = fname;
+    createForm.value.uploadedFileText = text;
+    if (!createForm.value.title.trim()) {
+      createForm.value.title = fname.replace(/\.[^.]+$/, '');
+    }
+    ElMessage.success(`已读取文件「${fname}」（${text.length} 字符）`);
+  } catch (e: unknown) {
+    ElMessage.error(String(e));
+  } finally {
+    parsingUploadInCreate.value = false;
+  }
+}
+
+function clearCreateUploadedFile() {
+  createForm.value.uploadedFileName = '';
+  createForm.value.uploadedFilePath = '';
+  createForm.value.uploadedFileText = '';
+}
+
+async function confirmCreateResume() {
+  creatingResume.value = true;
+  try {
+    const title = createForm.value.title.trim() || '我的专业简历';
+    const targetRole = createForm.value.targetRole.trim() || '高级软件开发工程师';
+    const hasUploaded = Boolean(createForm.value.uploadedFileText.trim());
+    const uploadedName = createForm.value.uploadedFileName;
+    const uploadedText = createForm.value.uploadedFileText;
+
+    const id = await tauriApi.createResume(
+      title,
+      targetRole,
+      undefined,
+      hasUploaded ? 'UPLOAD_IMPORT' : 'TEMPLATE_INIT',
+    );
+
+    createDialogVisible.value = false;
+    await refreshList();
+    const created = resumes.value.find((r) => r.id === id);
+    if (created) {
+      hydrateDetail(created, true);
+      activeTab.value = 'form';
+      viewMode.value = 'detail';
+    }
+
+    if (hasUploaded) {
+      ElMessage.info(`已创建简历，正在交由右侧 AI 助手解析「${uploadedName}」并填充表单...`);
+      await sendResumeChat({
+        presetMessage: `我刚新建了简历并上传了我的已有简历文件「${uploadedName}」，请完整解析这份文件的所有信息（姓名、求职头衔、工作年限、城市、联系方式、个人简介、技能分组、工作经历、项目经历、教育背景、证书等），整理并输出完整标准的 \`\`\`resume_json 以生成左侧可编辑表单。`,
+        extraAttachments: [{ name: uploadedName, content: uploadedText }],
+        autoApplyResult: true,
+      });
+    } else {
+      ElMessage.success('已按默认简历模板创建，可在左侧直接增删改查');
+    }
+  } catch (e: unknown) {
+    ElMessage.error(String(e));
+  } finally {
+    creatingResume.value = false;
+  }
 }
 
 async function saveDraft(createNewVersion = false) {
@@ -213,6 +532,10 @@ async function saveDraft(createNewVersion = false) {
     }
   }
 
+  if (autoSaveTimer) {
+    window.clearTimeout(autoSaveTimer);
+    autoSaveTimer = null;
+  }
   await tauriApi.saveResumeVersion({
     resumeId: activeResumeId.value,
     title: doc.value.title,
@@ -227,280 +550,39 @@ async function saveDraft(createNewVersion = false) {
     createNewVersion,
   });
   await refreshList(activeResumeId.value);
+  autoSaveState.value = 'saved';
+  lastSavedTime.value = nowTimeLabel();
   ElMessage.success(createNewVersion ? '已生成全新不可变版本快照' : '草稿已保存');
-}
-
-const effectiveProjectContext = computed(() => {
-  const proj = scannedProject.value;
-  if (!proj) return '';
-
-  const allPaths = proj.coreFiles.map((f) => f.relativePath);
-  const selectedSet = new Set(selectedCorePaths.value);
-  const isAllSelected =
-    allPaths.length > 0 &&
-    allPaths.length === selectedSet.size &&
-    allPaths.every((p) => selectedSet.has(p));
-
-  let baseCtx = '';
-  if (isAllSelected || proj.coreFiles.length === 0) {
-    baseCtx = proj.promptContext;
-  } else {
-    const lines: string[] = [
-      `## 全项目代码级扫描报告：${proj.projectName}`,
-      `- 项目路径：${proj.rootPath}`,
-      `- 工程规模：${proj.fileCount} 个文件，约 ${proj.totalLines} 行源码/配置，${proj.modules.length} 个功能模块`,
-      proj.techStack.length ? `- 全栈技术栈：${proj.techStack.join(' / ')}` : '',
-      proj.languages.length
-        ? `- 语言分布：${proj.languages.map((l) => `${l.language}(${l.count}文件/${l.lines}行)`).join(', ')}`
-        : '',
-      '',
-      '### 模块架构拆解',
-      ...proj.modules.slice(0, 18).map(
-        (m) => `- \`${m.path}\` [${m.role}]: ${m.fileCount} 个文件, ${m.lineCount} 行, 主语言 ${m.primaryLanguage}`,
-      ),
-      '',
-      proj.directoryTree ? `### 深层目录结构\n\`\`\`\n${proj.directoryTree.slice(0, 2400)}\n\`\`\`` : '',
-      proj.apiEndpoints.length
-        ? `### 识别到的接口 / 命令 / 路由能力\n${proj.apiEndpoints.slice(0, 35).map((e) => `- ${e}`).join('\n')}`
-        : '',
-      proj.dataModels.length
-        ? `### 识别到的数据模型与存储表结构\n${proj.dataModels.slice(0, 25).map((d) => `- ${d}`).join('\n')}`
-        : '',
-      proj.gitCommits.length
-        ? `### 最近 Git 工程提交记录\n${proj.gitCommits.slice(0, 18).map((c) => `- ${c}`).join('\n')}`
-        : '',
-      '',
-      '### 用户勾选重点分析的核心源码摘录',
-      ...proj.coreFiles
-        .filter((f) => selectedSet.has(f.relativePath))
-        .map((f) => {
-          const sym = f.symbols.length ? ` | 关键符号: ${f.symbols.join(', ')}` : '';
-          return `#### ${f.relativePath} [${f.category} · ${f.language} · ${f.lineCount}行${sym}]\n\`\`\`\n${f.snippet}\n\`\`\``;
-        }),
-    ];
-    baseCtx = lines.filter(Boolean).join('\n').slice(0, 18000);
-  }
-
-  if (projectArchitectureReport.value.trim()) {
-    return `${baseCtx}\n\n### AI 深度架构白皮书提炼\n${projectArchitectureReport.value.slice(0, 5000)}`.slice(0, 18000);
-  }
-  return baseCtx;
-});
-
-function fileCategoryLabel(cat: string): string {
-  const m: Record<string, string> = {
-    api: '接口/命令',
-    core_logic: '核心引擎',
-    data_layer: '数据/存储',
-    ui_view: '前端视图',
-    entrypoint: '入口引导',
-    manifest: '配置清单',
-    infra: '构建/CI',
-    docs: '文档',
-    test: '测试',
-    source: '源码',
-  };
-  return m[cat] || cat;
-}
-
-async function handleScanLocalProject() {
-  const dir = await tauriApi.pickDirectory();
-  if (!dir) return;
-  scanningProject.value = true;
-  activeTab.value = 'scan';
-  projectArchitectureReport.value = '';
-  projectAnalysisStream.value = '';
-  try {
-    const summary = await tauriApi.scanLocalProject(dir);
-    scannedProject.value = summary;
-    selectedCorePaths.value = summary.coreFiles.map((f) => f.relativePath);
-    attachProjectToChat.value = true;
-    ElMessage.success(
-      `已深度扫描「${summary.projectName}」（${summary.fileCount} 个文件 · ${summary.totalLines.toLocaleString()} 行 · ${summary.modules.length} 个模块）`,
-    );
-  } catch (e: unknown) {
-    ElMessage.error(String(e));
-  } finally {
-    scanningProject.value = false;
-  }
-}
-
-async function runProjectArchitectureAnalysis() {
-  if (!scannedProject.value || analyzingProject.value) return;
-  analyzingProject.value = true;
-  projectAnalysisStream.value = '';
-  projectArchitectureReport.value = '';
-  try {
-    const report = await tauriApi.analyzeProjectArchitecture(
-      effectiveProjectContext.value,
-      doc.value.targetRole || '高级软件开发工程师',
-    );
-    projectArchitectureReport.value = report;
-    ElMessage.success('已完成全项目架构白皮书提炼，可直接带入对话或生成简历');
-  } catch (e: unknown) {
-    ElMessage.error(String(e));
-  } finally {
-    analyzingProject.value = false;
-    projectAnalysisStream.value = '';
-  }
-}
-
-async function sendProjectToChat() {
-  if (!scannedProject.value) return;
-  if (!activeResumeId.value) {
-    await createBlank();
-  }
-  attachProjectToChat.value = true;
-  activeTab.value = 'chat';
-  await sendResumeChat(
-    `请全面结合我刚扫描的本地项目「${scannedProject.value.projectName}」的所有功能模块、接口与数据模型、跨模块核心源码实现与工程规模（${scannedProject.value.fileCount} 文件 / ${scannedProject.value.totalLines} 行），为我提炼全面且有技术深度的 STAR 项目经历，并更新专业技能标签，合并到我的当前简历中（不要只停留在 README 表面介绍）。`,
-  );
-}
-
-function generateResumeFromScannedProject() {
-  if (!scannedProject.value) return;
-  genForm.value = {
-    title: `${scannedProject.value.projectName}-全栈工程简历`,
-    targetRole: doc.value.targetRole || '高级软件开发工程师',
-    targetJd: doc.value.targetJd || '',
-    rawBackground: effectiveProjectContext.value,
-  };
-  genDialogVisible.value = true;
-}
-
-async function sendResumeChat(presetMessage?: string) {
-  if (!activeResumeId.value || chatSending.value) return;
-  const msg = (presetMessage ?? chatInput.value).trim();
-  if (!msg) return;
-
-  const history: SimpleChatTurn[] = chatMessages.value.map((m) => ({
-    role: m.role,
-    content: m.content,
-  }));
-
-  chatMessages.value.push({ role: 'user', content: msg });
-  chatInput.value = '';
-  chatSending.value = true;
-  chatStreaming.value = '';
-  scrollChatToBottom();
-
-  try {
-    const res = await tauriApi.resumeChatRefine({
-      resumeJson: JSON.stringify(content.value),
-      targetRole: doc.value.targetRole || '技术岗位',
-      history,
-      userMessage: msg,
-      projectContext: attachProjectToChat.value ? effectiveProjectContext.value || null : null,
-    });
-    chatMessages.value.push({
-      role: 'assistant',
-      content: res.reply,
-      updatedResumeJson: res.updatedResumeJson,
-      applied: false,
-    });
-    scrollChatToBottom();
-  } catch (e: unknown) {
-    ElMessage.error(String(e));
-  } finally {
-    chatSending.value = false;
-    chatStreaming.value = '';
-  }
-}
-
-function applyChatResumeUpdate(msg: CoPilotMessage) {
-  if (!msg.updatedResumeJson) return;
-  try {
-    const parsed = JSON.parse(msg.updatedResumeJson) as ResumeContent;
-    content.value = {
-      basicInfo: parsed.basicInfo || content.value.basicInfo,
-      summary: parsed.summary ?? content.value.summary,
-      skillGroups: Array.isArray(parsed.skillGroups) ? parsed.skillGroups : content.value.skillGroups,
-      workExperiences: Array.isArray(parsed.workExperiences)
-        ? parsed.workExperiences
-        : content.value.workExperiences,
-      projectExperiences: Array.isArray(parsed.projectExperiences)
-        ? parsed.projectExperiences
-        : content.value.projectExperiences,
-      educations: Array.isArray(parsed.educations) ? parsed.educations : content.value.educations,
-      certifications: Array.isArray(parsed.certifications) ? parsed.certifications : content.value.certifications,
-    };
-    msg.applied = true;
-    ElMessage.success('已同步到简历预览，记得点击右上角「保存草稿」或「存为新版本」');
-  } catch (e: unknown) {
-    ElMessage.error(`应用简历数据失败：${String(e)}`);
-  }
-}
-
-async function submitAiGenerate() {
-  if (!genForm.value.targetRole.trim() || !genForm.value.rawBackground.trim()) {
-    ElMessage.warning('请填写目标岗位和个人背景草稿');
-    return;
-  }
-  generating.value = true;
-  genStreamingCount.value = 0;
-  try {
-    const id = await tauriApi.aiGenerateResume(
-      genForm.value.title,
-      genForm.value.targetRole,
-      genForm.value.targetJd,
-      genForm.value.rawBackground,
-    );
-    genDialogVisible.value = false;
-    genForm.value = { title: '', targetRole: '', targetJd: '', rawBackground: '' };
-    await refreshList(id);
-    ElMessage.success('AI 已按 STAR 法则生成结构化简历');
-  } catch (e: unknown) {
-    ElMessage.error(String(e));
-  } finally {
-    generating.value = false;
-    genStreamingCount.value = 0;
-  }
-}
-
-async function runAiOptimize() {
-  if (!activeResumeId.value) return;
-  optimizing.value = true;
-  try {
-    optResult.value = await tauriApi.aiOptimizeResume(
-      doc.value.targetRole,
-      doc.value.targetJd,
-      JSON.stringify(content.value),
-    );
-    ElMessage.success('AI 简历诊断已完成');
-  } catch (e: unknown) {
-    ElMessage.error(String(e));
-  } finally {
-    optimizing.value = false;
-  }
 }
 
 async function rollbackVersion(versionId: number, versionNo: number) {
   if (!activeResumeId.value) return;
   try {
-    await ElMessageBox.confirm(`确认无损回滚至 v${versionNo}？系统会生成全新版本，不丢失任何历史记录。`, '无损回滚', {
-      type: 'info',
+    await ElMessageBox.confirm(`确认基于 v${versionNo} 生成一个新的回滚版本吗？历史版本仍完整保留。`, '版本回滚', {
       confirmButtonText: '确认回滚',
       cancelButtonText: '取消',
     });
     await tauriApi.rollbackResumeVersion(activeResumeId.value, versionId);
     await refreshList(activeResumeId.value);
-    ElMessage.success(`已无损回滚自 v${versionNo}`);
+    ElMessage.success(`已回滚并生成基于 v${versionNo} 的新版本`);
   } catch {
     // cancelled
   }
 }
 
-async function removeCurrentResume() {
-  if (!activeResumeId.value) return;
+async function removeResumeById(r: ResumeSummary) {
   try {
-    await ElMessageBox.confirm('确认删除当前简历及全部历史版本吗？删除后无法恢复。', '删除简历', {
+    await ElMessageBox.confirm(`确认删除简历「${r.title}」及全部历史版本吗？删除后无法恢复。`, '删除简历', {
       type: 'warning',
       confirmButtonText: '确认删除',
       cancelButtonText: '取消',
       confirmButtonClass: 'el-button--danger',
     });
-    await tauriApi.deleteResume(activeResumeId.value);
-    activeResumeId.value = null;
+    await tauriApi.deleteResume(r.id);
+    if (activeResumeId.value === r.id) {
+      activeResumeId.value = null;
+      viewMode.value = 'list';
+    }
     await refreshList();
     ElMessage.success('已删除简历');
   } catch {
@@ -508,190 +590,1412 @@ async function removeCurrentResume() {
   }
 }
 
-async function exportHtml() {
-  const path = await tauriApi.pickSavePath(`${doc.value.title || 'resume'}.html`, 'html');
-  if (!path) return;
-  await tauriApi.saveTextFile(path, previewHtml.value);
-  ElMessage.success('已导出 HTML 简历');
+// 预览弹窗（支持详情页按钮 & 外部卡片按钮）
+function openPreviewFromDetail() {
+  previewTargetResumeId.value = activeResumeId.value;
+  modalTitle.value = doc.value.title || '简历预览';
+  modalTemplateCode.value = doc.value.templateCode;
+  modalThemeColor.value = doc.value.themeColor;
+  modalPreviewContent.value = JSON.parse(JSON.stringify(content.value)) as ResumeContent;
+  previewModalVisible.value = true;
 }
 
-async function exportMarkdown() {
-  const path = await tauriApi.pickSavePath(`${doc.value.title || 'resume'}.md`, 'md');
-  if (!path) return;
-  await tauriApi.saveTextFile(path, resumeToPlainText(content.value));
-  ElMessage.success('已导出 Markdown 简历');
+function openPreviewForCard(r: ResumeSummary) {
+  previewTargetResumeId.value = r.id;
+  modalTitle.value = r.title;
+  modalTemplateCode.value = r.templateCode;
+  modalThemeColor.value = r.themeColor;
+  modalPreviewContent.value = parseResumeJsonSafe(r.versions[0]?.contentJson);
+  previewModalVisible.value = true;
 }
 
-function printPdf() {
-  previewFrameRef.value?.contentWindow?.print();
+function applyModalStyleChange() {
+  if (viewMode.value === 'detail' && previewTargetResumeId.value === activeResumeId.value) {
+    doc.value.templateCode = modalTemplateCode.value;
+    doc.value.themeColor = modalThemeColor.value;
+  } else if (previewTargetResumeId.value) {
+    const target = resumes.value.find((r) => r.id === previewTargetResumeId.value);
+    if (target) {
+      target.templateCode = modalTemplateCode.value;
+      target.themeColor = modalThemeColor.value;
+      void tauriApi.saveResumeVersion({
+        resumeId: target.id,
+        title: target.title,
+        targetRole: target.targetRole,
+        targetJd: target.targetJd,
+        templateCode: modalTemplateCode.value,
+        themeColor: modalThemeColor.value,
+        versionTag: '',
+        changeSummary: '',
+        sourceType: 'MANUAL_SAVE',
+        contentJson: target.versions[0]?.contentJson || JSON.stringify(modalPreviewContent.value),
+        createNewVersion: false,
+      });
+    }
+  }
 }
 
-function launchInterview() {
-  emit('launch-interview', {
-    candidateName: content.value.basicInfo?.name || '候选人',
-    resumeText: resumeToPlainText(content.value),
+// 导出能力（支持详情页与外部列表卡片直接导出）
+async function exportResumeFormat(
+  format: 'pdf' | 'html' | 'md',
+  source?: { title: string; contentData: ResumeContent; templateCode: string; themeColor: string },
+) {
+  const title = source?.title || doc.value.title || 'resume';
+  const data = source?.contentData || content.value;
+  const tpl = source?.templateCode || doc.value.templateCode;
+  const color = source?.themeColor || doc.value.themeColor;
+
+  if (format === 'html') {
+    const path = await tauriApi.pickSavePath(`${title}.html`, 'html');
+    if (!path) return;
+    await tauriApi.saveTextFile(path, renderResumeHtml(data, tpl, color));
+    ElMessage.success('已导出 HTML 简历');
+  } else if (format === 'md') {
+    const path = await tauriApi.pickSavePath(`${title}.md`, 'md');
+    if (!path) return;
+    await tauriApi.saveTextFile(path, resumeToPlainText(data));
+    ElMessage.success('已导出 Markdown 简历');
+  } else {
+    if (previewModalVisible.value && previewFrameRef.value?.contentWindow) {
+      previewFrameRef.value.contentWindow.print();
+      return;
+    }
+    hiddenPrintHtml.value = renderResumeHtml(data, tpl, color);
+    await nextTick();
+    window.setTimeout(() => {
+      hiddenPrintFrameRef.value?.contentWindow?.print();
+    }, 180);
+  }
+}
+
+function handleCardExportCommand(cmd: string, r: ResumeSummary) {
+  const data = parseResumeJsonSafe(r.versions[0]?.contentJson);
+  void exportResumeFormat(cmd as 'pdf' | 'html' | 'md', {
+    title: r.title,
+    contentData: data,
+    templateCode: r.templateCode,
+    themeColor: r.themeColor,
   });
 }
 
-watch(
-  previewCanvasRef,
-  (el) => {
-    if (!canvasObserver) return;
-    canvasObserver.disconnect();
-    if (el) {
-      previewCanvasWidth.value = el.clientWidth || 680;
-      canvasObserver.observe(el);
+const highlightProject = ref<ResumeProjectItem>();
+const challenge = ref('');
+const action = ref('');
+const result = ref('');
+const highlight = computed(() => `针对${challenge.value.trim()}，${action.value.trim()}，${result.value.trim()}。`);
+
+function writeHighlight() {
+  const project = highlightProject.value;
+  if (!project) return;
+  const empty = project.highlights.findIndex(line => !line.trim());
+  project.highlights[empty < 0 ? project.highlights.length : empty] = highlight.value;
+  highlightProject.value = undefined;
+}
+
+function launchInterviewFor(r?: ResumeSummary) {
+  const data = r ? parseResumeJsonSafe(r.versions[0]?.contentJson) : content.value;
+  emit('launch-interview', {
+    candidateName: data.basicInfo?.name || '候选人',
+    resumeText: resumeToPlainText(data),
+  });
+}
+
+// 表单内单条项目仅负责关联/解绑本机目录；扫描统一交由右侧 AI 助手对话流完成
+async function bindProjectDirectory(idx: number) {
+  const selected = await tauriApi.pickDirectory();
+  if (!selected) return;
+  const item = content.value.projectExperiences[idx];
+  if (!item) return;
+  item.projectDir = selected;
+  if (!item.name.trim()) {
+    item.name = basenameOfPath(selected);
+  }
+  ElMessage.success(`已关联目录「${basenameOfPath(selected)}」，点击「生成简历」即可由右侧 AI 助手扫描生成`);
+}
+
+function unbindProjectDirectory(idx: number) {
+  const item = content.value.projectExperiences[idx];
+  if (!item) return;
+  item.projectDir = '';
+}
+
+async function generateResumeWithAssistant() {
+  if (!activeResumeId.value) return;
+  if (chatSending.value) {
+    ElMessage.warning('右侧 AI 助手正在生成中，请稍候或先停止当前任务');
+    return;
+  }
+  const boundProjects = content.value.projectExperiences
+    .map((p, idx) => ({ idx, name: p.name.trim(), dir: (p.projectDir || '').trim() }))
+    .filter((p) => p.dir.length > 0);
+  const targetRole = doc.value.targetRole.trim() || '高级软件开发工程师';
+
+  if (boundProjects.length > 0) {
+    const dirLines = boundProjects
+      .map((p, i) => `${i + 1}. ${p.name || basenameOfPath(p.dir)}：${p.dir}`)
+      .join('\n');
+    const targetDirs = Array.from(new Set(boundProjects.map((p) => p.dir)));
+    const presetMessage = `请主动扫描我表单中关联的以下本地项目目录，结合目标岗位「${targetRole}」${doc.value.targetJd.trim() ? '与目标 JD' : ''}，从真实源码中提炼架构设计、核心技术栈与 STAR 工程亮点，生成/完善我的完整简历（保留我已手写的基本信息与工作经历，严禁编造虚构技术），并在回复末尾输出完整 \`\`\`resume_json：\n${dirLines}`;
+    await sendResumeChat({
+      presetMessage,
+      overrideProjectDirs: targetDirs,
+    });
+  } else {
+    const presetMessage = `请结合我当前左侧表单中的已有信息与目标岗位「${targetRole}」${doc.value.targetJd.trim() ? '及目标 JD' : ''}，帮我生成并润色一份结构完整、亮点突出的简历（严禁编造虚构经历），并在回复末尾输出完整 \`\`\`resume_json。`;
+    await sendResumeChat({ presetMessage });
+  }
+}
+
+async function generateSingleProjectWithAssistant(idx: number) {
+  if (!activeResumeId.value) return;
+  if (chatSending.value) {
+    ElMessage.warning('右侧 AI 助手正在生成中，请稍候或先停止当前任务');
+    return;
+  }
+  const item = content.value.projectExperiences[idx];
+  const dir = (item?.projectDir || '').trim();
+  if (!item || !dir) {
+    ElMessage.warning('请先为该项目关联本机目录');
+    return;
+  }
+  const projectLabel = item.name.trim() || basenameOfPath(dir);
+  const targetRole = doc.value.targetRole.trim() || '高级软件开发工程师';
+  const presetMessage = `请仅扫描指定目录「${dir}」（项目：${projectLabel}），结合目标岗位「${targetRole}」提炼真实技术栈、项目背景与 STAR 工程亮点，更新左侧表单中对应的这条项目经历（其余基本信息、工作经历和其他项目保持原样不改动，严禁编造虚构技术），并在回复末尾输出完整 \`\`\`resume_json。`;
+  await sendResumeChat({
+    presetMessage,
+    overrideProjectDirs: [dir],
+  });
+}
+
+// 右侧 AI 助手：上传文件 / 提供目录 / 分析 / 改写 / 对话
+async function pickFilesForChat() {
+  const files = await tauriApi.pickFiles(true, supportedFileExts);
+  if (!files.length) return;
+  for (const path of files) {
+    const fname = basenameOfPath(path);
+    try {
+      const text = await tauriApi.extractResumeAttachmentText(path);
+      const existsIdx = chatAttachments.value.findIndex((a) => a.name === fname);
+      if (existsIdx >= 0) {
+        chatAttachments.value[existsIdx].content = text;
+      } else {
+        chatAttachments.value.push({ name: fname, content: text });
+      }
+      ElMessage.success(`已添加附件「${fname}」`);
+    } catch (e: unknown) {
+      ElMessage.error(`${fname}: ${String(e)}`);
     }
-  },
-  { flush: 'post' },
-);
+  }
+}
+
+async function pickDirectoryForChat() {
+  const dir = await tauriApi.pickDirectory();
+  if (!dir) return;
+  if (!chatCustomDirs.value.includes(dir)) {
+    chatCustomDirs.value.push(dir);
+  }
+  ElMessage.success(`已为 AI 助手挂载目录「${basenameOfPath(dir)}」`);
+}
+
+function removeChatAttachment(idx: number) {
+  chatAttachments.value.splice(idx, 1);
+}
+
+function removeChatCustomDir(idx: number) {
+  chatCustomDirs.value.splice(idx, 1);
+}
+
+async function stopResumeChat() {
+  await tauriApi.cancelAiStream('resume-chat');
+}
+
+async function retryLastResumeChat() {
+  if (chatSending.value) return;
+  const lastUser = [...chatMessages.value].reverse().find((m) => m.role === 'user');
+  if (!lastUser) return;
+  const lastMsg = chatMessages.value[chatMessages.value.length - 1];
+  if (lastMsg && lastMsg.role === 'assistant') {
+    chatMessages.value.pop();
+  }
+  const lastUserIdx = chatMessages.value.map((m) => m.role).lastIndexOf('user');
+  if (lastUserIdx !== -1 && lastUserIdx === chatMessages.value.length - 1) {
+    chatMessages.value.pop();
+  }
+  await sendResumeChat({ presetMessage: lastUser.content });
+}
+
+async function quickAnalyzeResume() {
+  await sendResumeChat({
+    presetMessage:
+      '请全面分析我当前左侧表单中的简历：1）信息完整度与亮点评估；2）与目标岗位要求的匹配度和关键缺失技术关键词；3）具体逐段可执行的优化建议（本次先分析，暂不强制输出更新 JSON）。',
+  });
+}
+
+async function quickRewriteResume() {
+  await sendResumeChat({
+    presetMessage:
+      '请结合我的目标岗位与已关联的本地项目目录，用 STAR 法则帮我整体润色升级当前简历的工作经历、个人简介和项目亮点（严禁编造虚构技术），并在回复末尾输出完整 ```resume_json。',
+  });
+}
+
+async function sendResumeChat(options?: {
+  presetMessage?: string;
+  extraAttachments?: ChatAttachmentInput[];
+  autoApplyResult?: boolean;
+  overrideProjectDirs?: string[];
+}) {
+  if (!activeResumeId.value || chatSending.value) return;
+  const msg = (options?.presetMessage ?? chatInput.value).trim();
+  const pendingAtts = [...chatAttachments.value, ...(options?.extraAttachments || [])];
+  if (!msg && pendingAtts.length === 0) return;
+
+  const finalMsg = msg || '请结合我上传的参考文件分析并完善我的简历。';
+  const dirsSnapshot = options?.overrideProjectDirs
+    ? [...options.overrideProjectDirs]
+    : [...effectiveAssistantDirs.value];
+  const history: SimpleChatTurn[] = chatMessages.value.map((m) => ({
+    role: m.role,
+    content: m.content,
+  }));
+
+  chatMessages.value.push({
+    role: 'user',
+    content: finalMsg,
+    attachments: pendingAtts.map((a) => a.name),
+    projectDirs: dirsSnapshot.length ? dirsSnapshot : undefined,
+  });
+
+  if (!options?.presetMessage) {
+    chatInput.value = '';
+    void nextTick(() => autoResizeChatInput());
+  }
+  chatAttachments.value = [];
+  chatSending.value = true;
+  chatStreaming.value = '';
+  chatActivities.value = [];
+  scrollChatToBottom();
+
+  try {
+    const res = await tauriApi.resumeChatRefine({
+      resumeJson: JSON.stringify(content.value),
+      targetRole: doc.value.targetRole || '高级软件开发工程师',
+      history,
+      userMessage: finalMsg,
+      projectPaths: dirsSnapshot,
+      attachments: pendingAtts.length ? pendingAtts : null,
+    });
+
+    const msgObj: CoPilotMessage = {
+      role: 'assistant',
+      content: res.reply,
+      activities: chatActivities.value.length ? [...chatActivities.value] : undefined,
+      updatedResumeJson: res.updatedResumeJson,
+      applied: false,
+      autoApplied: false,
+    };
+    chatMessages.value.push(msgObj);
+
+    if (options?.autoApplyResult && res.updatedResumeJson) {
+      applyChatResumeUpdate(msgObj, true);
+    }
+    scrollChatToBottom();
+  } catch (e: unknown) {
+    if (isStreamCancelled(e)) {
+      const partial = streamingView.value.text || '（已手动停止生成）';
+      chatMessages.value.push({
+        role: 'assistant',
+        content: partial,
+        activities: chatActivities.value.length ? [...chatActivities.value] : undefined,
+        cancelled: true,
+      });
+      scrollChatToBottom();
+    } else {
+      ElMessage.error(String(e));
+    }
+  } finally {
+    chatSending.value = false;
+    chatStreaming.value = '';
+  }
+}
+
+function applyChatResumeUpdate(msg: CoPilotMessage, isAuto = false) {
+  if (!msg.updatedResumeJson) return;
+  try {
+    const parsed = JSON.parse(msg.updatedResumeJson) as Partial<ResumeContent>;
+    const normalized = normalizeResumeContent(parsed);
+    // 如果新生成的项目列表没保留原有的 projectDir，尽量按索引/项目名回填已有绑定目录
+    normalized.projectExperiences = normalized.projectExperiences.map((np, i) => {
+      if (np.projectDir) return np;
+      const byName = content.value.projectExperiences.find(
+        (op) => op.name && op.name.trim() === np.name.trim() && op.projectDir,
+      );
+      const byIdx = content.value.projectExperiences[i];
+      return {
+        ...np,
+        projectDir: byName?.projectDir || (!isAuto ? byIdx?.projectDir || '' : ''),
+      };
+    });
+    if (!isAuto) {
+      lastAppliedBackup.value = JSON.parse(JSON.stringify(content.value)) as ResumeContent;
+    }
+    content.value = normalized;
+    msg.applied = true;
+    msg.autoApplied = isAuto;
+    if (isAuto) {
+      if (autoSaveTimer) {
+        window.clearTimeout(autoSaveTimer);
+        autoSaveTimer = null;
+      }
+      void nextTick().then(() => performSilentAutoSave());
+    }
+    ElMessage.success(isAuto ? 'AI 已解析上传简历并自动填充左侧表单' : '已将 AI 方案同步到左侧表单（支持一键撤销）');
+  } catch (e: unknown) {
+    ElMessage.error(`应用简历 JSON 失败：${String(e)}`);
+  }
+}
+
+function undoLastAppliedResume() {
+  if (!lastAppliedBackup.value) return;
+  content.value = lastAppliedBackup.value;
+  lastAppliedBackup.value = null;
+  ElMessage.success('已撤销上次 AI 应用，恢复原有表单内容');
+}
+
+function autoResizeChatInput() {
+  const el = chatTextareaRef.value;
+  if (!el) return;
+  el.style.height = 'auto';
+  el.style.height = `${Math.min(Math.max(el.scrollHeight, 40), 160)}px`;
+}
+
+function handleChatKeydown(e: KeyboardEvent) {
+  if (e.isComposing) return;
+  if (e.key === 'Enter' && !e.shiftKey) {
+    e.preventDefault();
+    if (canSendChat.value) {
+      void sendResumeChat();
+    }
+  }
+}
 
 onMounted(async () => {
-  await refreshList();
-  if (typeof ResizeObserver !== 'undefined') {
-    canvasObserver = new ResizeObserver((entries) => {
-      for (const entry of entries) {
-        if (entry.contentRect.width > 0) {
-          previewCanvasWidth.value = entry.contentRect.width;
-        }
-      }
-    });
-    if (previewCanvasRef.value) {
-      canvasObserver.observe(previewCanvasRef.value);
+  unlistenResumeChat = await tauriApi.onResumeChatStream((payload) => {
+    if (chatSending.value) {
+      chatStreaming.value += payload.delta;
+      scrollChatToBottom();
     }
-  }
-  try {
-    unlistenResumeChat = await tauriApi.onResumeChatStream((payload) => {
-      if (chatSending.value) {
-        chatStreaming.value += payload.delta;
-        scrollChatToBottom();
+  });
+  unlistenResumeChatActivity = await tauriApi.onResumeChatActivity((payload) => {
+    if (chatSending.value) {
+      chatActivities.value.push(payload.delta);
+      if (chatActivities.value.length > 24) {
+        chatActivities.value.shift();
       }
-    });
-    unlistenProjectAnalysis = await tauriApi.onProjectAnalysisStream((payload) => {
-      if (analyzingProject.value) {
-        projectAnalysisStream.value += payload.delta;
-      }
-    });
-    unlistenResumeGenerate = await tauriApi.onResumeGenerateStream((payload) => {
-      if (generating.value) {
-        genStreamingCount.value += payload.delta.length;
-      }
-    });
-  } catch {
-    // ignore outside tauri
-  }
+      scrollChatToBottom();
+    }
+  });
+
+  await refreshList();
 });
 
 onBeforeUnmount(() => {
-  if (canvasObserver) {
-    canvasObserver.disconnect();
-    canvasObserver = null;
-  }
-  if (unlistenResumeChat) {
-    unlistenResumeChat();
-    unlistenResumeChat = null;
-  }
-  if (unlistenProjectAnalysis) {
-    unlistenProjectAnalysis();
-    unlistenProjectAnalysis = null;
-  }
-  if (unlistenResumeGenerate) {
-    unlistenResumeGenerate();
-    unlistenResumeGenerate = null;
-  }
+  unlistenResumeChat?.();
+  unlistenResumeChatActivity?.();
+  if (autoSaveTimer) window.clearTimeout(autoSaveTimer);
 });
 </script>
 
 <template>
-  <div class="h-full flex flex-col overflow-hidden p-4 gap-3.5">
-    <!-- 顶部克制蓝白工具栏 -->
-    <div class="app-card px-4 py-2.5 flex flex-wrap items-center justify-between gap-2.5 shrink-0">
-      <div class="flex flex-wrap items-center gap-2">
-        <el-select
-          v-if="resumes.length > 0"
-          :model-value="activeResumeId"
-          size="small"
-          style="width: 215px"
-          @change="(id: number) => { const r = resumes.find(x => x.id === id); if (r) selectResume(r); }"
-        >
-          <el-option v-for="r in resumes" :key="r.id" :label="`${r.title} · v${r.currentVersionNo}`" :value="r.id" />
-        </el-select>
-        <el-button size="small" :icon="Plus" @click="createBlank">新建示例</el-button>
-        <el-button size="small" :icon="FolderOpened" :loading="scanningProject" @click="handleScanLocalProject">
-          扫描本机项目
-        </el-button>
-        <el-button size="small" type="primary" :icon="MagicStick" @click="genDialogVisible = true">
-          AI 从零生成
-        </el-button>
-      </div>
-
-      <div v-if="activeResumeId" class="flex flex-wrap items-center gap-2">
-        <el-button size="small" :icon="Document" @click="saveDraft(false)">保存草稿</el-button>
-        <el-button size="small" type="primary" plain :icon="CollectionTag" @click="saveDraft(true)">
-          存为新版本
-        </el-button>
-        <el-button size="small" type="primary" plain :icon="Microphone" @click="launchInterview">
-          模拟面试
-        </el-button>
-        <el-button size="small" type="danger" text :icon="Delete" @click="removeCurrentResume">
-          删除
-        </el-button>
-      </div>
-    </div>
-
-    <div v-if="!activeResumeId" class="app-card flex-1 flex items-center justify-center py-16">
-      <el-empty description="还没有简历，点击上方「扫描本机项目」「AI 从零生成」或「新建示例」开始" />
-    </div>
-
-    <!-- 主工作台 -->
-    <div v-else class="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-12 gap-4">
-      <!-- 左侧：实时对话 / 扫描项目 / 表单编辑 / 诊断 / 版本 -->
-      <div class="lg:col-span-5 app-card p-4 flex flex-col min-h-0 overflow-hidden">
-        <!-- 紧凑蓝白分段标签 -->
-        <div class="flex items-center gap-1 p-1 rounded-xl bg-slate-100/90 mb-3 shrink-0">
-          <button
-            v-for="tab in [
-              { key: 'chat', label: 'AI 对话', icon: ChatDotRound },
-              { key: 'scan', label: '项目扫描', icon: FolderOpened, dot: Boolean(scannedProject) },
-              { key: 'edit', label: '表单编辑', icon: EditPen },
-              { key: 'optimize', label: 'AI 诊断', icon: Search },
-              { key: 'versions', label: `版本(${activeVersions.length})`, icon: Clock },
-            ]"
-            :key="tab.key"
-            type="button"
-            @click="activeTab = tab.key as typeof activeTab"
-            class="relative flex-1 flex items-center justify-center gap-1 py-1.5 px-1.5 rounded-lg text-[11px] font-medium transition-all cursor-pointer whitespace-nowrap"
-            :class="
-              activeTab === tab.key
-                ? 'bg-white text-blue-700 shadow-xs font-semibold'
-                : 'text-slate-600 hover:text-slate-900'
-            "
-          >
-            <el-icon :size="13"><component :is="tab.icon" /></el-icon>
-            <span>{{ tab.label }}</span>
-            <span v-if="tab.dot" class="w-1.5 h-1.5 rounded-full bg-emerald-500" />
-          </button>
+  <div class="h-full flex flex-col gap-3 min-h-0" :class="viewMode === 'list' ? 'p-6' : 'p-3'">
+    <!-- ==================== 一级页面：简历中心卡片列表页 ==================== -->
+    <template v-if="viewMode === 'list'">
+      <div class="app-card px-5 py-4 flex flex-wrap items-center justify-between gap-3 shrink-0">
+        <div>
+          <h1 class="text-2xl font-bold text-slate-900">简历中心</h1>
+          <p class="text-xs text-slate-500 mt-0.5">
+            共 {{ resumes.length }} 份简历 · 选择一份简历继续编辑，或带入模拟面试
+          </p>
         </div>
 
-        <!-- Tab 1: AI 实时对话打磨简历 -->
-        <div v-if="activeTab === 'chat'" class="flex-1 min-h-0 flex flex-col">
-          <!-- 已关联本地项目提示条 -->
+        <div class="flex items-center gap-2.5">
+          <el-input
+            v-model="listSearch"
+            placeholder="搜索简历标题或岗位..."
+            :prefix-icon="Search"
+            clearable
+            style="width: 220px"
+          />
+          <el-button type="primary" :icon="Plus" @click="openCreateDialog">新建简历</el-button>
+        </div>
+      </div>
+
+      <div class="flex-1 min-h-0 overflow-y-auto pr-1">
+        <div v-if="filteredResumes.length === 0" class="app-card p-12 text-center space-y-3">
+          <div class="w-12 h-12 rounded-2xl bg-blue-50 text-blue-600 flex items-center justify-center mx-auto">
+            <Document class="w-6 h-6" />
+          </div>
+          <div class="text-sm font-semibold text-slate-800">
+            {{ resumes.length === 0 ? '还没有简历档案' : '没有匹配关键词的简历' }}
+          </div>
+          <p class="text-xs text-slate-500 max-w-md mx-auto">
+            {{ resumes.length === 0 ? '点击右上角「新建简历」，可基于预设模板快速编辑，或直接上传旧简历交由 AI 解析生成结构化表单。' : '请尝试调整筛选关键词。' }}
+          </p>
+          <el-button v-if="resumes.length === 0" type="primary" :icon="Plus" @click="openCreateDialog">
+            新建第一份简历
+          </el-button>
+        </div>
+
+        <div v-else class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4 pb-2">
           <div
-            v-if="scannedProject"
-            class="mb-2.5 px-3 py-2 rounded-xl bg-blue-50/80 border border-blue-100 flex items-center justify-between gap-2 text-xs shrink-0"
+            v-for="r in filteredResumes"
+            :key="r.id"
+            class="app-card overflow-hidden flex flex-col hover:shadow-md hover:border-blue-300/80 transition group"
           >
-            <div class="flex items-center gap-2 min-w-0">
-              <el-icon class="text-blue-600 shrink-0"><FolderOpened /></el-icon>
-              <span class="truncate text-slate-700">
-                已扫描：<strong class="text-blue-700">{{ scannedProject.projectName }}</strong>
-                <span class="text-slate-500 ml-1">({{ selectedCorePaths.length }} 核心源码)</span>
-              </span>
+            <!-- 简历卡片缩略视觉预览区 -->
+            <div
+              class="relative h-[200px] bg-slate-100/90 border-b border-slate-200/80 overflow-hidden cursor-pointer select-none"
+              @click="openResumeDetail(r)"
+            >
+              <div class="absolute inset-0 flex justify-center pt-3">
+                <div class="w-[270px] h-[382px] bg-white shadow-sm border border-slate-200/80 overflow-hidden rounded-t">
+                  <iframe
+                    :srcdoc="renderCardPreviewHtml(r)"
+                    sandbox=""
+                    tabindex="-1"
+                    class="w-[794px] h-[1123px] pointer-events-none border-0"
+                    style="transform: scale(0.34); transform-origin: top left"
+                  />
+                </div>
+              </div>
+
+              <!-- 悬浮蒙层快捷入口 -->
+              <div
+                class="absolute inset-0 bg-slate-900/0 group-hover:bg-slate-900/20 transition flex items-center justify-center gap-2 opacity-0 group-hover:opacity-100"
+              >
+                <el-button size="small" type="primary" :icon="EditPen" @click.stop="openResumeDetail(r)">
+                  进入编辑
+                </el-button>
+                <el-button size="small" :icon="View" @click.stop="openPreviewForCard(r)">预览</el-button>
+              </div>
+
+              <!-- 右上角版本与模板角标 -->
+              <div class="absolute top-2.5 right-2.5 flex items-center gap-1.5">
+                <span class="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-white/95 text-slate-700 border border-slate-200/80 shadow-sm">
+                  {{ templateLabel(r.templateCode) }}
+                </span>
+                <span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-blue-600 text-white shadow-sm">
+                  v{{ r.currentVersionNo }}
+                </span>
+              </div>
             </div>
-            <el-checkbox v-model="attachProjectToChat" size="small">带入全项目上下文</el-checkbox>
+
+            <!-- 卡片信息主体 -->
+            <div class="p-4 flex-1 flex flex-col justify-between gap-3">
+              <div class="cursor-pointer space-y-1" @click="openResumeDetail(r)">
+                <div class="font-bold text-sm text-slate-900 truncate">{{ r.title }}</div>
+                <div class="flex items-center justify-between gap-2 text-xs text-slate-500">
+                  <span class="truncate text-blue-700 font-medium">{{ r.targetRole || '未设置目标岗位' }}</span>
+                  <span class="text-[11px] font-mono text-slate-400 shrink-0">{{ r.updatedAt.slice(0, 16) }}</span>
+                </div>
+              </div>
+
+              <!-- 列表外部导出与操作区 -->
+              <div class="flex items-center justify-between gap-1.5 pt-2.5 border-t border-slate-100">
+                <div class="flex items-center gap-1.5">
+                  <el-button size="small" type="primary" plain :icon="EditPen" @click="openResumeDetail(r)">
+                    详情编辑
+                  </el-button>
+                  <el-button size="small" :icon="View" @click="openPreviewForCard(r)">预览</el-button>
+                </div>
+
+                <div class="flex items-center gap-1">
+                  <el-dropdown trigger="click" @command="(cmd: string) => handleCardExportCommand(cmd, r)">
+                    <el-button size="small" :icon="Download">
+                      导出<el-icon class="el-icon--right"><ArrowDown /></el-icon>
+                    </el-button>
+                    <template #dropdown>
+                      <el-dropdown-menu>
+                        <el-dropdown-item command="pdf">导出 PDF（打印）</el-dropdown-item>
+                        <el-dropdown-item command="html">导出 HTML 网页</el-dropdown-item>
+                        <el-dropdown-item command="md">导出 Markdown</el-dropdown-item>
+                      </el-dropdown-menu>
+                    </template>
+                  </el-dropdown>
+                  <el-button
+                    size="small"
+                    type="success"
+                    plain
+                    title="基于此简历发起 AI 模拟面试"
+                    :icon="Microphone"
+                    @click="launchInterviewFor(r)"
+                  />
+                  <el-button
+                    size="small"
+                    type="danger"
+                    text
+                    title="删除简历"
+                    :icon="Delete"
+                    @click="removeResumeById(r)"
+                  />
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </template>
+
+    <!-- ==================== 二级页面：简历详情双栏页 ==================== -->
+    <template v-else>
+      <!-- 详情页顶部栏 -->
+      <div class="app-card px-4 py-2.5 flex flex-wrap items-center justify-between gap-2.5 shrink-0">
+        <div class="flex items-center gap-2.5 min-w-0">
+          <el-button size="small" :icon="ArrowLeft" @click="backToResumeList">返回简历列表</el-button>
+          <div class="h-4 w-px bg-slate-200" />
+          <div class="min-w-0">
+            <div class="flex items-center gap-2">
+              <span class="font-bold text-sm text-slate-900 truncate max-w-[260px]">{{ doc.title || '未命名简历' }}</span>
+              <el-tag size="small" type="primary" effect="light">v{{ doc.currentVersionNo }}</el-tag>
+              <span class="text-xs text-slate-500 truncate max-w-[200px]">{{ doc.targetRole }}</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="flex items-center gap-2 flex-wrap">
+          <span
+            v-if="activeResumeId && autoSaveState !== 'idle'"
+            class="text-[11px] px-2.5 py-1 rounded-full border"
+            :class="
+              autoSaveState === 'saving'
+                ? 'bg-amber-50 text-amber-700 border-amber-200'
+                : autoSaveState === 'dirty'
+                  ? 'bg-slate-50 text-slate-600 border-slate-200'
+                  : autoSaveState === 'error'
+                    ? 'bg-rose-50 text-rose-700 border-rose-200'
+                    : 'bg-emerald-50 text-emerald-700 border-emerald-200'
+            "
+          >
+            {{
+              autoSaveState === 'saving'
+                ? '自动保存中...'
+                : autoSaveState === 'dirty'
+                  ? '待保存变更'
+                  : autoSaveState === 'error'
+                    ? '自动保存失败'
+                    : `已自动保存 ${lastSavedTime}`
+            }}
+          </span>
+
+          <el-button size="small" :icon="CollectionTag" @click="saveDraft(true)">存为新版本</el-button>
+          <el-button size="small" type="success" plain :icon="Microphone" @click="launchInterviewFor()">
+            发起模拟面试
+          </el-button>
+        </div>
+      </div>
+
+      <!-- 双栏主体：左（简历表单 + 版本历史 + 预览按钮） | 右（常驻 AI 助手） -->
+      <div class="grid grid-cols-1 lg:grid-cols-12 gap-4 flex-1 min-h-0 overflow-hidden">
+        <!-- 左侧主区：仅保留 简历表单 & 版本历史 -->
+        <div class="lg:col-span-7 app-card p-3.5 flex flex-col gap-3 min-h-0 overflow-hidden">
+          <div class="flex items-center justify-between gap-2 pb-2 border-b border-slate-100 shrink-0">
+            <div class="flex items-center gap-1.5 bg-slate-100/80 p-1 rounded-xl">
+              <button
+                type="button"
+                class="px-3 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer flex items-center gap-1.5"
+                :class="activeTab === 'form' ? 'bg-white text-blue-700 shadow-sm' : 'text-slate-600 hover:text-slate-900'"
+                @click="activeTab = 'form'"
+              >
+                <EditPen class="w-3.5 h-3.5" />
+                简历表单
+              </button>
+              <button
+                type="button"
+                class="px-3 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer flex items-center gap-1.5"
+                :class="activeTab === 'versions' ? 'bg-white text-blue-700 shadow-sm' : 'text-slate-600 hover:text-slate-900'"
+                @click="activeTab = 'versions'"
+              >
+                <Clock class="w-3.5 h-3.5" />
+                版本历史 ({{ activeVersions.length }})
+              </button>
+            </div>
+
+            <div class="flex items-center gap-1.5">
+              <el-button
+                v-if="lastAppliedBackup"
+                size="small"
+                type="warning"
+                plain
+                :icon="RefreshLeft"
+                @click="undoLastAppliedResume"
+              >
+                撤销应用
+              </el-button>
+              <el-button
+                v-if="activeTab === 'form'"
+                size="small"
+                :type="editingSection === 'all' ? 'success' : 'default'"
+                :plain="editingSection === 'all'"
+                :icon="editingSection === 'all' ? Check : EditPen"
+                @click="editingSection = editingSection === 'all' ? null : 'all'"
+              >
+                {{ editingSection === 'all' ? '完成编辑' : '编辑全部' }}
+              </el-button>
+              <el-button
+                type="primary"
+                size="small"
+                :icon="MagicStick"
+                :loading="chatSending"
+                @click="generateResumeWithAssistant"
+              >
+                生成简历
+              </el-button>
+              <el-button type="primary" plain size="small" :icon="View" @click="openPreviewFromDetail">
+                预览简历
+              </el-button>
+            </div>
           </div>
 
-          <!-- 聊天消息流 -->
-          <div ref="chatScrollRef" class="flex-1 min-h-0 overflow-y-auto space-y-3 pr-1 pb-2">
+          <!-- 左侧 Tab 1：类预览所见即所得简历画布（默认完整排版展示，点击任意区块再进入编辑） -->
+          <div v-if="activeTab === 'form'" class="flex-1 min-h-0 overflow-y-auto space-y-3 pr-1 text-xs">
+            <!-- 顶部档位设置条（简历标题 / 目标岗位 / 目标 JD） -->
+            <div
+              v-if="!isSectionEditing('meta')"
+              class="group rounded-xl px-3.5 py-2.5 bg-slate-50/80 border border-slate-200/70 hover:border-blue-300 hover:bg-blue-50/30 transition cursor-pointer flex flex-wrap items-center justify-between gap-2"
+              @click="openEditSection('meta')"
+            >
+              <div class="flex flex-wrap items-center gap-x-3 gap-y-1 min-w-0 text-[11px]">
+                <span class="text-slate-500">
+                  档案：<strong class="text-slate-800 font-semibold">{{ doc.title || '未命名简历' }}</strong>
+                </span>
+                <span class="text-slate-300">|</span>
+                <span class="text-slate-500">
+                  目标岗位：<strong class="text-blue-700 font-semibold">{{ doc.targetRole || '点击设置' }}</strong>
+                </span>
+                <span
+                  class="px-1.5 py-0.5 rounded text-[10px]"
+                  :class="doc.targetJd.trim() ? 'bg-blue-100/80 text-blue-700' : 'bg-slate-200/70 text-slate-500'"
+                >
+                  {{ doc.targetJd.trim() ? '已配置目标 JD' : '未填目标 JD' }}
+                </span>
+              </div>
+              <span class="text-[11px] text-slate-400 group-hover:text-blue-600 transition flex items-center gap-1 shrink-0">
+                <EditPen class="w-3 h-3" />
+                点击修改
+              </span>
+            </div>
+
+            <div v-else class="p-3.5 rounded-xl bg-blue-50/35 border border-blue-200/90 space-y-2.5">
+              <div class="flex items-center justify-between">
+                <span class="text-xs font-bold text-blue-800">编辑简历档案与目标 JD</span>
+                <el-button v-if="editingSection !== 'all'" size="small" type="primary" plain :icon="Check" @click="closeEditSection">
+                  完成
+                </el-button>
+              </div>
+              <div class="grid grid-cols-2 gap-2.5">
+                <div class="space-y-1">
+                  <label class="text-[11px] font-medium text-slate-500">简历标题</label>
+                  <el-input v-model="doc.title" size="small" placeholder="例如：Java后端工程师-2026" />
+                </div>
+                <div class="space-y-1">
+                  <label class="text-[11px] font-medium text-slate-500">目标岗位</label>
+                  <el-input v-model="doc.targetRole" size="small" placeholder="例如：高级后端开发工程师" />
+                </div>
+              </div>
+              <div class="space-y-1">
+                <label class="text-[11px] font-medium text-slate-500">目标岗位 JD（可选，方便右侧 AI 助手针对性改写匹配）</label>
+                <el-input
+                  v-model="doc.targetJd"
+                  type="textarea"
+                  :autosize="{ minRows: 2, maxRows: 8 }"
+                  size="small"
+                  placeholder="粘贴目标岗位职责与任职要求..."
+                />
+              </div>
+            </div>
+
+            <!-- 纸面类预览主体 -->
+            <div class="rounded-2xl bg-white border border-slate-200/80 shadow-2xs p-5 space-y-5">
+              <!-- 1. 基本信息（页眉区） -->
+              <div
+                v-if="!isSectionEditing('basic')"
+                class="group relative rounded-xl p-3 -m-3 border border-transparent hover:border-blue-200 hover:bg-blue-50/20 transition cursor-pointer"
+                @click="openEditSection('basic')"
+              >
+                <span class="absolute top-2.5 right-2.5 px-2 py-0.5 rounded-full bg-white border border-blue-200 text-[10px] font-medium text-blue-600 opacity-0 group-hover:opacity-100 transition shadow-2xs flex items-center gap-1">
+                  <EditPen class="w-3 h-3" />
+                  点击编辑
+                </span>
+                <div class="pb-3 border-b-2" :style="{ borderColor: doc.themeColor || '#2563eb' }">
+                  <div class="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+                    <span class="text-xl font-bold text-slate-900 tracking-tight">
+                      {{ content.basicInfo.name || '点击填写姓名' }}
+                    </span>
+                    <span class="text-sm font-semibold" :style="{ color: doc.themeColor || '#2563eb' }">
+                      {{ content.basicInfo.title || doc.targetRole || '求职头衔' }}
+                    </span>
+                  </div>
+                  <div class="mt-2 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-slate-600">
+                    <span v-if="content.basicInfo.yearsOfExp">{{ content.basicInfo.yearsOfExp }}</span>
+                    <span v-if="content.basicInfo.location">{{ content.basicInfo.location }}</span>
+                    <span v-if="content.basicInfo.phone">{{ content.basicInfo.phone }}</span>
+                    <span v-if="content.basicInfo.email">{{ content.basicInfo.email }}</span>
+                    <span v-if="content.basicInfo.website" class="text-blue-600 break-all">{{ content.basicInfo.website }}</span>
+                    <span
+                      v-if="!content.basicInfo.yearsOfExp && !content.basicInfo.location && !content.basicInfo.phone && !content.basicInfo.email && !content.basicInfo.website"
+                      class="text-slate-400"
+                    >
+                      点击补充工作年限、城市、电话、邮箱与技术主页...
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              <div v-else class="p-3.5 rounded-xl bg-blue-50/35 border border-blue-200/90 space-y-2.5">
+                <div class="flex items-center justify-between">
+                  <span class="font-bold text-blue-800">编辑基本信息</span>
+                  <el-button v-if="editingSection !== 'all'" size="small" type="primary" plain :icon="Check" @click="closeEditSection">
+                    完成
+                  </el-button>
+                </div>
+                <div class="grid grid-cols-2 md:grid-cols-3 gap-2">
+                  <div class="space-y-1">
+                    <label class="text-[11px] text-slate-500">姓名</label>
+                    <el-input v-model="content.basicInfo.name" size="small" />
+                  </div>
+                  <div class="space-y-1">
+                    <label class="text-[11px] text-slate-500">求职头衔</label>
+                    <el-input v-model="content.basicInfo.title" size="small" />
+                  </div>
+                  <div class="space-y-1">
+                    <label class="text-[11px] text-slate-500">工作年限</label>
+                    <el-input v-model="content.basicInfo.yearsOfExp" size="small" />
+                  </div>
+                  <div class="space-y-1">
+                    <label class="text-[11px] text-slate-500">所在城市</label>
+                    <el-input v-model="content.basicInfo.location" size="small" />
+                  </div>
+                  <div class="space-y-1">
+                    <label class="text-[11px] text-slate-500">联系电话</label>
+                    <el-input v-model="content.basicInfo.phone" size="small" />
+                  </div>
+                  <div class="space-y-1">
+                    <label class="text-[11px] text-slate-500">电子邮箱</label>
+                    <el-input v-model="content.basicInfo.email" size="small" />
+                  </div>
+                </div>
+                <div class="space-y-1">
+                  <label class="text-[11px] text-slate-500">个人技术主页 / GitHub / 博客（可选）</label>
+                  <el-input v-model="content.basicInfo.website" size="small" />
+                </div>
+              </div>
+
+              <!-- 2. 个人简介 -->
+              <div
+                v-if="!isSectionEditing('summary')"
+                class="group relative rounded-xl p-3 -mx-3 border border-transparent hover:border-blue-200 hover:bg-blue-50/20 transition cursor-pointer space-y-1.5"
+                @click="openEditSection('summary')"
+              >
+                <div class="flex items-center justify-between">
+                  <div class="flex items-center gap-2">
+                    <span class="w-1 h-4 rounded-full" :style="{ background: doc.themeColor || '#2563eb' }" />
+                    <span class="text-[13px] font-bold text-slate-900">个人简介</span>
+                  </div>
+                  <span class="px-2 py-0.5 rounded-full bg-white border border-blue-200 text-[10px] font-medium text-blue-600 opacity-0 group-hover:opacity-100 transition shadow-2xs flex items-center gap-1">
+                    <EditPen class="w-3 h-3" />
+                    点击编辑
+                  </span>
+                </div>
+                <p v-if="content.summary.trim()" class="text-xs text-slate-700 leading-6 whitespace-pre-wrap break-words">
+                  {{ content.summary }}
+                </p>
+                <p v-else class="text-xs text-slate-400 italic">点击填写个人核心优势与职业定位...</p>
+              </div>
+
+              <div v-else class="p-3.5 rounded-xl bg-blue-50/35 border border-blue-200/90 space-y-2">
+                <div class="flex items-center justify-between">
+                  <span class="font-bold text-blue-800">编辑个人简介</span>
+                  <el-button v-if="editingSection !== 'all'" size="small" type="primary" plain :icon="Check" @click="closeEditSection">
+                    完成
+                  </el-button>
+                </div>
+                <el-input
+                  v-model="content.summary"
+                  type="textarea"
+                  :autosize="{ minRows: 3, maxRows: 12 }"
+                  size="small"
+                  placeholder="概括你的核心技术专长、行业经验与代表成果..."
+                />
+              </div>
+
+              <!-- 3. 项目经历（默认类预览完整展示，单项点击即改，目录绑定与 AI 扫描随时可用） -->
+              <div class="space-y-2.5">
+                <div class="flex items-center justify-between">
+                  <div class="flex items-center gap-2">
+                    <span class="w-1 h-4 rounded-full" :style="{ background: doc.themeColor || '#2563eb' }" />
+                    <span class="text-[13px] font-bold text-slate-900">项目经历</span>
+                    <span class="text-[11px] text-slate-400 hidden sm:inline">点击单条项目修改 · 关联目录可由 AI 扫描生成</span>
+                  </div>
+                  <el-button
+                    size="small"
+                    type="primary"
+                    text
+                    :icon="Plus"
+                    @click="
+                      content.projectExperiences.push({
+                        name: '',
+                        role: '',
+                        period: '',
+                        techStack: '',
+                        projectDir: '',
+                        description: '',
+                        highlights: [''],
+                      });
+                      openEditSection('project-' + (content.projectExperiences.length - 1));
+                    "
+                  >
+                    添加项目
+                  </el-button>
+                </div>
+
+                <div v-if="content.projectExperiences.length === 0" class="rounded-xl border border-dashed border-slate-200 p-4 text-center text-slate-400">
+                  暂无项目经历，点击右上角「添加项目」并关联本机目录即可由 AI 扫描源码生成
+                </div>
+
+                <div v-for="(p, pi) in content.projectExperiences" :key="pi">
+                  <!-- 预览态单条项目 -->
+                  <div
+                    v-if="!isSectionEditing('project-' + pi)"
+                    class="group relative rounded-xl p-3.5 border border-slate-200/70 hover:border-blue-300 hover:bg-blue-50/15 transition cursor-pointer space-y-2"
+                    @click="openEditSection('project-' + pi)"
+                  >
+                    <div class="flex flex-wrap items-baseline justify-between gap-2">
+                      <div class="flex flex-wrap items-baseline gap-2 min-w-0">
+                        <span class="text-[13px] font-bold text-slate-900 break-words">
+                          {{ p.name || '未命名项目（点击编辑）' }}
+                        </span>
+                        <span v-if="p.role" class="text-xs font-medium" :style="{ color: doc.themeColor || '#2563eb' }">
+                          {{ p.role }}
+                        </span>
+                      </div>
+                      <div class="flex items-center gap-2 shrink-0">
+                        <span v-if="p.period" class="text-[11px] font-mono text-slate-500">{{ p.period }}</span>
+                        <span class="px-2 py-0.5 rounded-full bg-white border border-blue-200 text-[10px] font-medium text-blue-600 opacity-0 group-hover:opacity-100 transition flex items-center gap-1">
+                          <EditPen class="w-3 h-3" />
+                          编辑
+                        </span>
+                      </div>
+                    </div>
+
+                    <div v-if="p.techStack" class="text-[11px] text-slate-600 leading-5 break-words">
+                      <span class="font-semibold text-slate-700">技术栈：</span>{{ p.techStack }}
+                    </div>
+
+                    <p v-if="p.description" class="text-xs text-slate-700 leading-6 whitespace-pre-wrap break-words">
+                      {{ p.description }}
+                    </p>
+
+                    <ul v-if="p.highlights.some((h) => h.trim())" class="list-disc pl-4 space-y-1 text-xs text-slate-700 leading-6">
+                      <li v-for="(h, hi) in p.highlights.filter((x) => x.trim())" :key="hi" class="whitespace-pre-wrap break-words">
+                        {{ h }}
+                      </li>
+                    </ul>
+
+                    <!-- 目录绑定快捷栏（阻止冒泡，不误触编辑） -->
+                    <div
+                      class="pt-2 mt-1 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2"
+                      @click.stop
+                    >
+                      <div class="min-w-0 flex-1 flex items-center gap-1.5 text-[11px]">
+                        <FolderOpened class="w-3.5 h-3.5 shrink-0" :class="p.projectDir ? 'text-blue-600' : 'text-slate-400'" />
+                        <span v-if="p.projectDir" class="font-mono text-blue-700 truncate" :title="p.projectDir">
+                          {{ p.projectDir }}
+                        </span>
+                        <span v-else class="text-slate-400">未关联本机项目目录</span>
+                      </div>
+                      <div class="flex items-center gap-1 shrink-0">
+                        <el-button
+                          v-if="p.projectDir"
+                          size="small"
+                          type="primary"
+                          plain
+                          :disabled="chatSending"
+                          :icon="MagicStick"
+                          @click="generateSingleProjectWithAssistant(pi)"
+                        >
+                          AI 扫描此项目
+                        </el-button>
+                        <el-button
+                          size="small"
+                          :type="p.projectDir ? 'default' : 'primary'"
+                          :plain="!p.projectDir"
+                          :icon="FolderOpened"
+                          @click="bindProjectDirectory(pi)"
+                        >
+                          {{ p.projectDir ? '换目录' : '关联目录' }}
+                        </el-button>
+                        <el-button v-if="p.projectDir" size="small" text type="info" @click="unbindProjectDirectory(pi)">
+                          解绑
+                        </el-button>
+                      </div>
+                    </div>
+                  </div>
+
+                  <!-- 编辑态单条项目（所有多行框 autosize，长文本不遮挡） -->
+                  <div v-else class="p-3.5 rounded-xl bg-blue-50/35 border border-blue-200/90 space-y-2.5">
+                    <div class="flex items-center justify-between">
+                      <span class="font-bold text-blue-800">编辑项目经历 #{{ pi + 1 }}</span>
+                      <el-button v-if="editingSection !== 'all'" size="small" type="primary" plain :icon="Check" @click="closeEditSection">
+                        完成
+                      </el-button>
+                    </div>
+
+                    <div
+                      class="rounded-lg px-2.5 py-2 border flex flex-wrap items-center justify-between gap-2"
+                      :class="p.projectDir ? 'bg-blue-50/60 border-blue-200/80' : 'bg-white border-dashed border-slate-300'"
+                    >
+                      <div class="min-w-0 flex-1 flex items-center gap-1.5">
+                        <FolderOpened class="w-3.5 h-3.5 shrink-0" :class="p.projectDir ? 'text-blue-600' : 'text-slate-400'" />
+                        <span v-if="p.projectDir" class="font-mono text-[11px] text-blue-800 truncate" :title="p.projectDir">
+                          已关联：{{ p.projectDir }}
+                        </span>
+                        <span v-else class="text-[11px] text-slate-500">
+                          关联本机项目目录，供右侧 AI 助手读取源码提炼 STAR 亮点
+                        </span>
+                      </div>
+                      <div class="flex items-center gap-1.5 shrink-0">
+                        <el-button
+                          v-if="p.projectDir"
+                          size="small"
+                          type="primary"
+                          plain
+                          :disabled="chatSending"
+                          :icon="MagicStick"
+                          @click="generateSingleProjectWithAssistant(pi)"
+                        >
+                          AI 扫描此项目
+                        </el-button>
+                        <el-button
+                          size="small"
+                          :type="p.projectDir ? 'default' : 'primary'"
+                          :plain="!p.projectDir"
+                          :icon="FolderOpened"
+                          @click="bindProjectDirectory(pi)"
+                        >
+                          {{ p.projectDir ? '换目录' : '关联项目目录' }}
+                        </el-button>
+                        <el-button v-if="p.projectDir" size="small" text type="info" @click="unbindProjectDirectory(pi)">
+                          解绑
+                        </el-button>
+                      </div>
+                    </div>
+
+                    <div class="grid grid-cols-3 gap-1.5">
+                      <el-input v-model="p.name" placeholder="项目名称" size="small" />
+                      <el-input v-model="p.role" placeholder="担任角色" size="small" />
+                      <el-input v-model="p.period" placeholder="起止时间" size="small" />
+                    </div>
+                    <el-input v-model="p.techStack" placeholder="技术栈（如：Java 21 / Spring Boot / Redis）" size="small" />
+                    <el-input
+                      v-model="p.description"
+                      type="textarea"
+                      :autosize="{ minRows: 2, maxRows: 8 }"
+                      placeholder="项目定位与核心背景"
+                      size="small"
+                    />
+                    <div class="space-y-1.5">
+                      <div v-for="(_, hi) in p.highlights" :key="hi" class="flex items-start gap-1.5">
+                        <el-input
+                          v-model="p.highlights[hi]"
+                          type="textarea"
+                          :autosize="{ minRows: 2, maxRows: 10 }"
+                          size="small"
+                          placeholder="STAR 工程亮点"
+                          class="flex-1"
+                        />
+                        <el-button
+                          v-if="p.highlights.length > 1"
+                          size="small"
+                          type="danger"
+                          text
+                          :icon="Delete"
+                          @click="p.highlights.splice(hi, 1)"
+                        />
+                      </div>
+                    </div>
+                    <div class="flex items-center justify-between">
+                      <el-button size="small" plain @click="challenge = action = result = ''; highlightProject = p">引导写亮点</el-button>
+                      <el-button size="small" type="primary" text @click="p.highlights.push('')">+ 添加亮点</el-button>
+                      <el-button
+                        size="small"
+                        type="danger"
+                        text
+                        @click="
+                          content.projectExperiences.splice(pi, 1);
+                          closeEditSection();
+                        "
+                      >
+                        删除此项目
+                      </el-button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <!-- 4. 工作经历 -->
+              <div class="space-y-2.5">
+                <div class="flex items-center justify-between">
+                  <div class="flex items-center gap-2">
+                    <span class="w-1 h-4 rounded-full" :style="{ background: doc.themeColor || '#2563eb' }" />
+                    <span class="text-[13px] font-bold text-slate-900">工作经历</span>
+                  </div>
+                  <el-button
+                    size="small"
+                    type="primary"
+                    text
+                    :icon="Plus"
+                    @click="
+                      content.workExperiences.push({ company: '', role: '', period: '', highlights: [''] });
+                      openEditSection('work-' + (content.workExperiences.length - 1));
+                    "
+                  >
+                    添加工作经历
+                  </el-button>
+                </div>
+
+                <div v-if="content.workExperiences.length === 0" class="rounded-xl border border-dashed border-slate-200 p-4 text-center text-slate-400">
+                  暂无工作经历，点击右上角「添加工作经历」补充
+                </div>
+
+                <div v-for="(w, wi) in content.workExperiences" :key="wi">
+                  <div
+                    v-if="!isSectionEditing('work-' + wi)"
+                    class="group relative rounded-xl p-3.5 border border-slate-200/70 hover:border-blue-300 hover:bg-blue-50/15 transition cursor-pointer space-y-1.5"
+                    @click="openEditSection('work-' + wi)"
+                  >
+                    <div class="flex flex-wrap items-baseline justify-between gap-2">
+                      <div class="flex flex-wrap items-baseline gap-2 min-w-0">
+                        <span class="text-[13px] font-bold text-slate-900 break-words">
+                          {{ w.company || '未填写公司（点击编辑）' }}
+                        </span>
+                        <span v-if="w.role" class="text-xs font-medium" :style="{ color: doc.themeColor || '#2563eb' }">
+                          {{ w.role }}
+                        </span>
+                      </div>
+                      <div class="flex items-center gap-2 shrink-0">
+                        <span v-if="w.period" class="text-[11px] font-mono text-slate-500">{{ w.period }}</span>
+                        <span class="px-2 py-0.5 rounded-full bg-white border border-blue-200 text-[10px] font-medium text-blue-600 opacity-0 group-hover:opacity-100 transition flex items-center gap-1">
+                          <EditPen class="w-3 h-3" />
+                          编辑
+                        </span>
+                      </div>
+                    </div>
+                    <ul v-if="w.highlights.some((h) => h.trim())" class="list-disc pl-4 space-y-1 text-xs text-slate-700 leading-6">
+                      <li v-for="(h, hi) in w.highlights.filter((x) => x.trim())" :key="hi" class="whitespace-pre-wrap break-words">
+                        {{ h }}
+                      </li>
+                    </ul>
+                    <p v-else class="text-xs text-slate-400 italic">点击补充职责与量化成果...</p>
+                  </div>
+
+                  <div v-else class="p-3.5 rounded-xl bg-blue-50/35 border border-blue-200/90 space-y-2">
+                    <div class="flex items-center justify-between">
+                      <span class="font-bold text-blue-800">编辑工作经历 #{{ wi + 1 }}</span>
+                      <el-button v-if="editingSection !== 'all'" size="small" type="primary" plain :icon="Check" @click="closeEditSection">
+                        完成
+                      </el-button>
+                    </div>
+                    <div class="grid grid-cols-3 gap-1.5">
+                      <el-input v-model="w.company" placeholder="公司名称" size="small" />
+                      <el-input v-model="w.role" placeholder="职位头衔" size="small" />
+                      <el-input v-model="w.period" placeholder="时间段" size="small" />
+                    </div>
+                    <div v-for="(_, hi) in w.highlights" :key="hi" class="flex items-start gap-1.5">
+                      <el-input
+                        v-model="w.highlights[hi]"
+                        type="textarea"
+                        :autosize="{ minRows: 2, maxRows: 10 }"
+                        size="small"
+                        placeholder="职责与量化成果"
+                        class="flex-1"
+                      />
+                      <el-button
+                        v-if="w.highlights.length > 1"
+                        size="small"
+                        type="danger"
+                        text
+                        :icon="Delete"
+                        @click="w.highlights.splice(hi, 1)"
+                      />
+                    </div>
+                    <div class="flex items-center justify-between">
+                      <el-button size="small" type="primary" text @click="w.highlights.push('')">+ 添加亮点</el-button>
+                      <el-button
+                        size="small"
+                        type="danger"
+                        text
+                        @click="
+                          content.workExperiences.splice(wi, 1);
+                          closeEditSection();
+                        "
+                      >
+                        删除此段
+                      </el-button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <!-- 5. 专业技能 -->
+              <div
+                v-if="!isSectionEditing('skills')"
+                class="group relative rounded-xl p-3 -mx-3 border border-transparent hover:border-blue-200 hover:bg-blue-50/20 transition cursor-pointer space-y-2"
+                @click="openEditSection('skills')"
+              >
+                <div class="flex items-center justify-between">
+                  <div class="flex items-center gap-2">
+                    <span class="w-1 h-4 rounded-full" :style="{ background: doc.themeColor || '#2563eb' }" />
+                    <span class="text-[13px] font-bold text-slate-900">专业技能</span>
+                  </div>
+                  <span class="px-2 py-0.5 rounded-full bg-white border border-blue-200 text-[10px] font-medium text-blue-600 opacity-0 group-hover:opacity-100 transition shadow-2xs flex items-center gap-1">
+                    <EditPen class="w-3 h-3" />
+                    点击编辑
+                  </span>
+                </div>
+                <div v-if="content.skillGroups.length" class="space-y-1.5">
+                  <div v-for="(sg, si) in content.skillGroups" :key="si" class="text-xs leading-6 break-words">
+                    <span class="font-semibold text-slate-800">{{ sg.category || '技能' }}：</span>
+                    <span class="text-slate-700">{{ (sg.items || []).join(' · ') || '（待补充）' }}</span>
+                  </div>
+                </div>
+                <p v-else class="text-xs text-slate-400 italic">点击添加专业技能分组...</p>
+              </div>
+
+              <div v-else class="p-3.5 rounded-xl bg-blue-50/35 border border-blue-200/90 space-y-2">
+                <div class="flex items-center justify-between">
+                  <span class="font-bold text-blue-800">编辑专业技能分组</span>
+                  <div class="flex items-center gap-1.5">
+                    <el-button
+                      size="small"
+                      type="primary"
+                      text
+                      :icon="Plus"
+                      @click="content.skillGroups.push({ category: '核心技能', items: [] })"
+                    >
+                      添加分组
+                    </el-button>
+                    <el-button v-if="editingSection !== 'all'" size="small" type="primary" plain :icon="Check" @click="closeEditSection">
+                      完成
+                    </el-button>
+                  </div>
+                </div>
+                <div v-for="(sg, si) in content.skillGroups" :key="si" class="p-2.5 rounded-lg bg-white border border-slate-200/80 space-y-2">
+                  <div class="flex items-center gap-2">
+                    <el-input v-model="sg.category" placeholder="分组名称（如：后端架构）" size="small" class="flex-1" />
+                    <el-button size="small" type="danger" text @click="content.skillGroups.splice(si, 1)">删除</el-button>
+                  </div>
+                  <el-input
+                    :model-value="(sg.items || []).join(', ')"
+                    type="textarea"
+                    :autosize="{ minRows: 1, maxRows: 4 }"
+                    placeholder="技能标签（用逗号分隔，如：Java 21, Spring Boot, Redis）"
+                    size="small"
+                    @update:model-value="(val: string) => { sg.items = val.split(/[,，]/).map((x) => x.trim()).filter(Boolean); }"
+                  />
+                </div>
+              </div>
+
+              <!-- 6. 教育背景 -->
+              <div
+                v-if="!isSectionEditing('education')"
+                class="group relative rounded-xl p-3 -mx-3 border border-transparent hover:border-blue-200 hover:bg-blue-50/20 transition cursor-pointer space-y-2"
+                @click="openEditSection('education')"
+              >
+                <div class="flex items-center justify-between">
+                  <div class="flex items-center gap-2">
+                    <span class="w-1 h-4 rounded-full" :style="{ background: doc.themeColor || '#2563eb' }" />
+                    <span class="text-[13px] font-bold text-slate-900">教育背景</span>
+                  </div>
+                  <span class="px-2 py-0.5 rounded-full bg-white border border-blue-200 text-[10px] font-medium text-blue-600 opacity-0 group-hover:opacity-100 transition shadow-2xs flex items-center gap-1">
+                    <EditPen class="w-3 h-3" />
+                    点击编辑
+                  </span>
+                </div>
+                <div v-if="content.educations.length" class="space-y-2">
+                  <div v-for="(edu, ei) in content.educations" :key="ei" class="space-y-0.5">
+                    <div class="flex flex-wrap items-baseline justify-between gap-2">
+                      <div class="text-xs text-slate-800">
+                        <strong class="font-bold">{{ edu.school || '学校名称' }}</strong>
+                        <span v-if="edu.major" class="ml-2">{{ edu.major }}</span>
+                        <span v-if="edu.degree" class="ml-1.5 text-slate-500">({{ edu.degree }})</span>
+                      </div>
+                      <span v-if="edu.period" class="text-[11px] font-mono text-slate-500">{{ edu.period }}</span>
+                    </div>
+                    <div v-if="edu.honors" class="text-[11px] text-slate-600 whitespace-pre-wrap break-words">{{ edu.honors }}</div>
+                  </div>
+                </div>
+                <p v-else class="text-xs text-slate-400 italic">点击添加教育背景...</p>
+              </div>
+
+              <div v-else class="p-3.5 rounded-xl bg-blue-50/35 border border-blue-200/90 space-y-2">
+                <div class="flex items-center justify-between">
+                  <span class="font-bold text-blue-800">编辑教育背景</span>
+                  <div class="flex items-center gap-1.5">
+                    <el-button
+                      size="small"
+                      type="primary"
+                      text
+                      :icon="Plus"
+                      @click="content.educations.push({ school: '', major: '', degree: '本科', period: '', honors: '' })"
+                    >
+                      添加学历
+                    </el-button>
+                    <el-button v-if="editingSection !== 'all'" size="small" type="primary" plain :icon="Check" @click="closeEditSection">
+                      完成
+                    </el-button>
+                  </div>
+                </div>
+                <div v-for="(edu, ei) in content.educations" :key="ei" class="p-2.5 rounded-lg bg-white border border-slate-200/80 space-y-2">
+                  <div class="grid grid-cols-2 gap-1.5">
+                    <el-input v-model="edu.school" placeholder="学校名称" size="small" />
+                    <el-input v-model="edu.major" placeholder="专业" size="small" />
+                    <el-input v-model="edu.degree" placeholder="学历（本科/硕士）" size="small" />
+                    <el-input v-model="edu.period" placeholder="在校时间" size="small" />
+                  </div>
+                  <div class="flex items-center gap-2">
+                    <el-input v-model="edu.honors" placeholder="荣誉/奖项/GPA（可选）" size="small" class="flex-1" />
+                    <el-button size="small" type="danger" text @click="content.educations.splice(ei, 1)">删除</el-button>
+                  </div>
+                </div>
+              </div>
+
+              <!-- 7. 证书与荣誉 -->
+              <div
+                v-if="!isSectionEditing('certs')"
+                class="group relative rounded-xl p-3 -mx-3 border border-transparent hover:border-blue-200 hover:bg-blue-50/20 transition cursor-pointer space-y-1.5"
+                @click="openEditSection('certs')"
+              >
+                <div class="flex items-center justify-between">
+                  <div class="flex items-center gap-2">
+                    <span class="w-1 h-4 rounded-full" :style="{ background: doc.themeColor || '#2563eb' }" />
+                    <span class="text-[13px] font-bold text-slate-900">证书与荣誉</span>
+                  </div>
+                  <span class="px-2 py-0.5 rounded-full bg-white border border-blue-200 text-[10px] font-medium text-blue-600 opacity-0 group-hover:opacity-100 transition shadow-2xs flex items-center gap-1">
+                    <EditPen class="w-3 h-3" />
+                    点击编辑
+                  </span>
+                </div>
+                <ul v-if="content.certifications.some((c) => c.trim())" class="list-disc pl-4 space-y-1 text-xs text-slate-700 leading-6">
+                  <li v-for="(c, ci) in content.certifications.filter((x) => x.trim())" :key="ci" class="break-words">
+                    {{ c }}
+                  </li>
+                </ul>
+                <p v-else class="text-xs text-slate-400 italic">点击添加证书与荣誉（可选）...</p>
+              </div>
+
+              <div v-else class="p-3.5 rounded-xl bg-blue-50/35 border border-blue-200/90 space-y-2">
+                <div class="flex items-center justify-between">
+                  <span class="font-bold text-blue-800">编辑证书与荣誉</span>
+                  <div class="flex items-center gap-1.5">
+                    <el-button size="small" type="primary" text :icon="Plus" @click="content.certifications.push('')">
+                      添加证书
+                    </el-button>
+                    <el-button v-if="editingSection !== 'all'" size="small" type="primary" plain :icon="Check" @click="closeEditSection">
+                      完成
+                    </el-button>
+                  </div>
+                </div>
+                <div v-for="(_, ci) in content.certifications" :key="ci" class="flex items-center gap-2">
+                  <el-input v-model="content.certifications[ci]" placeholder="如：系统架构设计师（软考高级）" size="small" class="flex-1" />
+                  <el-button size="small" type="danger" text @click="content.certifications.splice(ci, 1)">删除</el-button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- 左侧 Tab 2：版本历史 -->
+          <div v-else class="flex-1 min-h-0 overflow-y-auto space-y-2.5 pr-1">
+            <div
+              v-for="v in activeVersions"
+              :key="v.id"
+              class="p-3 rounded-xl border border-slate-200/80 bg-white flex items-center justify-between gap-2 text-xs"
+            >
+              <div class="min-w-0">
+                <div class="font-bold text-blue-700 flex items-center gap-1.5">
+                  <span>v{{ v.versionNo }} · {{ v.versionTag || '快照' }}</span>
+                  <el-tag v-if="v.id === doc.currentVersionId" size="small" type="primary" effect="light">当前</el-tag>
+                </div>
+                <div class="text-slate-500 mt-0.5 truncate">{{ v.changeSummary || '自动/手动保存版本' }}</div>
+                <div class="text-[10px] text-slate-400 font-mono mt-0.5">{{ v.createdAt }}</div>
+              </div>
+              <div class="flex gap-1.5 shrink-0">
+                <el-button
+                  size="small"
+                  @click="
+                    modalPreviewContent = parseResumeJsonSafe(v.contentJson);
+                    modalTitle = `${doc.title} (v${v.versionNo})`;
+                    modalTemplateCode = v.templateCode || doc.templateCode;
+                    modalThemeColor = v.themeColor || doc.themeColor;
+                    previewTargetResumeId = null;
+                    previewModalVisible = true;
+                  "
+                >
+                  预览
+                </el-button>
+                <el-button
+                  v-if="v.id !== doc.currentVersionId"
+                  size="small"
+                  type="primary"
+                  plain
+                  :icon="RefreshLeft"
+                  @click="rollbackVersion(v.id, v.versionNo)"
+                >
+                  回滚
+                </el-button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 右侧常驻区：AI 助手（分析 / 改写 / 上传文件 / 主动扫描用户提供目录） -->
+        <div class="lg:col-span-5 app-card p-3.5 flex flex-col gap-3 min-h-0 overflow-hidden">
+          <div class="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-100 shrink-0">
+            <div class="flex items-center gap-2 min-w-[112px] flex-1">
+              <div class="w-7 h-7 rounded-lg bg-blue-600 text-white flex items-center justify-center shrink-0">
+                <ChatDotRound class="w-4 h-4" />
+              </div>
+              <div class="min-w-0">
+                <div class="text-sm font-bold whitespace-nowrap text-slate-900">AI 简历助手</div>
+                <div class="hidden xl:block text-[11px] text-slate-500 truncate">
+                  支持分析简历、改写润色、上传文件及主动扫描本机目录
+                </div>
+              </div>
+            </div>
+
+            <div class="flex items-center gap-1 shrink-0">
+              <el-button size="small" plain :icon="Search" :disabled="chatSending" @click="quickAnalyzeResume">
+                分析简历
+              </el-button>
+              <el-button size="small" type="primary" plain :icon="MagicStick" :disabled="chatSending" @click="quickRewriteResume">
+                改写简历
+              </el-button>
+            </div>
+          </div>
+
+          <!-- 可挂载上下文状态提示（表单关联目录 + 对话新增目录） -->
+          <div
+            v-if="effectiveAssistantDirs.length"
+            class="px-2.5 py-1.5 rounded-lg bg-blue-50/70 border border-blue-100 text-[11px] text-blue-800 flex items-center gap-1.5 shrink-0"
+          >
+            <Cpu class="w-3.5 h-3.5 text-blue-600 shrink-0" />
+            <span class="truncate">
+              AI 可主动只读扫描 {{ effectiveAssistantDirs.length }} 个本机目录：{{
+                effectiveAssistantDirs.map(basenameOfPath).join('、')
+              }}
+            </span>
+          </div>
+
+          <!-- 对话历史流 -->
+          <div ref="chatScrollRef" class="flex-1 min-h-0 overflow-y-auto space-y-2.5 pr-1">
             <div
               v-for="(m, idx) in chatMessages"
               :key="idx"
@@ -702,545 +2006,387 @@ onBeforeUnmount(() => {
                 class="max-w-[92%] rounded-2xl px-3.5 py-2.5 text-xs leading-relaxed"
                 :class="
                   m.role === 'user'
-                    ? 'bg-blue-600 text-white shadow-xs'
-                    : 'bg-slate-50 border border-slate-200/80 text-slate-800 md-body'
+                    ? 'bg-blue-600 text-white rounded-br-md shadow-sm'
+                    : 'bg-slate-50 border border-slate-200/80 text-slate-800 rounded-bl-md'
                 "
               >
+                <div v-if="m.attachments?.length || m.projectDirs?.length" class="flex flex-wrap gap-1 mb-1.5">
+                  <span
+                    v-for="fname in m.attachments"
+                    :key="fname"
+                    class="px-1.5 py-0.5 rounded text-[10px]"
+                    :class="m.role === 'user' ? 'bg-blue-500/80 text-white' : 'bg-white border border-slate-200 text-slate-600'"
+                  >
+                    📎 {{ fname }}
+                  </span>
+                  <span
+                    v-for="dpath in m.projectDirs"
+                    :key="dpath"
+                    class="px-1.5 py-0.5 rounded text-[10px] font-mono"
+                    :class="m.role === 'user' ? 'bg-sky-500/70 text-white' : 'bg-white border border-slate-200 text-slate-600'"
+                  >
+                    📁 {{ basenameOfPath(dpath) }}
+                  </span>
+                </div>
+
+                <ToolActivityTimeline
+                  v-if="m.role === 'assistant' && m.activities?.length"
+                  :activities="m.activities"
+                  :running="false"
+                  class="mb-2"
+                />
+
                 <div v-if="m.role === 'user'" class="whitespace-pre-wrap">{{ m.content }}</div>
-                <div v-else v-html="renderMd(m.content)" />
-              </div>
+                <div v-else class="md-body text-xs" v-html="renderMd(m.content)" />
 
-              <!-- 一键应用 AI 生成的简历 JSON -->
-              <div v-if="m.updatedResumeJson" class="mt-1.5 flex items-center gap-2">
-                <el-button
-                  size="small"
-                  :type="m.applied ? 'success' : 'primary'"
-                  :plain="m.applied"
-                  :icon="Check"
-                  @click="applyChatResumeUpdate(m)"
+                <div v-if="m.cancelled" class="mt-1.5 text-[10px] text-amber-600">（本次回复已手动停止）</div>
+
+                <div
+                  v-if="m.updatedResumeJson"
+                  class="mt-2.5 pt-2 border-t border-slate-200/80 flex items-center justify-between gap-2"
                 >
-                  {{ m.applied ? '已同步到右侧预览（可再次应用）' : '一键应用到简历预览' }}
-                </el-button>
+                  <span class="text-[11px] font-medium" :class="m.autoApplied ? 'text-emerald-700' : 'text-blue-700'">
+                    {{ m.autoApplied ? '已自动解析填充到左侧表单' : '✨ 已生成更新后的表单方案' }}
+                  </span>
+                  <el-button
+                    size="small"
+                    :type="m.applied ? 'success' : 'primary'"
+                    :plain="Boolean(m.applied)"
+                    :icon="Check"
+                    @click="applyChatResumeUpdate(m, false)"
+                  >
+                    {{ m.applied ? '再次应用到表单' : '一键应用到表单' }}
+                  </el-button>
+                </div>
               </div>
             </div>
 
-            <!-- 实时流式响应区 -->
-            <div v-if="chatSending" class="flex items-start">
-              <div class="max-w-[92%] rounded-2xl px-3.5 py-2.5 text-xs leading-relaxed bg-blue-50/70 border border-blue-200 text-slate-800 space-y-2">
-                <div v-if="!chatStreaming" class="flex items-center gap-2 text-blue-700 py-0.5">
+            <!-- 正在生成 / 主动扫描代码状态（主流折叠时间线 + 清爽流式气泡） -->
+            <div v-if="chatSending" class="flex flex-col items-start">
+              <div class="max-w-[92%] min-w-[200px] rounded-2xl rounded-bl-md px-3.5 py-2.5 text-xs bg-white border border-slate-200/90 shadow-2xs text-slate-800 space-y-2.5">
+                <ToolActivityTimeline
+                  v-if="chatActivities.length > 0"
+                  :activities="chatActivities"
+                  :running="true"
+                />
+
+                <div
+                  v-if="!streamingView.text && chatActivities.length === 0"
+                  class="flex items-center gap-2 text-slate-500 py-0.5"
+                >
                   <span class="typing-dots"><span /><span /><span /></span>
-                  <span>正在结合上下文流式生成中...</span>
+                  <span>正在思考...</span>
                 </div>
-                <template v-else>
-                  <div v-if="streamingView.text" class="md-body" v-html="renderMd(streamingView.text)" />
-                  <div
-                    v-if="streamingView.generatingJson"
-                    class="flex items-center gap-2 text-[11px] font-medium text-blue-700 bg-white/80 border border-blue-200 rounded-lg px-2.5 py-1.5"
-                  >
-                    <span class="typing-dots"><span /><span /><span /></span>
-                    <span>正在同步生成结构化简历 JSON 方案...</span>
-                  </div>
-                </template>
+
+                <div v-if="streamingView.text" class="md-body text-xs" v-html="renderMd(streamingView.text)" />
+
+                <div
+                  v-if="streamingView.generatingJson"
+                  class="inline-flex items-center gap-2 px-2.5 py-1.5 rounded-lg bg-blue-50 border border-blue-200/80 text-blue-700 text-[11px] font-medium"
+                >
+                  <span class="w-2 h-2 rounded-full bg-blue-500 animate-pulse" />
+                  <span>正在整理结构化简历方案，马上即可一键应用...</span>
+                </div>
               </div>
             </div>
           </div>
 
-          <!-- 快捷指令条 -->
-          <div class="flex flex-wrap gap-1.5 pt-2 pb-2 border-t border-slate-100 shrink-0">
-            <button
-              type="button"
-              class="px-2.5 py-1 rounded-lg bg-slate-50 hover:bg-blue-50 border border-slate-200/80 text-[11px] text-slate-600 hover:text-blue-700 cursor-pointer transition"
-              @click="sendResumeChat('帮我按 STAR 法则润色所有工作经历和项目经历，强化量化指标')"
-            >
-              STAR 量化润色
-            </button>
-            <button
-              type="button"
-              class="px-2.5 py-1 rounded-lg bg-slate-50 hover:bg-blue-50 border border-slate-200/80 text-[11px] text-slate-600 hover:text-blue-700 cursor-pointer transition"
-              @click="sendResumeChat('帮我重写个人简介，更简洁有力，突出核心架构能力')"
-            >
-              精简个人简介
-            </button>
-            <button
-              v-if="scannedProject"
-              type="button"
-              class="px-2.5 py-1 rounded-lg bg-blue-50 hover:bg-blue-100 border border-blue-200 text-[11px] text-blue-700 font-medium cursor-pointer transition"
-              @click="sendProjectToChat"
-            >
-              全项目源码提炼写入简历
-            </button>
-          </div>
-
-          <!-- 对话输入框 -->
-          <div class="flex gap-2 shrink-0">
-            <el-input
-              v-model="chatInput"
-              type="textarea"
-              :rows="2"
-              resize="none"
-              placeholder="告诉 AI 怎么改简历，例如：结合刚扫描项目的后端核心模块与数据库检索，提炼项目经历..."
-              @keydown.enter.exact.prevent="sendResumeChat()"
-            />
-            <el-button
-              type="primary"
-              class="!h-auto !px-3.5"
-              :icon="Promotion"
-              :loading="chatSending"
-              @click="sendResumeChat()"
-            >
-              发送
-            </el-button>
-          </div>
-        </div>
-
-        <!-- Tab 2: 全项目代码级扫描 -->
-        <div v-else-if="activeTab === 'scan'" class="flex-1 min-h-0 overflow-y-auto space-y-3.5 pr-1">
-          <div class="rounded-xl bg-gradient-to-br from-blue-50/80 to-sky-50/50 border border-blue-100 p-3.5 space-y-2">
-            <div class="text-xs font-bold text-slate-900">全项目代码级深度扫描</div>
-            <p class="text-[11px] text-slate-600 leading-relaxed">
-              深入遍历仓库各层级源码模块（自动跳过 node_modules / target / .git 与密钥文件），提取模块划分、接口/命令、数据表结构、核心源码片段与 Git 工程脉络，避免只读 README 的片面总结。
-            </p>
-            <div class="flex flex-wrap items-center gap-2 pt-0.5">
-              <el-button
-                type="primary"
-                size="small"
-                :icon="FolderOpened"
-                :loading="scanningProject"
-                @click="handleScanLocalProject"
-              >
-                {{ scannedProject ? '重新选择项目目录' : '选择本机项目目录' }}
-              </el-button>
-              <el-button
-                v-if="scannedProject"
-                size="small"
-                type="primary"
-                plain
-                :icon="Cpu"
-                :loading="analyzingProject"
-                @click="runProjectArchitectureAnalysis"
-              >
-                {{ analyzingProject ? 'AI 架构提炼中...' : 'AI 深度架构白皮书' }}
-              </el-button>
-            </div>
-          </div>
-
-          <div v-if="scannedProject" class="space-y-3 text-xs">
-            <!-- 工程规模 4 宫格 -->
-            <div class="grid grid-cols-4 gap-2">
-              <div class="p-2.5 rounded-xl bg-slate-50 border border-slate-200/70">
-                <div class="text-[10px] text-slate-500">文件数</div>
-                <div class="text-sm font-bold text-slate-900 font-mono tabular-nums mt-0.5">
-                  {{ scannedProject.fileCount.toLocaleString() }}
-                </div>
-              </div>
-              <div class="p-2.5 rounded-xl bg-slate-50 border border-slate-200/70">
-                <div class="text-[10px] text-slate-500">源码行数</div>
-                <div class="text-sm font-bold text-blue-700 font-mono tabular-nums mt-0.5">
-                  {{ scannedProject.totalLines.toLocaleString() }}
-                </div>
-              </div>
-              <div class="p-2.5 rounded-xl bg-slate-50 border border-slate-200/70">
-                <div class="text-[10px] text-slate-500">功能模块</div>
-                <div class="text-sm font-bold text-slate-900 font-mono tabular-nums mt-0.5">
-                  {{ scannedProject.modules.length }}
-                </div>
-              </div>
-              <div class="p-2.5 rounded-xl bg-slate-50 border border-slate-200/70">
-                <div class="text-[10px] text-slate-500">接口/表</div>
-                <div class="text-sm font-bold text-slate-900 font-mono tabular-nums mt-0.5">
-                  {{ scannedProject.apiEndpoints.length + scannedProject.dataModels.length }}
-                </div>
-              </div>
-            </div>
-
-            <!-- 主概要与快捷操作 -->
-            <div class="p-3.5 rounded-xl border border-slate-200/80 bg-white space-y-2.5">
-              <div class="flex items-center justify-between gap-2">
-                <div class="font-bold text-slate-900 text-sm truncate">{{ scannedProject.projectName }}</div>
-                <span class="text-[10px] font-mono text-slate-500 truncate max-w-[160px]" :title="scannedProject.rootPath">
-                  {{ scannedProject.rootPath }}
-                </span>
-              </div>
-
-              <div v-if="scannedProject.techStack.length" class="space-y-1">
-                <div class="text-[11px] text-slate-500 font-medium">全栈技术栈识别</div>
-                <div class="flex flex-wrap gap-1.5">
-                  <span
-                    v-for="tech in scannedProject.techStack"
-                    :key="tech"
-                    class="px-2 py-0.5 rounded-md bg-blue-50 border border-blue-100 text-[11px] text-blue-700 font-medium"
-                  >
-                    {{ tech }}
-                  </span>
-                </div>
-              </div>
-
-              <div v-if="scannedProject.languages.length" class="space-y-1">
-                <div class="text-[11px] text-slate-500 font-medium">语言与代码量</div>
-                <div class="flex flex-wrap gap-1.5">
-                  <span
-                    v-for="l in scannedProject.languages"
-                    :key="l.language"
-                    class="px-2 py-0.5 rounded-md bg-slate-50 border border-slate-200/80 text-[11px] text-slate-600 font-mono tabular-nums"
-                  >
-                    {{ l.language }} · {{ l.count }}文件 / {{ l.lines.toLocaleString() }}行
-                  </span>
-                </div>
-              </div>
-
-              <div class="flex flex-wrap gap-2 pt-2 border-t border-slate-100">
-                <el-button size="small" type="primary" :icon="ChatDotRound" @click="sendProjectToChat">
-                  带入 AI 对话写入简历
-                </el-button>
-                <el-button size="small" :icon="DocumentAdd" @click="generateResumeFromScannedProject">
-                  基于全项目新建简历
-                </el-button>
-              </div>
-            </div>
-
-            <!-- AI 深度架构白皮书（流式结果） -->
+          <!-- 底部 ChatGPT 风格一体化输入框 -->
+          <div class="pt-1.5 shrink-0">
             <div
-              v-if="analyzingProject || projectAnalysisStream || projectArchitectureReport"
-              class="p-3.5 rounded-xl border border-blue-200 bg-blue-50/40 space-y-2"
+              class="rounded-2xl border border-slate-200/90 bg-slate-50/60 shadow-sm focus-within:bg-white focus-within:border-blue-400 focus-within:ring-2 focus-within:ring-blue-100/80 transition-all px-3 pt-2.5 pb-2"
             >
-              <div class="flex items-center justify-between">
-                <span class="text-xs font-bold text-blue-800">AI 项目技术架构白皮书</span>
-                <span v-if="analyzingProject" class="typing-dots"><span /><span /><span /></span>
-              </div>
-              <div
-                class="md-body text-xs text-slate-700 leading-relaxed max-h-64 overflow-y-auto pr-1"
-                v-html="renderMd(projectArchitectureReport || projectAnalysisStream)"
-              />
-            </div>
-
-            <!-- 模块架构拆解 -->
-            <div v-if="scannedProject.modules.length" class="p-3.5 rounded-xl border border-slate-200/80 bg-white space-y-2">
-              <div class="text-[11px] font-bold text-slate-700">模块架构拆解（{{ scannedProject.modules.length }}）</div>
-              <div class="space-y-1.5 max-h-44 overflow-y-auto pr-1">
-                <div
-                  v-for="m in scannedProject.modules"
-                  :key="m.path"
-                  class="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-slate-50 border border-slate-100"
+              <!-- 已挂载文件与项目目录芯片 -->
+              <div v-if="chatAttachments.length || chatCustomDirs.length" class="flex flex-wrap gap-1.5 mb-2">
+                <span
+                  v-for="(att, idx) in chatAttachments"
+                  :key="'att-' + idx"
+                  class="inline-flex items-center gap-1 pl-2 pr-1 py-0.5 rounded-full text-[11px] bg-white border border-slate-200 text-slate-700 shadow-2xs max-w-[200px]"
                 >
-                  <div class="min-w-0">
-                    <div class="font-mono text-[11px] font-semibold text-slate-800 truncate">{{ m.path }}</div>
-                    <div class="text-[10px] text-slate-500 truncate">{{ m.role }}</div>
-                  </div>
-                  <div class="text-[10px] font-mono text-slate-600 shrink-0 tabular-nums">
-                    {{ m.fileCount }}文件 · {{ m.lineCount.toLocaleString() }}行
-                  </div>
-                </div>
-              </div>
-            </div>
-
-            <!-- 核心源码采样文件勾选 -->
-            <div v-if="scannedProject.coreFiles.length" class="p-3.5 rounded-xl border border-slate-200/80 bg-white space-y-2">
-              <div class="flex items-center justify-between">
-                <span class="text-[11px] font-bold text-slate-700">
-                  已采样核心源码（{{ selectedCorePaths.length }} / {{ scannedProject.coreFiles.length }}）
+                  <span class="truncate">📎 {{ att.name }}</span>
+                  <button
+                    type="button"
+                    class="w-4 h-4 rounded-full hover:bg-slate-100 flex items-center justify-center text-slate-400 hover:text-slate-700 cursor-pointer shrink-0"
+                    title="移除附件"
+                    @click="removeChatAttachment(idx)"
+                  >
+                    <Close class="w-2.5 h-2.5" />
+                  </button>
                 </span>
-                <button
-                  type="button"
-                  class="text-[11px] text-blue-600 hover:text-blue-700 cursor-pointer"
-                  @click="
-                    selectedCorePaths =
-                      selectedCorePaths.length === scannedProject.coreFiles.length
-                        ? []
-                        : scannedProject.coreFiles.map((f) => f.relativePath)
-                  "
+                <span
+                  v-for="(dir, idx) in chatCustomDirs"
+                  :key="'dir-' + idx"
+                  class="inline-flex items-center gap-1 pl-2 pr-1 py-0.5 rounded-full text-[11px] bg-blue-50 border border-blue-200/80 text-blue-700 max-w-[200px]"
+                  :title="dir"
                 >
-                  {{ selectedCorePaths.length === scannedProject.coreFiles.length ? '全不选' : '全选' }}
-                </button>
+                  <span class="truncate font-mono">📁 {{ basenameOfPath(dir) }}</span>
+                  <button
+                    type="button"
+                    class="w-4 h-4 rounded-full hover:bg-blue-100 flex items-center justify-center text-blue-400 hover:text-blue-700 cursor-pointer shrink-0"
+                    title="移除目录"
+                    @click="removeChatCustomDir(idx)"
+                  >
+                    <Close class="w-2.5 h-2.5" />
+                  </button>
+                </span>
               </div>
-              <el-checkbox-group v-model="selectedCorePaths" class="flex flex-col gap-1.5 max-h-56 overflow-y-auto pr-1">
-                <div
-                  v-for="f in scannedProject.coreFiles"
-                  :key="f.relativePath"
-                  class="flex items-center justify-between gap-2 px-2 py-1 rounded-lg hover:bg-slate-50 border border-transparent hover:border-slate-200/70"
-                >
-                  <el-checkbox :value="f.relativePath" class="!mr-0 min-w-0 flex-1">
-                    <span class="font-mono text-[11px] text-slate-700 truncate block max-w-[240px]" :title="f.relativePath">
-                      {{ f.relativePath }}
-                    </span>
-                  </el-checkbox>
-                  <div class="flex items-center gap-1.5 shrink-0">
-                    <span class="px-1.5 py-0.5 rounded bg-blue-50 text-blue-700 text-[10px]">
-                      {{ fileCategoryLabel(f.category) }}
-                    </span>
-                    <span class="text-[10px] font-mono text-slate-500 tabular-nums">{{ f.lineCount }}行</span>
-                  </div>
-                </div>
-              </el-checkbox-group>
-            </div>
 
-            <!-- 接口与数据表 -->
-            <details
-              v-if="scannedProject.apiEndpoints.length || scannedProject.dataModels.length"
-              class="p-3.5 rounded-xl border border-slate-200/80 bg-white"
-            >
-              <summary class="text-[11px] font-bold text-slate-700 cursor-pointer">
-                接口/命令（{{ scannedProject.apiEndpoints.length }}）与数据模型（{{ scannedProject.dataModels.length }}）
-              </summary>
-              <div class="mt-2 space-y-2 max-h-44 overflow-y-auto font-mono text-[10px] text-slate-600">
-                <div v-for="(ep, idx) in scannedProject.apiEndpoints" :key="'ep' + idx" class="truncate">• {{ ep }}</div>
-                <div v-for="(dm, idx) in scannedProject.dataModels" :key="'dm' + idx" class="truncate text-blue-700">◆ {{ dm }}</div>
-              </div>
-            </details>
-
-            <details v-if="scannedProject.gitCommits.length" class="p-3.5 rounded-xl border border-slate-200/80 bg-white">
-              <summary class="text-[11px] font-bold text-slate-700 cursor-pointer">
-                最近 Git 提交记录（{{ scannedProject.gitCommits.length }}）
-              </summary>
-              <div class="mt-2 space-y-1 max-h-36 overflow-y-auto font-mono text-[11px] text-slate-600">
-                <div v-for="(c, idx) in scannedProject.gitCommits" :key="idx" class="truncate">
-                  {{ c }}
-                </div>
-              </div>
-            </details>
-
-            <details v-if="scannedProject.directoryTree" class="p-3.5 rounded-xl border border-slate-200/80 bg-white">
-              <summary class="text-[11px] font-bold text-slate-700 cursor-pointer">深层目录结构树</summary>
-              <pre class="mt-2 text-[11px] font-mono text-slate-600 bg-slate-50 p-2.5 rounded-lg max-h-48 overflow-auto whitespace-pre">{{ scannedProject.directoryTree }}</pre>
-            </details>
-          </div>
-        </div>
-
-        <!-- Tab 3: 结构化表单编辑 -->
-        <div v-else-if="activeTab === 'edit'" class="flex-1 min-h-0 overflow-y-auto space-y-4 pr-1 text-xs">
-          <div class="grid grid-cols-2 gap-2.5">
-            <div class="space-y-1">
-              <label class="text-[11px] text-slate-500">简历标题</label>
-              <el-input v-model="doc.title" size="small" />
-            </div>
-            <div class="space-y-1">
-              <label class="text-[11px] text-slate-500">目标岗位</label>
-              <el-input v-model="doc.targetRole" size="small" />
-            </div>
-          </div>
-
-          <div class="space-y-2">
-            <div class="font-bold text-slate-800">基本信息</div>
-            <div class="grid grid-cols-2 gap-2">
-              <div class="space-y-1">
-                <label class="text-[11px] text-slate-500">姓名</label>
-                <el-input v-model="content.basicInfo.name" size="small" />
-              </div>
-              <div class="space-y-1">
-                <label class="text-[11px] text-slate-500">求职头衔</label>
-                <el-input v-model="content.basicInfo.title" size="small" />
-              </div>
-              <div class="space-y-1">
-                <label class="text-[11px] text-slate-500">工作年限</label>
-                <el-input v-model="content.basicInfo.yearsOfExp" size="small" />
-              </div>
-              <div class="space-y-1">
-                <label class="text-[11px] text-slate-500">所在城市</label>
-                <el-input v-model="content.basicInfo.location" size="small" />
-              </div>
-              <div class="space-y-1">
-                <label class="text-[11px] text-slate-500">联系电话</label>
-                <el-input v-model="content.basicInfo.phone" size="small" />
-              </div>
-              <div class="space-y-1">
-                <label class="text-[11px] text-slate-500">电子邮箱</label>
-                <el-input v-model="content.basicInfo.email" size="small" />
-              </div>
-            </div>
-          </div>
-
-          <div class="space-y-1.5">
-            <div class="font-bold text-slate-800">个人简介</div>
-            <el-input v-model="content.summary" type="textarea" :rows="3" size="small" />
-          </div>
-
-          <div class="space-y-2">
-            <div class="flex items-center justify-between">
-              <span class="font-bold text-slate-800">工作经历</span>
-              <el-button size="small" type="primary" text :icon="Plus" @click="content.workExperiences.push({ company: '', role: '', period: '', highlights: [''] })">
-                添加
-              </el-button>
-            </div>
-            <div v-for="(w, wi) in content.workExperiences" :key="wi" class="p-3 rounded-xl bg-slate-50/90 border border-slate-200/80 space-y-2">
-              <div class="grid grid-cols-3 gap-1.5">
-                <el-input v-model="w.company" placeholder="公司" size="small" />
-                <el-input v-model="w.role" placeholder="职位" size="small" />
-                <el-input v-model="w.period" placeholder="时间段" size="small" />
-              </div>
-              <el-input
-                v-for="(_, hi) in w.highlights"
-                :key="hi"
-                v-model="w.highlights[hi]"
-                type="textarea"
-                :rows="2"
-                size="small"
+              <!-- 自适应高度文本输入域 -->
+              <textarea
+                ref="chatTextareaRef"
+                v-model="chatInput"
+                rows="1"
+                class="w-full min-h-[40px] max-h-[160px] overflow-y-auto resize-none border-0 outline-none bg-transparent text-xs leading-6 text-slate-800 placeholder:text-slate-400 disabled:opacity-60"
+                placeholder="给 AI 简历助手发消息，或粘贴本机项目目录路径..."
+                :disabled="chatSending"
+                @input="autoResizeChatInput"
+                @keydown="handleChatKeydown"
               />
-              <div class="flex items-center justify-between">
-                <el-button size="small" type="primary" text @click="w.highlights.push('')">+ 添加亮点</el-button>
-                <el-button size="small" type="danger" text @click="content.workExperiences.splice(wi, 1)">删除此段</el-button>
-              </div>
-            </div>
-          </div>
 
-          <div class="space-y-2">
-            <div class="flex items-center justify-between">
-              <span class="font-bold text-slate-800">项目经历</span>
-              <el-button size="small" type="primary" text :icon="Plus" @click="content.projectExperiences.push({ name: '', role: '', period: '', techStack: '', description: '', highlights: [''] })">
-                添加
-              </el-button>
-            </div>
-            <div v-for="(p, pi) in content.projectExperiences" :key="pi" class="p-3 rounded-xl bg-slate-50/90 border border-slate-200/80 space-y-2">
-              <div class="grid grid-cols-3 gap-1.5">
-                <el-input v-model="p.name" placeholder="项目名" size="small" />
-                <el-input v-model="p.role" placeholder="角色" size="small" />
-                <el-input v-model="p.period" placeholder="时间段" size="small" />
-              </div>
-              <el-input v-model="p.techStack" placeholder="技术栈" size="small" />
-              <el-input v-model="p.description" placeholder="项目背景" size="small" />
-              <el-input
-                v-for="(_, hi) in p.highlights"
-                :key="hi"
-                v-model="p.highlights[hi]"
-                type="textarea"
-                :rows="2"
-                size="small"
-              />
-              <div class="flex items-center justify-between">
-                <el-button size="small" type="primary" text @click="p.highlights.push('')">+ 添加亮点</el-button>
-                <el-button size="small" type="danger" text @click="content.projectExperiences.splice(pi, 1)">删除此项</el-button>
-              </div>
-            </div>
-          </div>
-        </div>
+              <!-- 底部一体化操作栏 -->
+              <div class="flex items-center justify-between gap-2 pt-1.5 mt-1 border-t border-slate-100/80">
+                <div class="flex items-center gap-1 min-w-0">
+                  <ModelSwitcher :disabled="chatSending" placement="top-start" compact />
+                  <el-tooltip content="上传参考文件（旧简历 / JD / 文档）" placement="top">
+                    <button
+                      type="button"
+                      class="w-8 h-8 rounded-full flex items-center justify-center text-slate-500 hover:text-blue-600 hover:bg-blue-50 transition cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                      :disabled="chatSending"
+                      @click="pickFilesForChat"
+                    >
+                      <Paperclip class="w-4 h-4" />
+                    </button>
+                  </el-tooltip>
+                  <el-tooltip content="挂载本机项目目录供 AI 扫描" placement="top">
+                    <button
+                      type="button"
+                      class="w-8 h-8 rounded-full flex items-center justify-center text-slate-500 hover:text-blue-600 hover:bg-blue-50 transition cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                      :disabled="chatSending"
+                      @click="pickDirectoryForChat"
+                    >
+                      <FolderOpened class="w-4 h-4" />
+                    </button>
+                  </el-tooltip>
+                  <el-tooltip
+                    v-if="!chatSending && chatMessages.some((m) => m.role === 'user')"
+                    content="重试上一轮"
+                    placement="top"
+                  >
+                    <button
+                      type="button"
+                      class="w-8 h-8 rounded-full flex items-center justify-center text-slate-500 hover:text-blue-600 hover:bg-blue-50 transition cursor-pointer"
+                      @click="retryLastResumeChat"
+                    >
+                      <RefreshLeft class="w-4 h-4" />
+                    </button>
+                  </el-tooltip>
+                </div>
 
-        <!-- Tab 4: AI 诊断 -->
-        <div v-else-if="activeTab === 'optimize'" class="flex-1 min-h-0 overflow-y-auto space-y-3 pr-1">
-          <el-input v-model="doc.targetRole" placeholder="目标岗位" />
-          <el-input
-            v-model="doc.targetJd"
-            type="textarea"
-            :rows="4"
-            placeholder="粘贴目标岗位 JD，AI 将精准检测 ATS 缺失关键词并给出 STAR 改写建议..."
-          />
-          <el-button type="primary" class="w-full" :icon="MagicStick" :loading="optimizing" @click="runAiOptimize">
-            开始 AI 简历诊断与优化
-          </el-button>
-
-          <div v-if="optResult" class="space-y-3 pt-2">
-            <el-alert
-              :title="`JD 匹配度：${optResult.diagnosisScore} 分`"
-              :description="optResult.summaryComment"
-              type="info"
-              show-icon
-              :closable="false"
-            />
-            <div v-if="optResult.missingKeywords?.length" class="flex flex-wrap gap-1.5">
-              <el-tag v-for="kw in optResult.missingKeywords" :key="kw" type="warning" size="small">{{ kw }}</el-tag>
-            </div>
-            <div v-for="s in optResult.suggestions" :key="s.id" class="p-3 rounded-xl border border-slate-200/80 bg-slate-50/70 space-y-1.5 text-xs">
-              <div class="font-bold text-slate-900">
-                {{ s.label }}
-                <el-tag size="small" class="ml-1">{{ s.section }}</el-tag>
+                <div class="flex items-center gap-2">
+                  <span class="hidden xl:inline text-[10px] text-slate-400 select-none">
+                    Enter 发送 · Shift+Enter 换行
+                  </span>
+                  <el-tooltip v-if="chatSending" content="停止生成" placement="top">
+                    <button
+                      type="button"
+                      class="w-8 h-8 rounded-full bg-slate-800 hover:bg-rose-600 text-white flex items-center justify-center transition shadow-sm cursor-pointer"
+                      @click="stopResumeChat"
+                    >
+                      <span class="w-2.5 h-2.5 rounded-[2px] bg-white" />
+                    </button>
+                  </el-tooltip>
+                  <el-tooltip v-else content="发送消息" placement="top">
+                    <button
+                      type="button"
+                      class="w-8 h-8 rounded-full flex items-center justify-center transition cursor-pointer"
+                      :class="
+                        canSendChat
+                          ? 'bg-blue-600 hover:bg-blue-700 text-white shadow-sm'
+                          : 'bg-slate-200/90 text-slate-400 cursor-not-allowed'
+                      "
+                      :disabled="!canSendChat"
+                      @click="() => sendResumeChat()"
+                    >
+                      <Top class="w-4 h-4" />
+                    </button>
+                  </el-tooltip>
+                </div>
               </div>
-              <div class="text-slate-500">{{ s.reason }}</div>
-              <div class="p-2 rounded-lg bg-rose-50 text-rose-800 line-through">{{ s.before }}</div>
-              <div class="p-2 rounded-lg bg-emerald-50 text-emerald-900 font-medium">{{ s.after }}</div>
-            </div>
-          </div>
-        </div>
-
-        <!-- Tab 5: 版本历史 -->
-        <div v-else class="flex-1 min-h-0 overflow-y-auto space-y-2.5 pr-1">
-          <div
-            v-for="v in activeVersions"
-            :key="v.id"
-            class="p-3 rounded-xl border border-slate-200/80 bg-white flex items-center justify-between gap-2 text-xs"
-          >
-            <div class="min-w-0">
-              <div class="font-bold text-blue-700 flex items-center gap-1.5">
-                <span>v{{ v.versionNo }} · {{ v.versionTag || '快照' }}</span>
-                <el-tag v-if="v.id === doc.currentVersionId" size="small" type="primary" effect="light">当前</el-tag>
-              </div>
-              <div class="text-slate-500 mt-0.5 truncate">{{ v.changeSummary }}</div>
-              <div class="text-[10px] text-slate-400 font-mono mt-0.5">{{ v.createdAt }}</div>
-            </div>
-            <div class="flex gap-1 shrink-0">
-              <el-button size="small" @click="content = JSON.parse(v.contentJson)">预览</el-button>
-              <el-button
-                v-if="v.id !== doc.currentVersionId"
-                size="small"
-                type="primary"
-                plain
-                :icon="RefreshLeft"
-                @click="rollbackVersion(v.id, v.versionNo)"
-              >
-                回滚
-              </el-button>
             </div>
           </div>
         </div>
       </div>
+    </template>
 
-      <!-- 右侧模板切换 + A4 实时画布 -->
-      <div class="lg:col-span-7 flex flex-col gap-3 min-h-0 overflow-hidden">
-        <div class="app-card p-3 space-y-2.5 shrink-0">
-          <div class="flex flex-wrap items-center justify-between gap-2">
-            <div class="flex items-center gap-1.5 flex-wrap">
+    <!-- ==================== 极简「新建简历」弹窗 ==================== -->
+    <el-dialog :model-value="!!highlightProject" title="写一条项目亮点" width="480px" @close="highlightProject = undefined">
+      <div class="space-y-3">
+        <p>围绕岗位要求，写清个人贡献。没有统计数据时，可写验收结果。</p>
+        <el-input v-model="challenge" placeholder="遇到了什么问题？" />
+        <el-input v-model="action" placeholder="你具体做了什么？" />
+        <el-input v-model="result" placeholder="效果如何验证？" />
+        <p v-if="challenge.trim() && action.trim() && result.trim()" class="p-3 bg-blue-50 rounded-lg break-words">{{ highlight }}</p>
+      </div>
+      <template #footer>
+        <el-button type="primary" :disabled="!challenge.trim() || !action.trim() || !result.trim()" @click="writeHighlight">写入项目亮点</el-button>
+      </template>
+    </el-dialog>
+
+    <el-dialog v-model="createDialogVisible" title="新建简历" width="480px" :close-on-click-modal="false">
+      <el-form label-position="top">
+        <el-form-item label="简历名称">
+          <el-input v-model="createForm.title" placeholder="例如：Java后端工程师-2026（留空使用默认名称）" />
+        </el-form-item>
+        <el-form-item label="目标岗位">
+          <el-input v-model="createForm.targetRole" placeholder="例如：高级后端开发工程师" />
+        </el-form-item>
+        <el-form-item label="上传已有简历（可选，支持 .txt / .md / .html / .docx / .pdf）">
+          <div
+            class="w-full rounded-xl border border-dashed p-3.5 flex items-center justify-between gap-2 transition"
+            :class="createForm.uploadedFileName ? 'bg-blue-50/70 border-blue-300' : 'bg-slate-50 border-slate-300'"
+          >
+            <div class="min-w-0 flex-1">
+              <div v-if="createForm.uploadedFileName" class="space-y-0.5">
+                <div class="text-xs font-semibold text-blue-800 truncate">📎 {{ createForm.uploadedFileName }}</div>
+                <div class="text-[11px] text-slate-500">
+                  已读取 {{ createForm.uploadedFileText.length }} 字符 · 创建后将自动交由右侧 AI 助手解析生成表单
+                </div>
+              </div>
+              <div v-else class="text-xs text-slate-500">
+                不上传文件将直接生成预设简历模板，可在左侧手动编辑
+              </div>
+            </div>
+            <div class="flex items-center gap-1.5 shrink-0">
               <el-button
-                v-for="t in templateOptions"
-                :key="t.code"
                 size="small"
-                :type="doc.templateCode === t.code ? 'primary' : 'default'"
-                @click="doc.templateCode = t.code"
+                :loading="parsingUploadInCreate"
+                :icon="Paperclip"
+                @click="pickResumeFileForCreate"
               >
-                {{ t.label }}
+                {{ createForm.uploadedFileName ? '重新选择' : '选择文件' }}
+              </el-button>
+              <el-button
+                v-if="createForm.uploadedFileName"
+                size="small"
+                type="danger"
+                text
+                @click="clearCreateUploadedFile"
+              >
+                清除
               </el-button>
             </div>
-            <div class="flex items-center gap-1.5">
+          </div>
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="createDialogVisible = false">取消</el-button>
+        <el-button type="primary" :loading="creatingResume" @click="confirmCreateResume">
+          {{ createForm.uploadedFileName ? '创建并交给 AI 解析填充' : '使用默认模板创建' }}
+        </el-button>
+      </template>
+    </el-dialog>
+
+    <!-- ==================== 全功能「预览简历」弹窗 ==================== -->
+    <el-dialog
+      v-model="previewModalVisible"
+      :title="`预览简历 · ${modalTitle}`"
+      width="920px"
+      top="4vh"
+    >
+      <div class="space-y-3">
+        <div class="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-slate-100">
+          <div class="flex items-center gap-1.5 flex-wrap">
+            <el-button
+              v-for="t in templateOptions"
+              :key="t.code"
+              size="small"
+              :type="modalTemplateCode === t.code ? 'primary' : 'default'"
+              @click="
+                modalTemplateCode = t.code;
+                applyModalStyleChange();
+              "
+            >
+              {{ t.label }}
+            </el-button>
+            <div class="flex items-center gap-1.5 ml-2">
               <button
                 v-for="c in colorPresets"
                 :key="c"
                 type="button"
                 :style="{ background: c }"
-                class="w-5 h-5 rounded-full cursor-pointer transition"
-                :class="doc.themeColor === c ? 'ring-2 ring-offset-2 ring-blue-600 scale-110' : ''"
-                @click="doc.themeColor = c"
+                class="w-4 h-4 rounded-full cursor-pointer transition"
+                :class="modalThemeColor === c ? 'ring-2 ring-offset-2 ring-blue-600 scale-110' : ''"
+                @click="
+                  modalThemeColor = c;
+                  applyModalStyleChange();
+                "
               />
             </div>
           </div>
 
-          <div class="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100">
-            <div class="flex items-center gap-1.5">
-              <el-button size="small" :type="previewScaleMode === 'fit' ? 'primary' : 'default'" plain @click="previewScaleMode = 'fit'">
-                自适应 ({{ Math.round(actualPreviewScale * 100) }}%)
-              </el-button>
-              <el-button size="small" :type="previewScaleMode === 0.72 ? 'primary' : 'default'" plain @click="previewScaleMode = 0.72">72%</el-button>
-              <el-button size="small" :type="previewScaleMode === 0.82 ? 'primary' : 'default'" plain @click="previewScaleMode = 0.82">82%</el-button>
-              <el-button size="small" :type="previewScaleMode === 0.95 ? 'primary' : 'default'" plain @click="previewScaleMode = 0.95">95%</el-button>
-            </div>
-            <div class="flex items-center gap-1.5">
-              <el-button size="small" type="primary" :icon="Printer" @click="printPdf">导出 PDF</el-button>
-              <el-button size="small" :icon="Download" @click="exportHtml">HTML</el-button>
-              <el-button size="small" :icon="Download" @click="exportMarkdown">Markdown</el-button>
-            </div>
+          <div class="flex items-center gap-1.5">
+            <el-button size="small" :type="previewScale === 0.72 ? 'primary' : 'default'" plain @click="previewScale = 0.72">72%</el-button>
+            <el-button size="small" :type="previewScale === 0.84 ? 'primary' : 'default'" plain @click="previewScale = 0.84">84%</el-button>
+            <el-button size="small" :type="previewScale === 0.96 ? 'primary' : 'default'" plain @click="previewScale = 0.96">96%</el-button>
+            <el-button
+              size="small"
+              type="primary"
+              :icon="Printer"
+              @click="
+                exportResumeFormat('pdf', {
+                  title: modalTitle,
+                  contentData: modalPreviewContent,
+                  templateCode: modalTemplateCode,
+                  themeColor: modalThemeColor,
+                })
+              "
+            >
+              导出 PDF
+            </el-button>
+            <el-button
+              size="small"
+              :icon="Download"
+              @click="
+                exportResumeFormat('html', {
+                  title: modalTitle,
+                  contentData: modalPreviewContent,
+                  templateCode: modalTemplateCode,
+                  themeColor: modalThemeColor,
+                })
+              "
+            >
+              HTML
+            </el-button>
+            <el-button
+              size="small"
+              :icon="Download"
+              @click="
+                exportResumeFormat('md', {
+                  title: modalTitle,
+                  contentData: modalPreviewContent,
+                  templateCode: modalTemplateCode,
+                  themeColor: modalThemeColor,
+                })
+              "
+            >
+              Markdown
+            </el-button>
           </div>
         </div>
 
-        <div
-          ref="previewCanvasRef"
-          class="canvas-dots rounded-2xl p-4 flex justify-center overflow-auto flex-1 min-h-0 border border-slate-200/80"
-        >
+        <div class="canvas-dots rounded-2xl p-4 flex justify-center overflow-auto max-h-[70vh] border border-slate-200/80">
           <div
             class="relative shrink-0"
             :style="{
-              width: `${Math.round(794 * actualPreviewScale)}px`,
-              height: `${Math.round(1123 * actualPreviewScale)}px`,
+              width: `${Math.round(794 * previewScale)}px`,
+              height: `${Math.round(1123 * previewScale)}px`,
             }"
           >
             <iframe
               ref="previewFrameRef"
-              :srcdoc="previewHtml"
+              :srcdoc="modalPreviewHtml"
               :style="{
-                transform: `scale(${actualPreviewScale})`,
+                transform: `scale(${previewScale})`,
                 transformOrigin: 'top left',
               }"
               class="w-[794px] h-[1123px] bg-white shadow-lg rounded-sm border border-slate-200"
@@ -1248,44 +2394,13 @@ onBeforeUnmount(() => {
           </div>
         </div>
       </div>
-    </div>
-
-    <el-dialog v-model="genDialogVisible" title="AI 从零生成 STAR 结构化简历" width="580px">
-      <el-form label-position="top">
-        <div class="grid grid-cols-2 gap-3">
-          <el-form-item label="简历标题">
-            <el-input v-model="genForm.title" placeholder="例如：Java架构师-2026" />
-          </el-form-item>
-          <el-form-item label="目标岗位 *">
-            <el-input v-model="genForm.targetRole" placeholder="高级 Java 后端工程师" />
-          </el-form-item>
-        </div>
-        <el-form-item label="目标 JD（可选）">
-          <el-input v-model="genForm.targetJd" type="textarea" :rows="3" />
-        </el-form-item>
-        <el-form-item label="个人经历草稿 / 全项目代码扫描摘要 *">
-          <el-input
-            v-model="genForm.rawBackground"
-            type="textarea"
-            :rows="6"
-            placeholder="写下你的工作年限、学校、核心项目与技术栈，或先在「项目扫描」中一键带入本地仓库..."
-          />
-        </el-form-item>
-        <div
-          v-if="generating"
-          class="rounded-xl bg-blue-50/70 border border-blue-100 px-3.5 py-2.5 flex items-center justify-between text-xs text-blue-700"
-        >
-          <span class="flex items-center gap-2">
-            <span class="typing-dots"><span /><span /><span /></span>
-            <span>AI 正在结合全项目工程信息生成结构化简历...</span>
-          </span>
-          <span class="font-mono tabular-nums">已接收 {{ genStreamingCount }} 字符</span>
-        </div>
-      </el-form>
-      <template #footer>
-        <el-button :disabled="generating" @click="genDialogVisible = false">取消</el-button>
-        <el-button type="primary" :loading="generating" @click="submitAiGenerate">立即生成</el-button>
-      </template>
     </el-dialog>
+
+    <!-- 隐藏打印专用 iframe（用于外侧简历卡片直接点导出 PDF） -->
+    <iframe
+      ref="hiddenPrintFrameRef"
+      :srcdoc="hiddenPrintHtml"
+      class="fixed -left-[9999px] top-0 w-[794px] h-[1123px] opacity-0 pointer-events-none"
+    />
   </div>
 </template>

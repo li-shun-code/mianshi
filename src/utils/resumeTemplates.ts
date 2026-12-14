@@ -16,6 +16,7 @@ export interface ResumeContent {
     role: string;
     period: string;
     techStack: string;
+    projectDir?: string;
     description: string;
     highlights: string[];
   }>;
@@ -125,6 +126,8 @@ export function renderResumeHtml(c: ResumeContent, templateCode: string, themeCo
       .tech{font-size:11.5px;color:#0369a1;margin-bottom:3px;font-weight:500}
       .desc{font-size:12px;color:#475569;margin-bottom:4px}
       ul{padding-left:16px} li{margin-bottom:3px}
+      @page{size:A4;margin:0}
+      @media print{body{-webkit-print-color-adjust:exact;print-color-adjust:exact}.item{break-inside:avoid}}
     </style></head><body><div class="page">
       <aside class="side">
         <h1>${esc(b.name)}</h1>
@@ -166,6 +169,8 @@ export function renderResumeHtml(c: ResumeContent, templateCode: string, themeCo
     .tech{font-size:11.5px;color:#0369a1;margin-bottom:3px;font-weight:500}
     .desc{font-size:12px;color:#475569;margin-bottom:4px}
     ul{padding-left:18px} li{margin-bottom:3px}
+    @page{size:A4;margin:10mm 12mm}
+    @media print{body{padding:0!important;-webkit-print-color-adjust:exact;print-color-adjust:exact}.item,.summary{break-inside:avoid}h2{break-after:avoid}}
   </style></head><body>
     <header class="header">
       <h1>${esc(b.name)}</h1>

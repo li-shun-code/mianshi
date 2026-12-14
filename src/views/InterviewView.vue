@@ -6,11 +6,13 @@ import {
   Headset,
   Mute,
   Promotion,
+  RefreshLeft,
   VideoPlay,
 } from '@element-plus/icons-vue';
 import { marked } from 'marked';
-import { tauriApi, type InterviewSessionDetail, type MessageView } from '../api/tauri';
+import { isStreamCancelled, tauriApi, type InterviewSessionDetail, type MessageView } from '../api/tauri';
 import type { UnlistenFn } from '@tauri-apps/api/event';
+import ModelSwitcher from '../components/ModelSwitcher.vue';
 
 const props = defineProps<{ sessionId: number }>();
 const emit = defineEmits<{ (e: 'finished'): void }>();
@@ -71,7 +73,11 @@ async function loadSession() {
     session.value = detail;
     messages.value = [...detail.messages];
     scrollToBottom();
-    if (messages.value.length === 1 && messages.value[0].role === 'ASSISTANT' && messages.value[0].content) {
+
+    // 秒进面试间后，若尚无开场白，在页面内异步流式生成
+    if (messages.value.length === 0 && detail.status === 'IN_PROGRESS') {
+      await streamOpening();
+    } else if (messages.value.length === 1 && messages.value[0].role === 'ASSISTANT' && messages.value[0].content) {
       speakText(messages.value[0].content);
     }
   } catch (e: unknown) {
@@ -79,10 +85,118 @@ async function loadSession() {
   }
 }
 
-async function send() {
-  const text = draft.value.trim();
+async function streamOpening() {
+  if (!session.value || sending.value) return;
+  sending.value = true;
+  const assistantId = Date.now();
+  const assistantIndex =
+    messages.value.push({
+      id: assistantId,
+      role: 'ASSISTANT',
+      stage: 'OPENING',
+      content: '',
+      citations: [],
+      createdAt: '',
+    }) - 1;
+  scrollToBottom();
+
+  try {
+    const opening = await tauriApi.generateInterviewOpening(props.sessionId);
+    const current = messages.value[assistantIndex];
+    const finalContent = (opening || current?.content || '').trim() || '你好，请先做个简短自我介绍并分享一个核心项目。';
+    messages.value[assistantIndex] = {
+      ...messages.value[assistantIndex],
+      content: finalContent,
+    };
+    speakText(finalContent);
+    scrollToBottom();
+  } catch (e: unknown) {
+    if (isStreamCancelled(e)) {
+      const partial = messages.value[assistantIndex]?.content.trim();
+      messages.value[assistantIndex] = {
+        ...messages.value[assistantIndex],
+        content: partial ? `${partial}\n\n*（已停止生成）*` : '（已停止开场白生成，可点击下方重试）',
+      };
+    } else {
+      messages.value[assistantIndex] = {
+        ...messages.value[assistantIndex],
+        content: `[调用失败] ${String(e)}`,
+      };
+      ElMessage.error(String(e));
+    }
+  } finally {
+    sending.value = false;
+  }
+}
+
+async function stopStream() {
+  await tauriApi.cancelAiStream(`interview:${props.sessionId}`);
+}
+
+async function retryLastReply() {
+  if (sending.value || !session.value || session.value.status === 'FINISHED') return;
+  sending.value = true;
+  const last = messages.value[messages.value.length - 1];
+  let assistantIndex: number;
+  if (last && last.role === 'ASSISTANT') {
+    assistantIndex = messages.value.length - 1;
+    messages.value[assistantIndex] = {
+      ...last,
+      content: '',
+      citations: [],
+    };
+  } else {
+    assistantIndex =
+      messages.value.push({
+        id: Date.now(),
+        role: 'ASSISTANT',
+        stage: session.value.currentStage,
+        content: '',
+        citations: [],
+        createdAt: '',
+      }) - 1;
+  }
+  scrollToBottom();
+
+  try {
+    const res = await tauriApi.retryLastInterviewReply(props.sessionId);
+    const current = messages.value[assistantIndex];
+    const finalContent = (res.reply || current?.content || '').trim() || '（未收到文本回复，请检查 AI 引擎配置后重试）';
+    messages.value[assistantIndex] = {
+      ...messages.value[assistantIndex],
+      stage: res.stage,
+      content: finalContent,
+      citations: res.citations || [],
+    };
+    session.value.currentStage = res.stage;
+    session.value.roundCount = res.roundCount;
+    speakText(finalContent);
+    scrollToBottom();
+  } catch (e: unknown) {
+    if (isStreamCancelled(e)) {
+      const partial = messages.value[assistantIndex]?.content.trim();
+      messages.value[assistantIndex] = {
+        ...messages.value[assistantIndex],
+        content: partial ? `${partial}\n\n*（已停止生成）*` : '（已停止生成，可点击重新生成）',
+      };
+    } else {
+      messages.value[assistantIndex] = {
+        ...messages.value[assistantIndex],
+        content: `[调用失败] ${String(e)}`,
+      };
+      ElMessage.error(String(e));
+    }
+  } finally {
+    sending.value = false;
+  }
+}
+
+async function send(presetText?: string) {
+  const text = (presetText ?? draft.value).trim();
   if (!text || sending.value || !session.value || session.value.status === 'FINISHED') return;
-  draft.value = '';
+  if (!presetText) {
+    draft.value = '';
+  }
   sending.value = true;
 
   messages.value.push({
@@ -123,15 +237,27 @@ async function send() {
     speakText(finalContent);
     scrollToBottom();
   } catch (e: unknown) {
-    messages.value[assistantIndex] = {
-      id: assistantId,
-      role: 'ASSISTANT',
-      stage: session.value.currentStage,
-      content: `[调用失败] ${String(e)}`,
-      citations: [],
-      createdAt: '',
-    };
-    ElMessage.error(String(e));
+    if (isStreamCancelled(e)) {
+      const partial = messages.value[assistantIndex]?.content.trim();
+      messages.value[assistantIndex] = {
+        id: assistantId,
+        role: 'ASSISTANT',
+        stage: session.value.currentStage,
+        content: partial ? `${partial}\n\n*（已停止生成）*` : '（已停止生成，可点击重试）',
+        citations: [],
+        createdAt: '',
+      };
+    } else {
+      messages.value[assistantIndex] = {
+        id: assistantId,
+        role: 'ASSISTANT',
+        stage: session.value.currentStage,
+        content: `[调用失败] ${String(e)}`,
+        citations: [],
+        createdAt: '',
+      };
+      ElMessage.error(String(e));
+    }
   } finally {
     sending.value = false;
   }
@@ -254,7 +380,7 @@ onUnmounted(() => {
     <!-- 对话消息流 -->
     <div ref="chatScrollRef" class="flex-1 overflow-y-auto px-6 py-5 space-y-4">
       <div
-        v-for="msg in messages"
+        v-for="(msg, mIdx) in messages"
         :key="msg.id"
         class="flex items-start gap-3"
         :class="msg.role === 'USER' ? 'flex-row-reverse' : 'flex-row'"
@@ -291,15 +417,26 @@ onUnmounted(() => {
                 {{ stageLabel(msg.stage) }}
               </span>
             </span>
-            <button
-              v-if="msg.role === 'ASSISTANT' && msg.content"
-              type="button"
-              class="inline-flex items-center gap-1 hover:text-blue-600 cursor-pointer"
-              @click="speakText(msg.content)"
-            >
-              <el-icon :size="12"><VideoPlay /></el-icon>
-              <span>重播</span>
-            </button>
+            <div class="flex items-center gap-2.5">
+              <button
+                v-if="msg.role === 'ASSISTANT' && mIdx === messages.length - 1 && !sending && session.status !== 'FINISHED'"
+                type="button"
+                class="inline-flex items-center gap-1 hover:text-blue-600 cursor-pointer"
+                @click="retryLastReply"
+              >
+                <el-icon :size="12"><RefreshLeft /></el-icon>
+                <span>重试</span>
+              </button>
+              <button
+                v-if="msg.role === 'ASSISTANT' && msg.content"
+                type="button"
+                class="inline-flex items-center gap-1 hover:text-blue-600 cursor-pointer"
+                @click="speakText(msg.content)"
+              >
+                <el-icon :size="12"><VideoPlay /></el-icon>
+                <span>重播</span>
+              </button>
+            </div>
           </div>
           <div v-if="msg.role === 'USER'" class="whitespace-pre-wrap leading-relaxed">{{ msg.content }}</div>
           <div v-else-if="!msg.content.trim()" class="flex items-center gap-2 text-xs text-blue-700 py-1">
@@ -326,26 +463,61 @@ onUnmounted(() => {
 
     <!-- 底部输入栏 -->
     <div class="p-4 bg-white border-t border-slate-200/80 shrink-0">
-      <div class="max-w-4xl mx-auto flex gap-3 items-end">
-        <el-input
-          v-model="draft"
-          type="textarea"
-          :rows="3"
-          :disabled="sending || session.status === 'FINISHED'"
-          placeholder="输入你的回答（Ctrl/Cmd + Enter 发送）..."
-          @keydown.ctrl.enter.prevent="send"
-          @keydown.meta.enter.prevent="send"
-        />
-        <el-button
-          type="primary"
-          size="large"
-          :icon="Promotion"
-          :loading="sending"
-          :disabled="!draft.trim()"
-          @click="send"
-        >
-          发送
-        </el-button>
+      <div class="max-w-4xl mx-auto space-y-2">
+        <div v-if="session.status !== 'FINISHED'" class="flex flex-wrap items-center justify-between gap-2">
+          <div class="flex flex-wrap gap-1.5">
+            <button
+              type="button"
+              :disabled="sending"
+              class="px-2.5 py-1 rounded-lg bg-slate-50 hover:bg-blue-50 border border-slate-200/80 text-[11px] text-slate-600 hover:text-blue-700 cursor-pointer disabled:opacity-50 transition"
+              @click="send('这道题我一时有点卡壳，请给我一点思考切入提示（先不直接揭晓答案）。')"
+            >
+              给点思路提示
+            </button>
+            <button
+              type="button"
+              :disabled="sending"
+              class="px-2.5 py-1 rounded-lg bg-slate-50 hover:bg-blue-50 border border-slate-200/80 text-[11px] text-slate-600 hover:text-blue-700 cursor-pointer disabled:opacity-50 transition"
+              @click="send('这道题我先跳过，请面试官换一个技术方向或场景继续考察。')"
+            >
+              跳过本题 / 换个方向
+            </button>
+          </div>
+          <div class="flex items-center gap-2">
+            <ModelSwitcher :disabled="sending" placement="top-end" />
+            <span class="text-[11px] text-slate-500">Ctrl/Cmd + Enter 发送</span>
+          </div>
+        </div>
+        <div class="flex gap-3 items-end">
+          <el-input
+            v-model="draft"
+            type="textarea"
+            :rows="3"
+            :disabled="sending || session.status === 'FINISHED'"
+            placeholder="输入你的回答（Ctrl/Cmd + Enter 发送）..."
+            @keydown.ctrl.enter.prevent="send()"
+            @keydown.meta.enter.prevent="send()"
+          />
+          <el-button
+            v-if="sending"
+            type="danger"
+            plain
+            size="large"
+            @click="stopStream"
+          >
+            停止生成
+          </el-button>
+          <el-button
+            v-else
+            type="primary"
+            size="large"
+            :icon="Promotion"
+            :disabled="!draft.trim() || session.status === 'FINISHED'"
+            @click="send()"
+          >
+            发送
+          </el-button>
+        </div>
       </div>
     </div>
   </div>
