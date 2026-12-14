@@ -1,0 +1,12 @@
+target/*
+!target/ai-interviewer-*.jar
+target/*.original
+data/
+.venv-tts/
+.git/
+.idea/
+*.iml
+.DS_Store
+.env
+src/main/resources/application-local.yml
+docs/

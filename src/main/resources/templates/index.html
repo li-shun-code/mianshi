@@ -1,0 +1,276 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="corporate" xmlns:th="http://www.thymeleaf.org">
+<head th:replace="~{fragments/layout :: head('面试大厅')}"></head>
+<body class="min-h-screen bg-mesh text-slate-900">
+<div th:replace="~{fragments/layout :: navbar}"></div>
+
+<main class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8"
+      x-data="hallApp()"
+      th:data-preset-resume="${presetResumeId}"
+      th:data-preset-version="${presetVersionId}"
+      x-init="init($el.dataset.presetResume, $el.dataset.presetVersion)">
+
+    <!-- Hero 欢迎横幅 -->
+    <div class="relative overflow-hidden rounded-3xl bg-gradient-to-br from-blue-700 via-blue-600 to-sky-500 text-white p-7 sm:p-9 mb-8 shadow-lg shadow-blue-600/15">
+        <div class="absolute -right-16 -top-16 w-72 h-72 rounded-full bg-blue-500/20 blur-3xl pointer-events-none"></div>
+        <div class="absolute right-24 -bottom-20 w-56 h-56 rounded-full bg-sky-400/15 blur-3xl pointer-events-none"></div>
+        <div class="relative flex flex-col md:flex-row md:items-center md:justify-between gap-6">
+            <div class="max-w-2xl">
+                <div class="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-white/10 border border-white/15 text-xs text-blue-200 mb-3">
+                    <span class="w-2 h-2 rounded-full bg-emerald-400 animate-pulse"></span>
+                    <span>引擎就绪 · 当前文本模型：<span class="font-mono text-white font-semibold" th:text="${llmModel}">agnes-3.0-flash</span></span>
+                </div>
+                <h1 class="text-2xl sm:text-3xl font-bold tracking-tight">开启一场真实、犀利的 AI 模拟面试</h1>
+                <p class="text-sm text-slate-300 mt-2 leading-relaxed">
+                    选择你配置的专属面试官，自动结合绑定资料库（无向量 FTS5 精准防幻觉检索）与你的历史简历版本，全程 Edge-TTS 真人语音播报与结构化复盘。
+                </p>
+            </div>
+            <div class="flex flex-wrap items-center gap-2.5 shrink-0">
+                <a href="/resume" class="px-4 py-2.5 rounded-xl bg-white text-slate-900 hover:bg-blue-50 text-xs font-semibold shadow-sm transition">
+                    ✨ 进入简历工坊
+                </a>
+                <a href="/interviewers" class="px-4 py-2.5 rounded-xl bg-white/10 hover:bg-white/20 border border-white/15 text-white text-xs font-semibold transition">
+                    🧑‍💼 配置面试官
+                </a>
+                <a href="/knowledge" class="px-4 py-2.5 rounded-xl bg-white/10 hover:bg-white/20 border border-white/15 text-white text-xs font-semibold transition">
+                    📚 管理资料库
+                </a>
+            </div>
+        </div>
+    </div>
+
+    <div x-show="presetNotice" x-cloak class="mb-6 px-4 py-3 rounded-2xl bg-blue-50 border border-blue-200 text-blue-800 text-sm flex items-center justify-between shadow-2xs">
+        <span x-text="presetNotice"></span>
+        <button @click="presetNotice=''" class="text-xs text-blue-600 hover:underline font-medium cursor-pointer">知道了</button>
+    </div>
+
+    <div class="flex items-center justify-between mb-4">
+        <h2 class="text-lg font-bold text-slate-900">选择你的 AI 面试官</h2>
+        <span class="text-xs text-slate-500" th:text="'共 ' + ${#lists.size(interviewers)} + ' 位面试官在线'"></span>
+    </div>
+
+    <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+        <div th:each="item : ${interviewers}"
+             class="group bg-white/95 rounded-2xl border border-slate-200/80 overflow-hidden shadow-xs hover:shadow-xl hover:shadow-blue-900/5 hover:-translate-y-0.5 hover:border-blue-300 transition-all duration-200 flex flex-col justify-between">
+            <div class="h-1.5 bg-gradient-to-r from-blue-600 via-blue-500 to-sky-400"></div>
+            <div class="p-6 flex-1 flex flex-col justify-between">
+                <div>
+                    <div class="flex items-start justify-between gap-3">
+                        <div class="flex items-center gap-3.5">
+                            <div class="w-13 h-13 w-12 h-12 rounded-2xl bg-gradient-to-br from-blue-50 to-sky-50 border border-blue-100 flex items-center justify-center text-2xl shadow-2xs" th:text="${item.avatarEmoji}">🧑‍💻</div>
+                            <div>
+                                <h3 class="font-bold text-slate-900 text-base group-hover:text-blue-700 transition" th:text="${item.name}">林架构</h3>
+                                <p class="text-xs text-slate-500 mt-0.5" th:text="${item.roleTitle}">Java 后端架构面试官</p>
+                            </div>
+                        </div>
+                        <span class="px-2.5 py-1 rounded-full text-[11px] font-semibold bg-slate-100 text-slate-700 border border-slate-200/70" th:text="${item.difficulty}">中高级</span>
+                    </div>
+
+                    <p class="mt-4 text-xs text-slate-600 line-clamp-3 leading-relaxed" th:text="${item.systemPrompt}"></p>
+
+                    <div class="mt-4 flex flex-wrap gap-1.5">
+                        <span th:each="dim : ${item.dimensions}"
+                              class="px-2.5 py-0.5 rounded-full bg-blue-50/80 border border-blue-100 text-blue-700 text-[11px] font-medium"
+                              th:text="${dim}"></span>
+                    </div>
+                </div>
+
+                <div class="mt-6 pt-4 border-t border-slate-100 space-y-3">
+                    <div class="flex items-center justify-between text-xs text-slate-500">
+                        <span class="inline-flex items-center gap-1">🔊 <span class="font-mono text-[11px] text-slate-700" th:text="${item.ttsVoice}"></span></span>
+                        <span class="px-2.5 py-0.5 rounded-full bg-emerald-50 border border-emerald-200/70 text-emerald-700 text-[11px] font-semibold"
+                              th:text="'📚 资料 ' + ${item.resolvedDocCount} + ' 篇'"></span>
+                    </div>
+                    <button type="button"
+                            th:data-id="${item.id}"
+                            th:data-name="${item.name}"
+                            th:data-role="${item.roleTitle}"
+                            @click="openStartModal($el.dataset.id, $el.dataset.name, $el.dataset.role)"
+                            class="w-full py-2.5 rounded-xl bg-gradient-to-r from-blue-600 to-sky-500 hover:from-blue-700 hover:to-sky-600 text-white text-sm font-semibold shadow-sm shadow-blue-500/20 transition cursor-pointer">
+                        开始模拟面试 →
+                    </button>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- Start Interview Modal -->
+    <div x-show="modalOpen" x-cloak class="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4">
+        <div @click.away="modalOpen = false"
+             class="bg-white rounded-3xl max-w-xl w-full shadow-2xl overflow-hidden border border-slate-200">
+            <div class="px-6 py-4 bg-gradient-to-r from-blue-600 to-sky-500 text-white flex items-center justify-between">
+                <div>
+                    <h3 class="font-semibold text-lg" x-text="'向 ' + selectedInterviewerName + ' 发起面试'"></h3>
+                    <p class="text-xs text-blue-100" x-text="selectedInterviewerRole"></p>
+                </div>
+                <button @click="modalOpen = false" class="text-white/80 hover:text-white text-lg cursor-pointer">✕</button>
+            </div>
+
+            <div class="p-6 space-y-4 text-sm">
+                <div>
+                    <label class="block text-xs font-semibold text-slate-700 mb-1">你的称呼</label>
+                    <input type="text" x-model="candidateName" placeholder="例如：李明"
+                           class="w-full px-3.5 py-2 rounded-xl border border-slate-300 focus:outline-none focus:ring-2 focus:ring-blue-500/30">
+                </div>
+
+                <div class="bg-blue-50/50 rounded-2xl p-3.5 border border-blue-200/70 space-y-2.5" x-show="savedResumes.length > 0">
+                    <div class="flex items-center justify-between">
+                        <span class="text-xs font-semibold text-blue-900">📄 从简历工坊选择已有简历版本</span>
+                        <a href="/resume" class="text-xs text-blue-600 hover:underline font-medium">去管理简历 →</a>
+                    </div>
+                    <div class="grid grid-cols-2 gap-2.5">
+                        <select x-model="selectedResumeId" @change="onResumeChange()"
+                                class="px-3 py-2 rounded-xl border border-slate-300 bg-white text-xs">
+                            <option value="">-- 不关联简历库 --</option>
+                            <template x-for="item in savedResumes" :key="item.doc.id">
+                                <option :value="item.doc.id" x-text="item.doc.title"></option>
+                            </template>
+                        </select>
+                        <select x-model="selectedVersionId" @change="loadSelectedVersionText()" :disabled="!selectedResumeId"
+                                class="px-3 py-2 rounded-xl border border-slate-300 bg-white text-xs disabled:bg-slate-100">
+                            <option value="">-- 选择版本 --</option>
+                            <template x-for="v in availableVersions" :key="v.id">
+                                <option :value="v.id" x-text="'v' + v.versionNo + (v.versionTag ? ' · ' + v.versionTag : '')"></option>
+                            </template>
+                        </select>
+                    </div>
+                </div>
+
+                <div>
+                    <div class="flex items-center justify-between mb-1">
+                        <label class="text-xs font-semibold text-slate-700">候选人简历内容（可选，用于项目深挖）</label>
+                        <label class="text-xs text-blue-600 hover:text-blue-700 font-medium cursor-pointer">
+                            📎 上传简历文件 (PDF/DOCX/MD)
+                            <input type="file" class="hidden" accept=".pdf,.docx,.md,.txt" @change="parseResumeFile($event)">
+                        </label>
+                    </div>
+                    <textarea rows="6" x-model="resumeText"
+                              placeholder="选择上方简历版本自动填入，或直接粘贴你的简历文本、核心项目经历和技术栈..."
+                              class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-xs leading-relaxed focus:outline-none focus:ring-2 focus:ring-blue-500/30"></textarea>
+                </div>
+            </div>
+
+            <div class="px-6 py-4 border-t border-slate-100 flex items-center justify-end gap-3 bg-slate-50/80">
+                <button @click="modalOpen = false" class="px-4 py-2 rounded-xl border border-slate-300 bg-white text-slate-700 text-sm cursor-pointer">取消</button>
+                <button @click="startInterview()" :disabled="starting"
+                        class="px-5 py-2 rounded-xl bg-gradient-to-r from-blue-600 to-sky-500 hover:from-blue-700 hover:to-sky-600 text-white text-sm font-semibold shadow-sm transition disabled:opacity-50 cursor-pointer">
+                    <span x-text="starting ? '正在进入面试间...' : '进入面试间 →'"></span>
+                </button>
+            </div>
+        </div>
+    </div>
+</main>
+
+<script>
+function hallApp() {
+    return {
+        modalOpen: false,
+        starting: false,
+        selectedInterviewerId: null,
+        selectedInterviewerName: '',
+        selectedInterviewerRole: '',
+        candidateName: '候选人',
+        resumeText: '',
+        savedResumes: [],
+        selectedResumeId: '',
+        selectedVersionId: '',
+        availableVersions: [],
+        presetNotice: '',
+
+        async init(presetResumeId, presetVersionId) {
+            try {
+                const res = await (await fetch('/api/resumes')).json();
+                if (res.success && Array.isArray(res.items)) {
+                    this.savedResumes = res.items;
+                }
+            } catch (e) {}
+
+            if (presetResumeId) {
+                this.selectedResumeId = String(presetResumeId);
+                this.onResumeChange(presetVersionId ? String(presetVersionId) : null);
+                await this.loadSelectedVersionText();
+                const found = this.savedResumes.find(i => String(i.doc.id) === String(presetResumeId));
+                if (found) {
+                    this.presetNotice = `已自动预选简历「${found.doc.title}」，点击任意一位面试官的「开始模拟面试」即可直接带入！`;
+                }
+            }
+        },
+
+        onResumeChange(forceVersionId = null) {
+            const found = this.savedResumes.find(i => String(i.doc.id) === String(this.selectedResumeId));
+            if (!found) {
+                this.availableVersions = [];
+                this.selectedVersionId = '';
+                return;
+            }
+            this.availableVersions = found.versions || [];
+            if (forceVersionId) {
+                this.selectedVersionId = String(forceVersionId);
+            } else if (this.availableVersions.length > 0) {
+                this.selectedVersionId = String(this.availableVersions[0].id);
+            }
+            this.loadSelectedVersionText();
+        },
+
+        async loadSelectedVersionText() {
+            if (!this.selectedResumeId || !this.selectedVersionId) return;
+            try {
+                const res = await (await fetch(`/api/resumes/${this.selectedResumeId}/versions/${this.selectedVersionId}`)).json();
+                if (res.success) {
+                    this.resumeText = res.plainText || '';
+                    if (res.content?.basicInfo?.name && res.content.basicInfo.name !== '候选人') {
+                        this.candidateName = res.content.basicInfo.name;
+                    }
+                }
+            } catch (e) {}
+        },
+
+        openStartModal(id, name, role) {
+            this.selectedInterviewerId = Number(id);
+            this.selectedInterviewerName = name;
+            this.selectedInterviewerRole = role;
+            this.modalOpen = true;
+        },
+
+        async parseResumeFile(event) {
+            const file = event.target.files?.[0];
+            if (!file) return;
+            const form = new FormData();
+            form.append('file', file);
+            const res = await (await fetch('/api/interview/parse-resume-file', { method: 'POST', body: form })).json();
+            if (res.success) {
+                this.resumeText = res.text;
+                window.uiToast('简历文本已解析填入', 'success');
+            } else {
+                window.uiToast(res.message || '简历解析失败', 'error');
+            }
+        },
+
+        async startInterview() {
+            this.starting = true;
+            try {
+                const res = await (await fetch('/api/interview/start', {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({
+                        interviewerId: this.selectedInterviewerId,
+                        candidateName: this.candidateName,
+                        resumeId: this.selectedResumeId || null,
+                        resumeVersionId: this.selectedVersionId || null,
+                        resumeText: this.resumeText
+                    })
+                })).json();
+                if (res.success && res.sessionId) {
+                    window.location.href = `/interview/${res.sessionId}`;
+                } else {
+                    window.uiToast(res.message || '创建面试失败', 'error');
+                }
+            } finally {
+                this.starting = false;
+            }
+        }
+    };
+}
+</script>
+</body>
+</html>

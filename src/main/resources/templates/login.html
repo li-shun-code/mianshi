@@ -1,0 +1,85 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="corporate" xmlns:th="http://www.thymeleaf.org">
+<head th:replace="~{fragments/layout :: head('登录')}"></head>
+<body class="min-h-screen bg-mesh flex items-center justify-center p-4 sm:p-6">
+<div class="w-full max-w-4xl grid grid-cols-1 md:grid-cols-12 rounded-3xl overflow-hidden shadow-2xl shadow-blue-900/10 border border-blue-100 bg-white">
+    <!-- 左侧蓝白品牌展示区 -->
+    <div class="md:col-span-5 bg-gradient-to-br from-blue-700 via-blue-600 to-sky-500 text-white p-8 flex flex-col justify-between relative overflow-hidden">
+        <div class="absolute -left-12 -bottom-12 w-56 h-56 rounded-full bg-white/15 blur-3xl pointer-events-none"></div>
+        <div class="absolute -right-10 -top-10 w-44 h-44 rounded-full bg-sky-300/25 blur-2xl pointer-events-none"></div>
+        <div class="relative">
+            <div class="flex items-center gap-3 mb-8">
+                <span class="w-10 h-10 rounded-xl bg-white text-blue-700 flex items-center justify-center font-bold text-lg shadow-md">智</span>
+                <div>
+                    <div class="font-bold text-lg tracking-tight">智面 AI</div>
+                    <div class="text-[10px] text-blue-100 tracking-widest">INTERVIEW &amp; RESUME STUDIO</div>
+                </div>
+            </div>
+            <h1 class="text-2xl font-bold leading-snug">单机全栈 AI 面试官与高分简历工坊</h1>
+            <p class="text-xs text-blue-50/90 mt-3 leading-relaxed">
+                纯自研 Agent 内核 · 无向量 SQLite FTS5 防幻觉检索 · Edge-TTS 真人语音播报 · 多版本简历模板工坊。
+            </p>
+        </div>
+
+        <div class="relative mt-8 space-y-2.5 text-xs text-white/95">
+            <div class="flex items-center gap-2.5 bg-white/15 border border-white/20 rounded-xl px-3.5 py-2.5 backdrop-blur-xs">
+                <span>🎯</span><span>多面试官配置 &amp; 树形资料库精准绑定</span>
+            </div>
+            <div class="flex items-center gap-2.5 bg-white/15 border border-white/20 rounded-xl px-3.5 py-2.5 backdrop-blur-xs">
+                <span>🔊</span><span>流式对话 + Edge-TTS 分句真人语音</span>
+            </div>
+            <div class="flex items-center gap-2.5 bg-white/15 border border-white/20 rounded-xl px-3.5 py-2.5 backdrop-blur-xs">
+                <span>📄</span><span>4 套出版级 A4 简历模板 &amp; 多格式导出</span>
+            </div>
+        </div>
+    </div>
+
+    <!-- 右侧纯净白色登录表单 -->
+    <div class="md:col-span-7 p-8 sm:p-10 flex flex-col justify-center bg-white">
+        <div class="mb-6">
+            <span class="badge badge-sm bg-blue-50 text-blue-700 border-blue-200 font-medium mb-2">安全登录</span>
+            <h2 class="text-xl font-bold text-slate-900">欢迎回来</h2>
+            <p class="text-xs text-slate-500 mt-1">请输入账号密码与图形验证码进入蓝白工作台</p>
+        </div>
+
+        <div th:if="${error}" class="alert alert-error bg-rose-50 border border-rose-200 text-rose-700 text-xs font-medium rounded-xl py-2.5 px-4 mb-4"
+             th:text="${error}"></div>
+
+        <form method="post" action="/auth/login" class="space-y-4">
+            <div>
+                <label class="block text-xs font-semibold text-slate-700 mb-1.5">用户名</label>
+                <input type="text" name="username" th:value="${username}" required autofocus placeholder="默认管理员：admin"
+                       class="input input-bordered w-full rounded-xl bg-slate-50/70 text-sm h-11 focus:bg-white focus:border-blue-500 focus:outline-none">
+            </div>
+
+            <div>
+                <label class="block text-xs font-semibold text-slate-700 mb-1.5">密码</label>
+                <input type="password" name="password" required placeholder="默认密码：admin123"
+                       class="input input-bordered w-full rounded-xl bg-slate-50/70 text-sm h-11 focus:bg-white focus:border-blue-500 focus:outline-none">
+            </div>
+
+            <div>
+                <label class="block text-xs font-semibold text-slate-700 mb-1.5">图形验证码</label>
+                <div class="flex items-center gap-3">
+                    <input type="text" name="captcha" required maxlength="6" placeholder="输入右侧字符"
+                           class="input input-bordered flex-1 rounded-xl bg-slate-50/70 text-sm h-11 uppercase tracking-widest focus:bg-white focus:border-blue-500 focus:outline-none">
+                    <img id="captchaImg" src="/auth/captcha" alt="验证码" title="点击刷新验证码"
+                         onclick="this.src='/auth/captcha?t=' + Date.now()"
+                         class="h-11 w-32 rounded-xl border border-blue-100 cursor-pointer hover:opacity-90 transition object-cover bg-blue-50/40">
+                </div>
+            </div>
+
+            <button type="submit"
+                    class="btn btn-primary w-full mt-2 rounded-xl bg-gradient-to-r from-blue-600 to-sky-500 hover:from-blue-700 hover:to-sky-600 border-none text-white text-sm font-semibold shadow-md shadow-blue-500/25">
+                登录工作台 →
+            </button>
+        </form>
+
+        <div class="mt-6 pt-4 border-t border-slate-100 flex items-center justify-between text-xs text-slate-400">
+            <span>默认账号：<code class="text-blue-700 bg-blue-50 px-1.5 py-0.5 rounded font-mono">admin / admin123</code></span>
+            <span>点击验证码图片可刷新</span>
+        </div>
+    </div>
+</div>
+</body>
+</html>

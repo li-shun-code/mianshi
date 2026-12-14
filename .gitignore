@@ -1,0 +1,11 @@
+target/
+data/
+*.db
+*.db-wal
+*.db-shm
+.idea/
+*.iml
+.DS_Store
+.venv-tts/
+.env
+src/main/resources/application-local.yml
