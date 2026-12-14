@@ -480,8 +480,11 @@ where
             args.extend(extra);
         }
         "codex" => {
-            // codex exec [-m model] - (reads prompt from stdin)
+            // codex exec --skip-git-repo-check [-m model] - (桌面端非 Git 目录免报 trusted directory 错误)
             args.push("exec".to_string());
+            if !extra.iter().any(|a| a == "--skip-git-repo-check") {
+                args.push("--skip-git-repo-check".to_string());
+            }
             if !model.is_empty() {
                 args.push("-m".to_string());
                 args.push(model.to_string());
