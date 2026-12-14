@@ -8,6 +8,8 @@ import {
   DataAnalysis,
   Document,
   EditPen,
+  Expand,
+  Fold,
   FolderOpened,
   Microphone,
   Notebook,
@@ -38,7 +40,27 @@ import AiSettingsView from './views/AiSettingsView.vue';
 
 type TabKey = 'jobs' | 'library' | 'growth' | 'today' | 'practice' | 'projects' | 'hall' | 'interview' | 'interviewers' | 'knowledge' | 'resume' | 'quiz' | 'history' | 'ai-settings';
 
+const SIDEBAR_COLLAPSED_KEY = 'mianshi.sidebar.collapsed';
+
+function readInitialSidebarCollapsed(): boolean {
+  try {
+    return typeof localStorage !== 'undefined' && localStorage.getItem(SIDEBAR_COLLAPSED_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+const sidebarCollapsed = ref(readInitialSidebarCollapsed());
 const configGroupOpen = ref(false);
+
+function toggleSidebar() {
+  sidebarCollapsed.value = !sidebarCollapsed.value;
+  try {
+    localStorage.setItem(SIDEBAR_COLLAPSED_KEY, sidebarCollapsed.value ? '1' : '0');
+  } catch {
+    // ignore storage quota errors
+  }
+}
 
 const focused = ref(false);
 const activeTab = ref<TabKey>('today');
@@ -209,68 +231,111 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="h-screen w-screen flex overflow-hidden bg-blue-mesh text-slate-900 select-none">
-    <!-- 左侧纯白极简桌面导航栏 -->
-    <aside v-show="!focused || activeTab !== 'practice'" class="w-52 xl:w-56 shrink-0 bg-white/95 backdrop-blur border-r border-slate-200/80 flex flex-col h-full">
-      <!-- Brand -->
-      <div class="px-4 py-4 border-b border-slate-100 flex items-center gap-3 shrink-0">
-        <div class="w-8 h-8 rounded-xl bg-gradient-to-br from-blue-600 to-sky-500 text-white flex items-center justify-center font-bold text-sm shadow-sm shadow-blue-600/25">
-          智
+    <!-- 左侧纯白极简桌面导航栏（支持一键收缩） -->
+    <aside
+      v-show="!focused || activeTab !== 'practice'"
+      class="shrink-0 bg-white/95 backdrop-blur border-r border-slate-200/80 flex flex-col h-full transition-[width] duration-200"
+      :class="sidebarCollapsed ? 'w-[68px]' : 'w-52 xl:w-56'"
+    >
+      <!-- Brand + 收缩按钮 -->
+      <div
+        class="py-3.5 border-b border-slate-100 flex items-center shrink-0"
+        :class="sidebarCollapsed ? 'px-2 flex-col gap-2' : 'px-3.5 justify-between gap-2'"
+      >
+        <div class="flex items-center gap-2.5 min-w-0">
+          <div class="w-8 h-8 rounded-xl bg-gradient-to-br from-blue-600 to-sky-500 text-white flex items-center justify-center font-bold text-sm shadow-sm shadow-blue-600/25 shrink-0">
+            智
+          </div>
+          <div v-if="!sidebarCollapsed" class="min-w-0">
+            <div class="font-bold text-slate-900 text-[14px] leading-tight tracking-tight truncate">智面 AI</div>
+            <div class="text-[11px] text-slate-500 mt-0.5 truncate">个人面试与项目教练</div>
+          </div>
         </div>
-        <div class="min-w-0">
-          <div class="font-bold text-slate-900 text-[14px] leading-tight tracking-tight">智面 AI</div>
-          <div class="text-[11px] text-slate-500 mt-0.5">个人面试与项目教练</div>
-        </div>
+
+        <el-tooltip :content="sidebarCollapsed ? '展开菜单栏' : '收起菜单栏'" placement="right">
+          <button
+            type="button"
+            class="w-7 h-7 rounded-lg flex items-center justify-center text-slate-400 hover:text-blue-600 hover:bg-blue-50 transition cursor-pointer shrink-0"
+            @click="toggleSidebar"
+          >
+            <el-icon :size="15">
+              <Expand v-if="sidebarCollapsed" />
+              <Fold v-else />
+            </el-icon>
+          </button>
+        </el-tooltip>
       </div>
 
       <!-- Navigation -->
-      <nav class="flex-1 min-h-0 overflow-y-auto p-2.5 space-y-4">
+      <nav class="flex-1 min-h-0 overflow-y-auto p-2 space-y-3">
         <div class="space-y-0.5">
-          <div class="px-3 pb-1.5 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+          <div
+            v-if="!sidebarCollapsed"
+            class="px-3 pb-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400"
+          >
             备战工作台
           </div>
-          <button
+          <el-tooltip
             v-for="item in primaryNavItems"
             :key="item.key"
-            type="button"
-            @click="activeTab = item.key"
-            class="relative w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-[13.5px] transition-all cursor-pointer"
-            :class="
-              activeTab === item.key
-                ? 'bg-blue-50 text-blue-700 font-semibold shadow-2xs'
-                : 'text-slate-600 font-medium hover:bg-slate-50 hover:text-slate-900'
-            "
+            :content="item.label"
+            placement="right"
+            :disabled="!sidebarCollapsed"
           >
-            <span
-              v-if="activeTab === item.key"
-              class="absolute left-0 top-2 bottom-2 w-[3px] rounded-r-full bg-blue-600"
-            />
-            <el-icon :size="15" :class="activeTab === item.key ? 'text-blue-600' : 'text-slate-400'">
-              <component :is="item.icon" />
-            </el-icon>
-            <span>{{ item.label }}</span>
-          </button>
+            <button
+              type="button"
+              @click="activeTab = item.key"
+              class="relative w-full flex items-center rounded-xl text-[13.5px] transition-all cursor-pointer"
+              :class="[
+                sidebarCollapsed ? 'justify-center px-0 py-2.5' : 'gap-2.5 px-3 py-2.5',
+                activeTab === item.key
+                  ? 'bg-blue-50 text-blue-700 font-semibold shadow-2xs'
+                  : 'text-slate-600 font-medium hover:bg-slate-50 hover:text-slate-900',
+              ]"
+            >
+              <span
+                v-if="activeTab === item.key"
+                class="absolute left-0 top-2 bottom-2 w-[3px] rounded-r-full bg-blue-600"
+              />
+              <el-icon :size="16" :class="activeTab === item.key ? 'text-blue-600' : 'text-slate-400'">
+                <component :is="item.icon" />
+              </el-icon>
+              <span v-if="!sidebarCollapsed" class="truncate">{{ item.label }}</span>
+            </button>
+          </el-tooltip>
 
-          <button
+          <el-tooltip
             v-if="activeSessionId"
-            type="button"
-            @click="activeTab = 'interview'"
-            class="relative w-full flex items-center justify-between gap-2 px-3 py-2.5 rounded-xl text-[13.5px] transition-colors cursor-pointer mt-1.5 border"
-            :class="
-              activeTab === 'interview'
-                ? 'bg-blue-50 text-blue-700 border-blue-200 font-semibold'
-                : 'bg-emerald-50/60 text-slate-700 border-emerald-200/80 hover:border-blue-200 hover:text-blue-700'
-            "
+            :content="`面试间 #${activeSessionId}`"
+            placement="right"
+            :disabled="!sidebarCollapsed"
           >
-            <span class="flex items-center gap-2.5 min-w-0">
-              <el-icon :size="15" class="text-blue-600 shrink-0"><Microphone /></el-icon>
-              <span class="truncate">面试间 #{{ activeSessionId }}</span>
-            </span>
-            <span class="w-2 h-2 rounded-full bg-emerald-500 animate-pulse shrink-0" />
-          </button>
+            <button
+              type="button"
+              @click="activeTab = 'interview'"
+              class="relative w-full flex items-center rounded-xl text-[13.5px] transition-colors cursor-pointer mt-1.5 border"
+              :class="[
+                sidebarCollapsed ? 'justify-center px-0 py-2.5' : 'justify-between gap-2 px-3 py-2.5',
+                activeTab === 'interview'
+                  ? 'bg-blue-50 text-blue-700 border-blue-200 font-semibold'
+                  : 'bg-emerald-50/60 text-slate-700 border-emerald-200/80 hover:border-blue-200 hover:text-blue-700',
+              ]"
+            >
+              <span class="flex items-center gap-2.5 min-w-0">
+                <el-icon :size="16" class="text-blue-600 shrink-0"><Microphone /></el-icon>
+                <span v-if="!sidebarCollapsed" class="truncate">面试间 #{{ activeSessionId }}</span>
+              </span>
+              <span
+                class="w-2 h-2 rounded-full bg-emerald-500 animate-pulse shrink-0"
+                :class="sidebarCollapsed ? 'absolute top-1.5 right-1.5' : ''"
+              />
+            </button>
+          </el-tooltip>
         </div>
 
         <div class="space-y-0.5 pt-2 border-t border-slate-100">
           <button
+            v-if="!sidebarCollapsed"
             type="button"
             class="w-full flex items-center justify-between px-3 py-1.5 text-[11px] font-semibold uppercase tracking-wider text-slate-400 hover:text-slate-600 transition cursor-pointer"
             @click="configGroupOpen = !configGroupOpen"
@@ -284,35 +349,69 @@ onBeforeUnmount(() => {
               <ArrowDown />
             </el-icon>
           </button>
-          <div v-show="configGroupOpen || configNavItems.some(item => item.key === activeTab)" class="space-y-0.5">
-            <button
+          <div
+            v-show="sidebarCollapsed || configGroupOpen || configNavItems.some(item => item.key === activeTab)"
+            class="space-y-0.5"
+          >
+            <el-tooltip
               v-for="item in configNavItems"
               :key="item.key"
-              type="button"
-              @click="activeTab = item.key"
-              class="relative w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-[13.5px] transition-all cursor-pointer"
-              :class="
-                activeTab === item.key
-                  ? 'bg-blue-50 text-blue-700 font-semibold shadow-2xs'
-                  : 'text-slate-600 font-medium hover:bg-slate-50 hover:text-slate-900'
-              "
+              :content="item.label"
+              placement="right"
+              :disabled="!sidebarCollapsed"
             >
-              <span
-                v-if="activeTab === item.key"
-                class="absolute left-0 top-2 bottom-2 w-[3px] rounded-r-full bg-blue-600"
-              />
-              <el-icon :size="15" :class="activeTab === item.key ? 'text-blue-600' : 'text-slate-400'">
-                <component :is="item.icon" />
-              </el-icon>
-              <span>{{ item.label }}</span>
-            </button>
+              <button
+                type="button"
+                @click="activeTab = item.key"
+                class="relative w-full flex items-center rounded-xl text-[13.5px] transition-all cursor-pointer"
+                :class="[
+                  sidebarCollapsed ? 'justify-center px-0 py-2.5' : 'gap-2.5 px-3 py-2.5',
+                  activeTab === item.key
+                    ? 'bg-blue-50 text-blue-700 font-semibold shadow-2xs'
+                    : 'text-slate-600 font-medium hover:bg-slate-50 hover:text-slate-900',
+                ]"
+              >
+                <span
+                  v-if="activeTab === item.key"
+                  class="absolute left-0 top-2 bottom-2 w-[3px] rounded-r-full bg-blue-600"
+                />
+                <el-icon :size="16" :class="activeTab === item.key ? 'text-blue-600' : 'text-slate-400'">
+                  <component :is="item.icon" />
+                </el-icon>
+                <span v-if="!sidebarCollapsed" class="truncate">{{ item.label }}</span>
+              </button>
+            </el-tooltip>
           </div>
         </div>
       </nav>
 
       <!-- 底部 AI 引擎状态卡 + 版本与更新检查 -->
-      <div class="p-2.5 border-t border-slate-100 space-y-2 shrink-0 bg-white">
+      <div class="p-2 border-t border-slate-100 space-y-2 shrink-0 bg-white">
+        <el-tooltip
+          v-if="sidebarCollapsed"
+          :content="activeProvider ? `${providerTypeLabel(activeProvider.providerType)} · ${activeProvider.name}` : '未配置 AI 引擎（点击配置）'"
+          placement="right"
+        >
+          <button
+            type="button"
+            @click="activeTab = 'ai-settings'"
+            class="relative w-full h-10 rounded-xl border flex items-center justify-center cursor-pointer transition-all"
+            :class="
+              activeProvider
+                ? 'bg-slate-50/90 border-slate-200/80 text-blue-600 hover:border-blue-300 hover:bg-blue-50/50'
+                : 'bg-amber-50/80 border-amber-200 text-amber-600 hover:bg-amber-50'
+            "
+          >
+            <el-icon :size="16"><Cpu /></el-icon>
+            <span
+              class="absolute top-1.5 right-2 w-2 h-2 rounded-full"
+              :class="activeProvider ? 'bg-emerald-500' : 'bg-amber-500'"
+            />
+          </button>
+        </el-tooltip>
+
         <div
+          v-else
           @click="activeTab = 'ai-settings'"
           role="button"
           tabindex="0"
@@ -342,7 +441,23 @@ onBeforeUnmount(() => {
           </div>
         </div>
 
-        <div class="flex items-center justify-between px-1.5 pb-0.5 text-[11px] text-slate-500">
+        <div v-if="sidebarCollapsed" class="flex justify-center">
+          <el-tooltip
+            :content="checkingUpdate ? '检查更新中...' : updateInfo?.hasUpdate ? `发现新版本 v${updateInfo.latestVersion}` : `v${appVersion} · 检查更新`"
+            placement="right"
+          >
+            <button
+              type="button"
+              :disabled="checkingUpdate"
+              @click="updateInfo?.hasUpdate ? (updateDialogVisible = true) : checkForUpdates(false)"
+              class="w-8 h-8 rounded-lg flex items-center justify-center text-slate-500 hover:text-blue-600 hover:bg-blue-50 cursor-pointer disabled:opacity-50"
+            >
+              <el-icon :size="14" :class="{ 'animate-spin': checkingUpdate }"><Refresh /></el-icon>
+            </button>
+          </el-tooltip>
+        </div>
+
+        <div v-else class="flex items-center justify-between px-1.5 pb-0.5 text-[11px] text-slate-500">
           <span class="font-mono">v{{ appVersion }}</span>
           <button
             type="button"

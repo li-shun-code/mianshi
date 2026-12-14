@@ -2,7 +2,9 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
 import {
+  ArrowDown,
   ArrowLeft,
+  ArrowRight,
   ChatDotRound,
   Check,
   Clock,
@@ -10,14 +12,19 @@ import {
   Cpu,
   Delete,
   Document,
+  DocumentAdd,
+  Download,
   EditPen,
+  Folder,
   FolderOpened,
+  Grid,
   Link,
   Notebook,
   Paperclip,
   Plus,
   RefreshLeft,
   Search,
+  Share,
   Top,
 } from '@element-plus/icons-vue';
 import { marked } from 'marked';
@@ -31,13 +38,20 @@ import {
 } from '../api/tauri';
 import { type ResumeContent } from '../utils/resumeTemplates';
 import {
-  appendProjectNote,
+  appendToProjectDoc,
   createProject,
+  createProjectDoc,
   deleteProject,
+  deleteProjectDoc,
+  exportProjectDocsToMarkdown,
+  listProjectDocGroups,
   loadProjects,
   markProjectLinkedResume,
   mergeProjectIntoResumeContent,
+  renameProjectDocGroup,
   updateProject,
+  updateProjectDoc,
+  type ProjectDocRecord,
   type ProjectRecord,
 } from '../utils/projectStore';
 import {
@@ -49,10 +63,44 @@ import {
   type ChatMessageRecord,
   type ChatSessionRecord,
 } from '../utils/resumeChatHistory';
+import MarkdownWithMermaid from '../components/MarkdownWithMermaid.vue';
 import ModelSwitcher from '../components/ModelSwitcher.vue';
 import ToolActivityTimeline from '../components/ToolActivityTimeline.vue';
 
 const supportedFileExts = ['txt', 'md', 'markdown', 'html', 'htm', 'docx', 'pdf'];
+
+const FLOWCHART_TEMPLATE = [
+  '```mermaid',
+  'flowchart TD',
+  '  A[用户发起请求] --> B{参数与权限校验}',
+  '  B -- 通过 --> C[核心业务处理]',
+  '  B -- 失败 --> D[返回错误提示]',
+  '  C --> E[(写入业务数据库)]',
+  '  E --> F[发送异步事件 / 返回结果]',
+  '```',
+].join('\n');
+
+const ER_DIAGRAM_TEMPLATE = [
+  '```mermaid',
+  'erDiagram',
+  '  ORDER ||--o{ ORDER_ITEM : contains',
+  '  ORDER {',
+  '    bigint id PK',
+  '    varchar order_no UK',
+  '    bigint user_id',
+  '    decimal total_amount',
+  '    varchar status',
+  '    datetime created_at',
+  '  }',
+  '  ORDER_ITEM {',
+  '    bigint id PK',
+  '    bigint order_id FK',
+  '    bigint sku_id',
+  '    int quantity',
+  '    decimal unit_price',
+  '  }',
+  '```',
+].join('\n');
 
 // 视图层级：list（项目卡片列表） / detail（项目学习双栏）
 const viewMode = ref<'list' | 'detail'>('list');
@@ -61,9 +109,56 @@ const resumes = ref<ResumeSummary[]>([]);
 const listSearch = ref('');
 const activeProjectId = ref<string | null>(null);
 const leftTab = ref<'notes' | 'profile'>('notes');
-const editingNotes = ref(false);
+const editingDoc = ref(false);
+
+// 多文档与自定义分组状态
+const activeDocId = ref<string>('');
+const activeDocContent = ref<string>('');
+const docSearch = ref('');
+const collapsedGroups = ref<Record<string, boolean>>({});
 
 const activeProject = computed(() => projects.value.find((p) => p.id === activeProjectId.value) || null);
+
+const activeDoc = computed<ProjectDocRecord | null>(() => {
+  if (!activeProject.value) return null;
+  return (
+    activeProject.value.docs.find((d) => d.id === activeDocId.value) ||
+    activeProject.value.docs[0] ||
+    null
+  );
+});
+
+const existingGroups = computed<string[]>(() => {
+  if (!activeProject.value) return [];
+  return listProjectDocGroups(activeProject.value);
+});
+
+const filteredDocs = computed<ProjectDocRecord[]>(() => {
+  if (!activeProject.value) return [];
+  const kw = docSearch.value.trim().toLowerCase();
+  if (!kw) return activeProject.value.docs;
+  return activeProject.value.docs.filter(
+    (d) =>
+      d.title.toLowerCase().includes(kw) ||
+      d.group.toLowerCase().includes(kw) ||
+      d.content.toLowerCase().includes(kw),
+  );
+});
+
+const topLevelDocs = computed<ProjectDocRecord[]>(() =>
+  filteredDocs.value.filter((d) => !d.group.trim()),
+);
+
+const groupedDocSections = computed<Array<{ group: string; docs: ProjectDocRecord[] }>>(() => {
+  const map = new Map<string, ProjectDocRecord[]>();
+  for (const doc of filteredDocs.value) {
+    const g = doc.group.trim();
+    if (!g) continue;
+    if (!map.has(g)) map.set(g, []);
+    map.get(g)!.push(doc);
+  }
+  return Array.from(map.entries()).map(([group, docs]) => ({ group, docs }));
+});
 
 const filteredProjects = computed(() => {
   const kw = listSearch.value.trim().toLowerCase();
@@ -96,7 +191,17 @@ const createForm = ref({
   description: '',
 });
 
-// 编辑态缓冲对象
+// 新建 / 编辑文档弹窗（也复用于 AI 回复「另存为新文档」）
+const docModalVisible = ref(false);
+const docModalMode = ref<'create' | 'edit' | 'save-from-ai'>('create');
+const docModalEditingId = ref<string>('');
+const docModalForm = ref({
+  title: '',
+  group: '',
+  content: '',
+});
+
+// 项目档案编辑态缓冲对象
 const draft = ref({
   name: '',
   role: '',
@@ -105,7 +210,6 @@ const draft = ref({
   projectDir: '',
   description: '',
   highlights: [''] as string[],
-  businessNotes: '',
 });
 
 // 同步到简历弹窗
@@ -117,7 +221,7 @@ const syncingResume = ref(false);
 const initialProjectGreeting: ChatMessageRecord = {
   role: 'assistant',
   content:
-    '你好！我是你的 **AI 项目学习助手**。你可以直接和我对话来梳理这个项目：\n- **业务与流程梳理**：例如「帮我梳理这个项目的核心业务链路和角色权限」；\n- **架构与源码深挖**：关联本机项目目录后，直接问我模块职责、核心表结构或关键实现；\n- **面试亮点提炼**：把讨论整理出的业务笔记一键「追加到业务笔记」，并同步到你的简历中。',
+    '你好！我是你的 **AI 项目学习助手**。你可以直接和我对话来梳理这个项目：\n- **业务与流程图**：例如「帮我用 Mermaid 流程图梳理下单到支付的完整链路」；\n- **数据库表结构**：例如「帮我画一份核心业务表的 Mermaid ER 图并解释字段关系」；\n- **分模块沉淀**：回复可直接「追加到当前文档」或「另存为新文档」并归入你的自定义业务分组。',
 };
 
 const chatHistoryDrawerVisible = ref(false);
@@ -135,6 +239,7 @@ const chatTextareaRef = ref<HTMLTextAreaElement | null>(null);
 let unlistenStream: UnlistenFn | null = null;
 let unlistenActivity: UnlistenFn | null = null;
 let saveTimer: number | null = null;
+let docSaveTimer: number | null = null;
 let isHydrating = false;
 
 const canSendChat = computed(
@@ -215,13 +320,34 @@ function persistCurrentProjectChat() {
   activeChatSessionId.value = state.activeSessionId;
 }
 
+function selectDoc(doc: ProjectDocRecord, autoEditIfEmpty = false) {
+  flushActiveDocSave();
+  isHydrating = true;
+  activeDocId.value = doc.id;
+  activeDocContent.value = doc.content;
+  editingDoc.value = autoEditIfEmpty ? !doc.content.trim() : false;
+  if (activeProjectId.value) {
+    updateProject(activeProjectId.value, { activeDocId: doc.id });
+    refreshProjects();
+  }
+  nextTick(() => {
+    isHydrating = false;
+  });
+}
+
 function hydrateProject(p: ProjectRecord) {
   isHydrating = true;
   if (saveTimer) {
     window.clearTimeout(saveTimer);
     saveTimer = null;
   }
+  if (docSaveTimer) {
+    window.clearTimeout(docSaveTimer);
+    docSaveTimer = null;
+  }
   activeProjectId.value = p.id;
+  docSearch.value = '';
+  collapsedGroups.value = {};
   draft.value = {
     name: p.name,
     role: p.role,
@@ -230,9 +356,11 @@ function hydrateProject(p: ProjectRecord) {
     projectDir: p.projectDir,
     description: p.description,
     highlights: p.highlights.length ? [...p.highlights] : [''],
-    businessNotes: p.businessNotes,
   };
-  editingNotes.value = !p.businessNotes.trim();
+  const targetDoc = p.docs.find((d) => d.id === p.activeDocId) || p.docs[0];
+  activeDocId.value = targetDoc?.id || '';
+  activeDocContent.value = targetDoc?.content || '';
+  editingDoc.value = false;
   loadProjectChatHistory(p.id);
   nextTick(() => {
     isHydrating = false;
@@ -250,6 +378,7 @@ function backToList() {
     ElMessage.warning('AI 助手正在生成中，请先停止当前任务');
     return;
   }
+  flushActiveDocSave();
   flushDraftSave();
   refreshProjects();
   viewMode.value = 'list';
@@ -269,7 +398,18 @@ function flushDraftSave() {
     projectDir: draft.value.projectDir,
     description: draft.value.description,
     highlights: draft.value.highlights,
-    businessNotes: draft.value.businessNotes,
+  });
+  refreshProjects();
+}
+
+function flushActiveDocSave() {
+  if (!activeProjectId.value || !activeDocId.value || isHydrating) return;
+  if (docSaveTimer) {
+    window.clearTimeout(docSaveTimer);
+    docSaveTimer = null;
+  }
+  updateProjectDoc(activeProjectId.value, activeDocId.value, {
+    content: activeDocContent.value,
   });
   refreshProjects();
 }
@@ -286,6 +426,203 @@ watch(
   { deep: true },
 );
 
+watch(activeDocContent, () => {
+  if (isHydrating || !activeProjectId.value || !activeDocId.value || viewMode.value !== 'detail') return;
+  if (docSaveTimer) window.clearTimeout(docSaveTimer);
+  docSaveTimer = window.setTimeout(() => {
+    flushActiveDocSave();
+  }, 500);
+});
+
+// ==================== 多文档与分组操作 ====================
+function toggleGroupCollapse(group: string) {
+  collapsedGroups.value = {
+    ...collapsedGroups.value,
+    [group]: !collapsedGroups.value[group],
+  };
+}
+
+function openCreateDocModal(presetGroup = '') {
+  docModalMode.value = 'create';
+  docModalEditingId.value = '';
+  docModalForm.value = {
+    title: '',
+    group: presetGroup,
+    content: '',
+  };
+  docModalVisible.value = true;
+}
+
+function openEditDocModal(doc: ProjectDocRecord) {
+  docModalMode.value = 'edit';
+  docModalEditingId.value = doc.id;
+  docModalForm.value = {
+    title: doc.title,
+    group: doc.group,
+    content: doc.content,
+  };
+  docModalVisible.value = true;
+}
+
+function openSaveReplyAsDocModal(replyContent: string) {
+  const firstHeading = replyContent
+    .split('\n')
+    .map((l) => l.trim())
+    .find((l) => /^#{1,3}\s+/.test(l))
+    ?.replace(/^#{1,3}\s+/, '')
+    .slice(0, 28);
+  docModalMode.value = 'save-from-ai';
+  docModalEditingId.value = '';
+  docModalForm.value = {
+    title: firstHeading || 'AI 梳理笔记',
+    group: activeDoc.value?.group || '',
+    content: replyContent,
+  };
+  docModalVisible.value = true;
+}
+
+function confirmDocModal() {
+  if (!activeProjectId.value) return;
+  const cleanTitle = docModalForm.value.title.trim();
+  if (!cleanTitle) {
+    ElMessage.warning('请填写文档标题');
+    return;
+  }
+  const cleanGroup = (docModalForm.value.group || '').trim();
+
+  if (docModalMode.value === 'edit' && docModalEditingId.value) {
+    flushActiveDocSave();
+    updateProjectDoc(activeProjectId.value, docModalEditingId.value, {
+      title: cleanTitle,
+      group: cleanGroup,
+    });
+    refreshProjects();
+    docModalVisible.value = false;
+    ElMessage.success('已更新文档信息');
+    return;
+  }
+
+  flushActiveDocSave();
+  const updated = createProjectDoc(
+    activeProjectId.value,
+    cleanTitle,
+    docModalForm.value.content,
+    cleanGroup,
+  );
+  if (updated) {
+    refreshProjects();
+    const newDoc = updated.docs.find((d) => d.id === updated.activeDocId) || updated.docs[updated.docs.length - 1];
+    if (newDoc) {
+      isHydrating = true;
+      activeDocId.value = newDoc.id;
+      activeDocContent.value = newDoc.content;
+      editingDoc.value = docModalMode.value === 'create';
+      leftTab.value = 'notes';
+      nextTick(() => {
+        isHydrating = false;
+      });
+    }
+    docModalVisible.value = false;
+    ElMessage.success(
+      cleanGroup ? `已保存到分组「${cleanGroup}」/「${cleanTitle}」` : `已新建顶层文档「${cleanTitle}」`,
+    );
+  }
+}
+
+async function handleDeleteDoc(doc: ProjectDocRecord) {
+  if (!activeProjectId.value) return;
+  try {
+    await ElMessageBox.confirm(`确认删除文档「${doc.title}」吗？删除后无法恢复。`, '删除文档', {
+      type: 'warning',
+      confirmButtonText: '确认删除',
+      cancelButtonText: '取消',
+      confirmButtonClass: 'el-button--danger',
+    });
+    flushActiveDocSave();
+    const updated = deleteProjectDoc(activeProjectId.value, doc.id);
+    if (updated) {
+      refreshProjects();
+      const nextDoc = updated.docs.find((d) => d.id === updated.activeDocId) || updated.docs[0];
+      if (nextDoc) {
+        isHydrating = true;
+        activeDocId.value = nextDoc.id;
+        activeDocContent.value = nextDoc.content;
+        editingDoc.value = false;
+        nextTick(() => {
+          isHydrating = false;
+        });
+      }
+      ElMessage.success('已删除文档');
+    }
+  } catch {
+    // cancelled
+  }
+}
+
+async function handleRenameGroup(oldGroup: string) {
+  if (!activeProjectId.value) return;
+  try {
+    const { value } = await ElMessageBox.prompt(
+      '请输入新的分组名称（留空则将该分组下文档移回顶层）',
+      `重命名分组「${oldGroup}」`,
+      {
+        inputValue: oldGroup,
+        confirmButtonText: '保存',
+        cancelButtonText: '取消',
+      },
+    );
+    flushActiveDocSave();
+    const nextGroup = (value || '').trim();
+    renameProjectDocGroup(activeProjectId.value, oldGroup, nextGroup);
+    refreshProjects();
+    ElMessage.success(nextGroup ? `分组已重命名为「${nextGroup}」` : '已将文档移回顶层');
+  } catch {
+    // cancelled
+  }
+}
+
+function insertMermaidTemplate(kind: 'flowchart' | 'er') {
+  const snippet = kind === 'flowchart' ? FLOWCHART_TEMPLATE : ER_DIAGRAM_TEMPLATE;
+  const cur = activeDocContent.value.trim();
+  activeDocContent.value = cur ? `${cur}\n\n${snippet}\n` : `${snippet}\n`;
+  editingDoc.value = true;
+  ElMessage.success(kind === 'flowchart' ? '已插入 Mermaid 流程图模板' : '已插入业务表 ER 图模板');
+}
+
+async function exportMarkdown() {
+  if (!activeProject.value) return;
+  flushActiveDocSave();
+  flushDraftSave();
+  refreshProjects();
+  const latest = projects.value.find((p) => p.id === activeProject.value?.id);
+  if (!latest) return;
+  const md = exportProjectDocsToMarkdown(latest);
+  const safeName = `${latest.name.replace(/[\\/:*?"<>|\s]+/g, '_')}_项目文档.md`;
+  try {
+    const picked = await tauriApi.pickSavePath(safeName, 'md');
+    if (picked) {
+      await tauriApi.saveTextFile(picked, md);
+      ElMessage.success(`Markdown 已导出：${picked}`);
+      return;
+    }
+  } catch {
+    // 浏览器环境降级
+  }
+  try {
+    const blob = new Blob([md], { type: 'text/markdown;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = safeName;
+    a.click();
+    URL.revokeObjectURL(url);
+    ElMessage.success('已开始下载 Markdown 文件');
+  } catch (err) {
+    ElMessage.error(`导出失败：${String(err)}`);
+  }
+}
+
+// ==================== 项目 CRUD ====================
 function openCreateDialog() {
   createForm.value = {
     name: '',
@@ -338,7 +675,7 @@ function confirmCreateProject() {
 
 async function handleDeleteProject(p: ProjectRecord) {
   try {
-    await ElMessageBox.confirm(`确认删除项目「${p.name}」及其业务学习笔记吗？`, '删除项目', {
+    await ElMessageBox.confirm(`确认删除项目「${p.name}」及其所有学习文档吗？`, '删除项目', {
       type: 'warning',
       confirmButtonText: '确认删除',
       cancelButtonText: '取消',
@@ -356,7 +693,7 @@ async function handleDeleteProject(p: ProjectRecord) {
   }
 }
 
-// 历史对话抽屉操作
+// ==================== 历史对话抽屉操作 ====================
 function handleCreateChatSession() {
   if (!activeProjectId.value) return;
   if (chatSending.value) {
@@ -429,26 +766,28 @@ async function handleDeleteChatSession(session: ChatSessionRecord) {
   }
 }
 
-// 业务笔记保存
-function appendReplyToBusinessNotes(replyText: string) {
-  if (!activeProjectId.value) return;
-  flushDraftSave();
-  const updated = appendProjectNote(activeProjectId.value, replyText);
+// ==================== AI 回复写入文档 ====================
+function appendReplyToCurrentDoc(replyText: string) {
+  if (!activeProjectId.value || !activeDocId.value) return;
+  flushActiveDocSave();
+  const updated = appendToProjectDoc(activeProjectId.value, activeDocId.value, replyText);
   if (updated) {
+    const cur = updated.docs.find((d) => d.id === activeDocId.value) || updated.docs[0];
     isHydrating = true;
-    draft.value.businessNotes = updated.businessNotes;
+    activeDocContent.value = cur?.content || '';
     refreshProjects();
     nextTick(() => {
       isHydrating = false;
     });
     leftTab.value = 'notes';
-    editingNotes.value = false;
-    ElMessage.success('已追加到左侧业务学习笔记');
+    editingDoc.value = false;
+    ElMessage.success(`已追加到「${cur?.title || '当前文档'}」`);
   }
 }
 
-// 同步到简历
+// ==================== 同步到简历 ====================
 async function openSyncResumeDialog() {
+  flushActiveDocSave();
   flushDraftSave();
   await refreshResumes();
   if (!resumes.value.length) {
@@ -522,7 +861,7 @@ async function confirmSyncToResume() {
   }
 }
 
-// AI 对话逻辑
+// ==================== AI 对话逻辑 ====================
 async function pickFilesForChat() {
   const files = await tauriApi.pickFiles(true, supportedFileExts);
   if (!files.length) return;
@@ -572,6 +911,7 @@ async function sendProjectChat(presetText?: string) {
   const pendingAtts = [...chatAttachments.value];
   if (!msg && pendingAtts.length === 0) return;
 
+  flushActiveDocSave();
   const finalMsg = msg || '请结合我上传的文档和关联的项目目录，帮我梳理这个项目的核心业务与架构。';
   const dir = draft.value.projectDir.trim();
   const dirsSnapshot = dir ? [dir] : [];
@@ -598,6 +938,11 @@ async function sendProjectChat(presetText?: string) {
   chatActivities.value = [];
   scrollChatToBottom();
 
+  const curDoc = activeDoc.value;
+  const docOutline = (activeProject.value?.docs || [])
+    .map((d) => `  - ${d.group ? `[${d.group}] ` : '[顶层] '}${d.title}${d.id === curDoc?.id ? '（当前打开）' : ''}`)
+    .join('\n');
+
   const projectContextSummary = [
     `【当前学习项目档案】`,
     `- 项目名称：${draft.value.name || '未命名项目'}`,
@@ -606,10 +951,11 @@ async function sendProjectChat(presetText?: string) {
     `- 技术栈：${draft.value.techStack || '未填写'}`,
     `- 项目背景：${draft.value.description || '未填写'}`,
     `- 已有亮点：${draft.value.highlights.filter((x) => x.trim()).join('；') || '暂无'}`,
-    draft.value.businessNotes.trim()
-      ? `- 已有业务学习笔记：\n${draft.value.businessNotes.slice(0, 4000)}`
+    docOutline ? `- 项目文档结构：\n${docOutline}` : '',
+    curDoc
+      ? `- 当前正在阅读/编辑的文档：${curDoc.group ? `[${curDoc.group}] ` : '[顶层] '}${curDoc.title}\n${(activeDocContent.value || '（当前文档为空）').slice(0, 4000)}`
       : '',
-    `\n请以资深技术导师身份，围绕本项目帮我梳理业务流程、系统架构、源码细节或面试深挖问答（本次是项目业务学习对话，无需输出 resume_json 代码块）。`,
+    `\n请以资深技术导师身份，围绕本项目帮我梳理业务流程、系统架构、数据库表关系或面试深挖问答（本次是项目业务学习对话，无需输出 resume_json 代码块）。当涉及业务链路、调用时序或数据库表结构时，请优先使用标准 \`\`\`mermaid 代码块（如 flowchart TD、sequenceDiagram、erDiagram），前端会自动渲染为可缩放的可视化图表。`,
   ]
     .filter(Boolean)
     .join('\n');
@@ -694,6 +1040,7 @@ onMounted(async () => {
 });
 
 onBeforeUnmount(() => {
+  flushActiveDocSave();
   flushDraftSave();
   unlistenStream?.();
   unlistenActivity?.();
@@ -708,7 +1055,7 @@ onBeforeUnmount(() => {
         <div>
           <h1 class="text-2xl font-bold text-slate-900">项目管理</h1>
           <p class="text-xs text-slate-500 mt-1">
-            共 {{ projects.length }} 个项目 · 通过与 AI 对话梳理业务与架构，并一键关联同步到简历
+            共 {{ projects.length }} 个项目 · 通过与 AI 对话沉淀多文档、流程图与业务表结构，并一键同步到简历
           </p>
         </div>
 
@@ -735,7 +1082,7 @@ onBeforeUnmount(() => {
           <p class="text-xs text-slate-500 max-w-md mx-auto leading-6">
             {{
               projects.length === 0
-                ? '点击右上角「新建项目」，关联本机代码目录后，即可在详情页与 AI 对话梳理业务、沉淀笔记，并一键同步到简历。'
+                ? '点击右上角「新建项目」，关联本机代码目录后，即可在详情页与 AI 对话梳理业务、绘制流程图与 ER 表，并一键同步到简历。'
                 : '请尝试调整筛选关键词。'
             }}
           </p>
@@ -760,16 +1107,21 @@ onBeforeUnmount(() => {
                     <span v-if="p.period" class="text-slate-400 font-normal ml-1.5">· {{ p.period }}</span>
                   </div>
                 </div>
-                <span
-                  v-if="p.linkedResumeIds.length"
-                  class="px-2 py-0.5 rounded-full text-[11px] font-medium bg-blue-50 text-blue-700 border border-blue-200/80 shrink-0"
-                >
-                  已关联 {{ p.linkedResumeIds.length }} 份简历
-                </span>
+                <div class="flex flex-col items-end gap-1 shrink-0">
+                  <span class="px-2 py-0.5 rounded-full text-[11px] font-medium bg-slate-100 text-slate-600">
+                    {{ p.docs.length }} 篇文档
+                  </span>
+                  <span
+                    v-if="p.linkedResumeIds.length"
+                    class="px-2 py-0.5 rounded-full text-[11px] font-medium bg-blue-50 text-blue-700 border border-blue-200/80"
+                  >
+                    已关联 {{ p.linkedResumeIds.length }} 份简历
+                  </span>
+                </div>
               </div>
 
               <p class="text-xs text-slate-600 leading-5 line-clamp-2 min-h-[40px]">
-                {{ p.description || '点击进入项目学习工作台，通过与 AI 对话梳理项目业务与架构要点...' }}
+                {{ p.description || '点击进入项目学习工作台，通过与 AI 对话梳理项目业务、流程图与表结构...' }}
               </p>
 
               <div v-if="p.techStack" class="flex flex-wrap gap-1.5">
@@ -804,7 +1156,7 @@ onBeforeUnmount(() => {
       </div>
     </template>
 
-    <!-- ==================== 二级页面：项目学习双栏工作台 ==================== -->
+    <!-- ==================== 二级页面：项目多文档学习工作台 ==================== -->
     <template v-else-if="activeProject">
       <div class="app-card px-4 py-2.5 flex flex-wrap items-center justify-between gap-2.5 shrink-0">
         <div class="flex items-center gap-2.5 min-w-0">
@@ -825,16 +1177,19 @@ onBeforeUnmount(() => {
         </div>
 
         <div class="flex items-center gap-2">
+          <el-button size="small" plain :icon="Download" @click="exportMarkdown">
+            导出 Markdown
+          </el-button>
           <el-button size="small" type="primary" :icon="Link" @click="openSyncResumeDialog">
             同步到简历
           </el-button>
         </div>
       </div>
 
-      <div class="grid grid-cols-1 lg:grid-cols-12 gap-4 flex-1 min-h-0 overflow-hidden">
-        <!-- 左侧：业务学习笔记 + 项目档案 -->
-        <div class="lg:col-span-7 app-card p-4 flex flex-col gap-3 min-h-0 overflow-hidden">
-          <div class="flex items-center justify-between gap-2 pb-2.5 border-b border-slate-100 shrink-0">
+      <div class="grid grid-cols-1 lg:grid-cols-12 gap-3.5 flex-1 min-h-0 overflow-hidden">
+        <!-- 左侧：多文档自定义分组工作台 + 项目档案 -->
+        <div class="lg:col-span-7 app-card p-3.5 flex flex-col gap-2.5 min-h-0 overflow-hidden">
+          <div class="flex items-center justify-between gap-2 pb-2 border-b border-slate-100 shrink-0">
             <div class="flex items-center gap-1 bg-slate-100/85 p-1 rounded-xl">
               <button
                 type="button"
@@ -843,7 +1198,7 @@ onBeforeUnmount(() => {
                 @click="leftTab = 'notes'"
               >
                 <Notebook class="w-3.5 h-3.5" />
-                业务学习笔记
+                项目文档 ({{ activeProject.docs.length }})
               </button>
               <button
                 type="button"
@@ -857,16 +1212,6 @@ onBeforeUnmount(() => {
             </div>
 
             <div class="flex items-center gap-1.5">
-              <el-button
-                v-if="leftTab === 'notes'"
-                size="small"
-                :type="editingNotes ? 'primary' : 'default'"
-                :plain="editingNotes"
-                :icon="editingNotes ? Check : EditPen"
-                @click="editingNotes = !editingNotes"
-              >
-                {{ editingNotes ? '完成编辑' : '编辑笔记' }}
-              </el-button>
               <el-button size="small" plain :icon="FolderOpened" @click="pickDirForDraft">
                 {{ draft.projectDir ? '更换目录' : '关联本机目录' }}
               </el-button>
@@ -875,7 +1220,7 @@ onBeforeUnmount(() => {
 
           <!-- 目录条 -->
           <div
-            class="px-3 py-2 rounded-xl border text-xs flex items-center justify-between gap-2 shrink-0"
+            class="px-3 py-1.5 rounded-xl border text-xs flex items-center justify-between gap-2 shrink-0"
             :class="draft.projectDir ? 'bg-blue-50/70 border-blue-200/80 text-blue-800' : 'bg-slate-50 border-dashed border-slate-300 text-slate-500'"
           >
             <div class="flex items-center gap-2 min-w-0">
@@ -889,25 +1234,247 @@ onBeforeUnmount(() => {
             </el-button>
           </div>
 
-          <!-- Tab 1: 业务学习笔记 -->
-          <div v-if="leftTab === 'notes'" class="flex-1 min-h-0 overflow-y-auto pr-1">
-            <el-input
-              v-if="editingNotes"
-              v-model="draft.businessNotes"
-              type="textarea"
-              :autosize="{ minRows: 16, maxRows: 40 }"
-              placeholder="记录由 AI 梳理出的业务背景、核心业务流程、系统架构、技术难点与高频面试问答（支持 Markdown）..."
-            />
-            <div
-              v-else-if="draft.businessNotes.trim()"
-              class="rounded-2xl bg-white border border-slate-200/80 p-5 md-body text-sm leading-7"
-              v-html="renderMd(draft.businessNotes)"
-            />
-            <div v-else class="rounded-2xl border border-dashed border-slate-200 bg-slate-50/50 p-10 text-center space-y-2">
-              <div class="text-sm font-semibold text-slate-700">还没有沉淀业务学习笔记</div>
-              <p class="text-xs text-slate-500">
-                在右侧直接向 AI 提问（例如「帮我梳理核心业务流程与模块划分」），收到回复后点击「追加到业务笔记」即可保存。
-              </p>
+          <!-- Tab 1: 顶层「项目总览」+ 下方自定义业务分组多文档区 -->
+          <div v-if="leftTab === 'notes'" class="flex-1 min-h-0 flex gap-3 overflow-hidden">
+            <!-- 左侧文档列表栏 -->
+            <div class="w-44 xl:w-48 shrink-0 flex flex-col gap-2 border-r border-slate-100 pr-2.5 min-h-0">
+              <div class="flex items-center gap-1.5 shrink-0">
+                <el-input
+                  v-model="docSearch"
+                  size="small"
+                  placeholder="搜索文档/分组..."
+                  :prefix-icon="Search"
+                  clearable
+                  class="flex-1"
+                />
+                <el-tooltip content="新建文档（顶层或自定义分组）" placement="top">
+                  <el-button size="small" type="primary" plain :icon="Plus" @click="openCreateDocModal('')" />
+                </el-tooltip>
+              </div>
+
+              <div class="flex-1 min-h-0 overflow-y-auto space-y-2 pr-0.5">
+                <!-- 顶层直出文档（默认即「项目总览」，无多余目录壳） -->
+                <div v-if="topLevelDocs.length" class="space-y-0.5">
+                  <div
+                    v-for="doc in topLevelDocs"
+                    :key="doc.id"
+                    class="group flex items-center justify-between gap-1 px-2.5 py-2 rounded-xl text-xs cursor-pointer transition"
+                    :class="
+                      doc.id === activeDocId
+                        ? 'bg-blue-50 text-blue-700 font-semibold border border-blue-200/80'
+                        : 'text-slate-700 hover:bg-slate-50 border border-transparent'
+                    "
+                    @click="selectDoc(doc)"
+                  >
+                    <div class="flex items-center gap-1.5 min-w-0 flex-1">
+                      <span
+                        class="w-1.5 h-1.5 rounded-full shrink-0"
+                        :class="doc.content.trim() ? 'bg-blue-500' : 'bg-slate-300'"
+                      />
+                      <span class="truncate" :title="doc.title">{{ doc.title }}</span>
+                    </div>
+                    <div
+                      class="hidden group-hover:flex items-center shrink-0"
+                      @click.stop
+                    >
+                      <button
+                        type="button"
+                        class="p-0.5 text-slate-400 hover:text-blue-600 cursor-pointer"
+                        title="重命名或移入分组"
+                        @click="openEditDocModal(doc)"
+                      >
+                        <EditPen class="w-3 h-3" />
+                      </button>
+                      <button
+                        v-if="activeProject.docs.length > 1"
+                        type="button"
+                        class="p-0.5 text-slate-400 hover:text-rose-600 cursor-pointer"
+                        title="删除文档"
+                        @click="handleDeleteDoc(doc)"
+                      >
+                        <Delete class="w-3 h-3" />
+                      </button>
+                    </div>
+                  </div>
+                </div>
+
+                <!-- 自定义业务分组（用户创建分组后才展示） -->
+                <div
+                  v-for="section in groupedDocSections"
+                  :key="section.group"
+                  class="pt-1.5 border-t border-slate-100 space-y-0.5"
+                >
+                  <div class="group flex items-center justify-between gap-1 px-1.5 py-1 rounded-lg hover:bg-slate-50">
+                    <button
+                      type="button"
+                      class="flex items-center gap-1 min-w-0 flex-1 text-left text-[11px] font-semibold text-slate-500 hover:text-slate-800 cursor-pointer"
+                      @click="toggleGroupCollapse(section.group)"
+                    >
+                      <el-icon :size="11" class="shrink-0">
+                        <ArrowRight v-if="collapsedGroups[section.group]" />
+                        <ArrowDown v-else />
+                      </el-icon>
+                      <Folder class="w-3 h-3 text-blue-500 shrink-0" />
+                      <span class="truncate" :title="section.group">{{ section.group }}</span>
+                      <span class="text-[10px] text-slate-400 font-normal">({{ section.docs.length }})</span>
+                    </button>
+                    <div class="hidden group-hover:flex items-center gap-0.5 shrink-0">
+                      <button
+                        type="button"
+                        class="p-0.5 text-slate-400 hover:text-blue-600 cursor-pointer"
+                        title="在此分组新建文档"
+                        @click="openCreateDocModal(section.group)"
+                      >
+                        <Plus class="w-3 h-3" />
+                      </button>
+                      <button
+                        type="button"
+                        class="p-0.5 text-slate-400 hover:text-blue-600 cursor-pointer"
+                        title="重命名分组"
+                        @click="handleRenameGroup(section.group)"
+                      >
+                        <EditPen class="w-3 h-3" />
+                      </button>
+                    </div>
+                  </div>
+
+                  <div v-show="!collapsedGroups[section.group]" class="pl-2 space-y-0.5">
+                    <div
+                      v-for="doc in section.docs"
+                      :key="doc.id"
+                      class="group flex items-center justify-between gap-1 px-2 py-1.5 rounded-lg text-xs cursor-pointer transition"
+                      :class="
+                        doc.id === activeDocId
+                          ? 'bg-blue-50 text-blue-700 font-semibold border border-blue-200/80'
+                          : 'text-slate-600 hover:bg-slate-50 border border-transparent'
+                      "
+                      @click="selectDoc(doc)"
+                    >
+                      <div class="flex items-center gap-1.5 min-w-0 flex-1">
+                        <span
+                          class="w-1.5 h-1.5 rounded-full shrink-0"
+                          :class="doc.content.trim() ? 'bg-blue-500' : 'bg-slate-300'"
+                        />
+                        <span class="truncate" :title="doc.title">{{ doc.title }}</span>
+                      </div>
+                      <div class="hidden group-hover:flex items-center shrink-0" @click.stop>
+                        <button
+                          type="button"
+                          class="p-0.5 text-slate-400 hover:text-blue-600 cursor-pointer"
+                          title="重命名或改分组"
+                          @click="openEditDocModal(doc)"
+                        >
+                          <EditPen class="w-3 h-3" />
+                        </button>
+                        <button
+                          type="button"
+                          class="p-0.5 text-slate-400 hover:text-rose-600 cursor-pointer"
+                          title="删除文档"
+                          @click="handleDeleteDoc(doc)"
+                        >
+                          <Delete class="w-3 h-3" />
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                <div
+                  v-if="topLevelDocs.length === 0 && groupedDocSections.length === 0"
+                  class="text-[11px] text-slate-400 text-center py-6"
+                >
+                  未找到匹配文档
+                </div>
+              </div>
+            </div>
+
+            <!-- 右侧当前文档预览/编辑主区域 -->
+            <div v-if="activeDoc" class="flex-1 min-w-0 flex flex-col gap-2 min-h-0 overflow-hidden">
+              <div class="flex flex-wrap items-center justify-between gap-2 shrink-0">
+                <div class="flex items-center gap-1.5 min-w-0">
+                  <span
+                    v-if="activeDoc.group"
+                    class="px-2 py-0.5 rounded-md bg-blue-50 text-blue-700 border border-blue-200/80 text-[11px] font-medium shrink-0"
+                  >
+                    {{ activeDoc.group }}
+                  </span>
+                  <span class="font-bold text-sm text-slate-900 truncate">{{ activeDoc.title }}</span>
+                  <button
+                    type="button"
+                    class="p-1 rounded-md text-slate-400 hover:text-blue-600 hover:bg-blue-50 transition cursor-pointer"
+                    title="修改标题或所属分组"
+                    @click="openEditDocModal(activeDoc)"
+                  >
+                    <EditPen class="w-3.5 h-3.5" />
+                  </button>
+                </div>
+
+                <div class="flex items-center gap-1.5 shrink-0">
+                  <el-button
+                    v-if="editingDoc"
+                    size="small"
+                    plain
+                    :icon="Share"
+                    @click="insertMermaidTemplate('flowchart')"
+                  >
+                    插入流程图模板
+                  </el-button>
+                  <el-button
+                    v-if="editingDoc"
+                    size="small"
+                    plain
+                    :icon="Grid"
+                    @click="insertMermaidTemplate('er')"
+                  >
+                    插入业务表 ER 图模板
+                  </el-button>
+                  <el-button
+                    size="small"
+                    :type="editingDoc ? 'primary' : 'default'"
+                    :plain="editingDoc"
+                    :icon="editingDoc ? Check : EditPen"
+                    @click="editingDoc = !editingDoc"
+                  >
+                    {{ editingDoc ? '预览图表' : '编辑文档' }}
+                  </el-button>
+                </div>
+              </div>
+
+              <div class="flex-1 min-h-0 overflow-y-auto pr-1">
+                <el-input
+                  v-if="editingDoc"
+                  v-model="activeDocContent"
+                  type="textarea"
+                  :autosize="{ minRows: 16, maxRows: 42 }"
+                  placeholder="支持 Markdown 与 ```mermaid 流程图 / erDiagram 业务表关系图，点击上方「预览图表」查看渲染效果..."
+                />
+                <div
+                  v-else-if="activeDocContent.trim()"
+                  class="rounded-2xl bg-white border border-slate-200/80 p-4"
+                >
+                  <MarkdownWithMermaid :content="activeDocContent" />
+                </div>
+                <div
+                  v-else
+                  class="rounded-2xl border border-dashed border-slate-200 bg-slate-50/50 p-8 text-center space-y-3"
+                >
+                  <div class="text-sm font-semibold text-slate-700">「{{ activeDoc.title }}」暂无内容</div>
+                  <p class="text-xs text-slate-500 max-w-sm mx-auto leading-5">
+                    可以在右侧向 AI 提问梳理业务流程或数据库表结构，再一键「追加到当前文档」或「另存为新文档」，也可以直接点击下方开始编写。
+                  </p>
+                  <div class="flex items-center justify-center gap-2 flex-wrap">
+                    <el-button size="small" type="primary" plain :icon="EditPen" @click="editingDoc = true">
+                      开始编写
+                    </el-button>
+                    <el-button size="small" plain :icon="Share" @click="insertMermaidTemplate('flowchart')">
+                      插入流程图模板
+                    </el-button>
+                    <el-button size="small" plain :icon="Grid" @click="insertMermaidTemplate('er')">
+                      插入业务表 ER 图模板
+                    </el-button>
+                  </div>
+                </div>
+              </div>
             </div>
           </div>
 
@@ -974,15 +1541,15 @@ onBeforeUnmount(() => {
         </div>
 
         <!-- 右侧：纯对话式 AI 项目学习助手 -->
-        <div class="lg:col-span-5 app-card p-4 flex flex-col gap-3 min-h-0 overflow-hidden">
-          <div class="flex items-center justify-between gap-2 pb-2.5 border-b border-slate-100 shrink-0">
+        <div class="lg:col-span-5 app-card p-3.5 flex flex-col gap-2.5 min-h-0 overflow-hidden">
+          <div class="flex items-center justify-between gap-2 pb-2 border-b border-slate-100 shrink-0">
             <div class="flex items-center gap-2.5 min-w-0 flex-1">
               <div class="w-8 h-8 rounded-xl bg-gradient-to-br from-blue-600 to-sky-500 text-white flex items-center justify-center shrink-0 shadow-sm">
                 <ChatDotRound class="w-4 h-4" />
               </div>
               <div class="min-w-0">
                 <div class="text-sm font-bold text-slate-900 truncate">AI 项目学习助手</div>
-                <div class="text-[11px] text-slate-500 truncate">通过对话梳理业务、源码架构与面试亮点</div>
+                <div class="text-[11px] text-slate-500 truncate">对话梳理业务流程、ER 表与架构亮点</div>
               </div>
             </div>
 
@@ -1007,7 +1574,7 @@ onBeforeUnmount(() => {
               :class="m.role === 'user' ? 'items-end' : 'items-start'"
             >
               <div
-                class="max-w-[92%] rounded-2xl px-4 py-3 text-[13px] leading-relaxed"
+                class="max-w-[94%] rounded-2xl px-4 py-3 text-[13px] leading-relaxed"
                 :class="
                   m.role === 'user'
                     ? 'bg-blue-600 text-white rounded-br-md shadow-sm'
@@ -1041,23 +1608,38 @@ onBeforeUnmount(() => {
                 />
 
                 <div v-if="m.role === 'user'" class="whitespace-pre-wrap">{{ m.content }}</div>
-                <div v-else class="md-body text-[13px]" v-html="renderMd(m.content)" />
+                <MarkdownWithMermaid v-else :content="m.content" compact />
 
                 <div v-if="m.cancelled" class="mt-1.5 text-[10px] text-amber-600">（本次回复已手动停止）</div>
 
                 <div
                   v-if="m.role === 'assistant' && idx > 0 && m.content.trim()"
-                  class="mt-2.5 pt-2 border-t border-slate-200/75 flex items-center justify-end"
+                  class="mt-2.5 pt-2 border-t border-slate-200/75 flex items-center justify-end gap-1.5 flex-wrap"
                 >
-                  <el-button size="small" type="primary" plain :icon="Notebook" @click="appendReplyToBusinessNotes(m.content)">
-                    追加到业务笔记
+                  <el-button
+                    size="small"
+                    type="primary"
+                    plain
+                    :icon="Notebook"
+                    title="追加到当前文档（追加到业务笔记）"
+                    @click="appendReplyToCurrentDoc(m.content)"
+                  >
+                    追加到当前文档
+                  </el-button>
+                  <el-button
+                    size="small"
+                    plain
+                    :icon="DocumentAdd"
+                    @click="openSaveReplyAsDocModal(m.content)"
+                  >
+                    另存为新文档
                   </el-button>
                 </div>
               </div>
             </div>
 
             <div v-if="chatSending" class="flex flex-col items-start">
-              <div class="max-w-[92%] min-w-[200px] rounded-2xl rounded-bl-md px-4 py-3 text-[13px] bg-white border border-slate-200/90 shadow-2xs text-slate-800 space-y-2.5">
+              <div class="max-w-[94%] min-w-[200px] rounded-2xl rounded-bl-md px-4 py-3 text-[13px] bg-white border border-slate-200/90 shadow-2xs text-slate-800 space-y-2.5">
                 <ToolActivityTimeline v-if="chatActivities.length > 0" :activities="chatActivities" :running="true" />
                 <div v-if="!chatStreaming && chatActivities.length === 0" class="flex items-center gap-2 text-slate-500 py-0.5">
                   <span class="typing-dots"><span /><span /><span /></span>
@@ -1092,7 +1674,7 @@ onBeforeUnmount(() => {
                 v-model="chatInput"
                 rows="1"
                 class="w-full min-h-[42px] max-h-[160px] overflow-y-auto resize-none border-0 outline-none bg-transparent text-[13px] leading-6 text-slate-800 placeholder:text-slate-400 disabled:opacity-60"
-                placeholder="让 AI 梳理核心业务流程、系统架构、模块职责，或提炼面试亮点..."
+                placeholder="让 AI 梳理业务流程、画 Mermaid 流程图或业务表 ER 图..."
                 :disabled="chatSending"
                 @input="autoResizeChatInput"
                 @keydown="handleChatKeydown"
@@ -1101,7 +1683,7 @@ onBeforeUnmount(() => {
               <div class="flex items-center justify-between gap-2 pt-1.5 mt-1 border-t border-slate-100/80">
                 <div class="flex items-center gap-1 min-w-0">
                   <ModelSwitcher :disabled="chatSending" placement="top-start" compact />
-                  <el-tooltip content="上传参考文档（需求文档 / 设计稿 / 笔记）" placement="top">
+                  <el-tooltip content="上传参考文档（需求文档 / 设计稿 / 表结构 SQL）" placement="top">
                     <button
                       type="button"
                       class="w-8 h-8 rounded-full flex items-center justify-center text-slate-500 hover:text-blue-600 hover:bg-blue-50 transition cursor-pointer disabled:opacity-40"
@@ -1191,6 +1773,42 @@ onBeforeUnmount(() => {
         </div>
       </div>
     </el-drawer>
+
+    <!-- 新建 / 编辑文档弹窗（含另存为新文档） -->
+    <el-dialog
+      v-model="docModalVisible"
+      :title="docModalMode === 'edit' ? '编辑文档信息' : docModalMode === 'save-from-ai' ? '另存为新文档' : '新建项目文档'"
+      width="460px"
+    >
+      <el-form label-position="top">
+        <el-form-item label="文档标题">
+          <el-input
+            v-model="docModalForm.title"
+            placeholder="例如：下单流程图 / 订单核心表结构 / 支付回调机制"
+            @keyup.enter="confirmDocModal"
+          />
+        </el-form-item>
+        <el-form-item label="所属业务分组（可选，留空放在顶层）">
+          <el-select
+            v-model="docModalForm.group"
+            filterable
+            allow-create
+            default-first-option
+            clearable
+            placeholder="留空放在顶层，或选择/直接输入新分组名称（如：订单业务）"
+            class="w-full"
+          >
+            <el-option v-for="g in existingGroups" :key="g" :label="g" :value="g" />
+          </el-select>
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button @click="docModalVisible = false">取消</el-button>
+        <el-button type="primary" @click="confirmDocModal">
+          {{ docModalMode === 'edit' ? '保存修改' : '确认创建' }}
+        </el-button>
+      </template>
+    </el-dialog>
 
     <!-- 新建项目弹窗 -->
     <el-dialog v-model="createDialogVisible" title="新建项目" width="520px" :close-on-click-modal="false">

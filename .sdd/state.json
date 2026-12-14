@@ -1,29 +1,19 @@
 {
-  "active_feature": "resume-chat-history-and-ui-polish",
-  "phase": "DONE",
-  "spec_approved": true,
-  "red_verified": true,
-  "green_verified": true,
-  "updated_at": "2026-12-15T02:11:00+08:00",
+  "active_feature": "workspace-consolidation-and-closed-loop-redesign",
+  "phase": "SPEC_REVIEW",
+  "spec_approved": false,
+  "red_verified": false,
+  "green_verified": false,
+  "updated_at": "2026-12-15T02:42:00+08:00",
   "history": [
-    {
-      "phase": "SPEC_REVIEW",
-      "action": "approved",
-      "at": "2026-12-15T02:05:00+08:00"
-    },
-    {
-      "phase": "TDD_RED",
-      "action": "red_verified",
-      "at": "2026-12-15T02:06:00+08:00"
-    },
-    {
-      "phase": "TDD_GREEN",
-      "action": "green_verified",
-      "at": "2026-12-15T02:10:00+08:00"
-    },
     {
       "feature": "resume-chat-history-and-ui-polish",
       "completed_at": "2026-12-15T02:11:00+08:00",
+      "status": "DONE"
+    },
+    {
+      "feature": "project-multi-docs-workspace",
+      "completed_at": "2026-12-15T02:40:00+08:00",
       "status": "DONE"
     }
   ]
