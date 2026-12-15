@@ -3,18 +3,17 @@ import { markRaw, onBeforeUnmount, onMounted, ref, type Component } from 'vue';
 import { ElMessage } from 'element-plus';
 import {
   ArrowDown,
-  House, Reading, Suitcase, TrendCharts,
   Cpu,
-  DataAnalysis,
   Document,
-  EditPen,
   Expand,
   Fold,
   FolderOpened,
+  House,
   Microphone,
   Notebook,
+  Reading,
   Refresh,
-  User,
+  Suitcase,
 } from '@element-plus/icons-vue';
 import type { UnlistenFn } from '@tauri-apps/api/event';
 import {
@@ -23,22 +22,18 @@ import {
   type UpdateDownloadProgress,
 } from './api/tauri';
 import { useAiProviderStore } from './utils/aiProviderStore';
-import JobsView from './views/JobsView.vue';
-import LibraryView from './views/LibraryView.vue';
-import TodayView from './views/TodayView.vue';
 import { now } from './utils/training';
-import PracticeView from './views/PracticeView.vue';
-import HallView from './views/HallView.vue';
-import InterviewView from './views/InterviewView.vue';
-import InterviewersView from './views/InterviewersView.vue';
-import KnowledgeView from './views/KnowledgeView.vue';
+import TodayView from './views/TodayView.vue';
 import ProjectsView from './views/ProjectsView.vue';
 import ResumeView from './views/ResumeView.vue';
-import QuizView from './views/QuizView.vue';
-import HistoryView from './views/HistoryView.vue';
+import InterviewHubView, { type InterviewSubTab } from './views/InterviewHubView.vue';
+import QuestionHubView, { type QuestionSubTab } from './views/QuestionHubView.vue';
+import JobsView from './views/JobsView.vue';
+import InterviewView from './views/InterviewView.vue';
+import KnowledgeView from './views/KnowledgeView.vue';
 import AiSettingsView from './views/AiSettingsView.vue';
 
-type TabKey = 'jobs' | 'library' | 'growth' | 'today' | 'practice' | 'projects' | 'hall' | 'interview' | 'interviewers' | 'knowledge' | 'resume' | 'quiz' | 'history' | 'ai-settings';
+type TabKey = 'today' | 'projects' | 'resume' | 'hall' | 'library' | 'jobs' | 'interview' | 'knowledge' | 'ai-settings';
 
 const SIDEBAR_COLLAPSED_KEY = 'mianshi.sidebar.collapsed';
 
@@ -64,12 +59,47 @@ function toggleSidebar() {
 
 const focused = ref(false);
 const activeTab = ref<TabKey>('today');
+const interviewSubTab = ref<InterviewSubTab>('hall');
+const questionSubTab = ref<QuestionSubTab>('practice');
 const activeSessionId = ref<number | null>(null);
 const { activeProvider, refreshProviders } = useAiProviderStore();
 const incomingCard = ref<{ question: string; answer: string }>();
+
 function collectCard(question: string, answer: string) {
   incomingCard.value = { question, answer };
-  activeTab.value = 'practice';
+  questionSubTab.value = 'practice';
+  activeTab.value = 'library';
+}
+
+function navigateFromToday(
+  targetTab: 'practice' | 'projects' | 'resume' | 'hall' | 'quiz' | 'history' | 'jobs' | 'library',
+) {
+  if (targetTab === 'practice') {
+    questionSubTab.value = 'practice';
+    activeTab.value = 'library';
+    return;
+  }
+  if (targetTab === 'quiz') {
+    questionSubTab.value = 'quiz';
+    activeTab.value = 'library';
+    return;
+  }
+  if (targetTab === 'library') {
+    questionSubTab.value = 'library';
+    activeTab.value = 'library';
+    return;
+  }
+  if (targetTab === 'history') {
+    interviewSubTab.value = 'history';
+    activeTab.value = 'hall';
+    return;
+  }
+  if (targetTab === 'hall') {
+    interviewSubTab.value = 'hall';
+    activeTab.value = 'hall';
+    return;
+  }
+  activeTab.value = targetTab;
 }
 
 const focusQuestion = ref('');
@@ -84,20 +114,18 @@ const updateInfo = ref<UpdateCheckResult | null>(null);
 const downloadProgress = ref<UpdateDownloadProgress>({ downloaded: 0, total: 0, percent: 0 });
 let unlistenProgress: UnlistenFn | null = null;
 
+// 精简后的 6 大核心工作台
 const primaryNavItems: Array<{ key: TabKey; label: string; icon: Component }> = [
-  { key: 'today', label: '今日备战', icon: markRaw(House) },
+  { key: 'today', label: '今日总览', icon: markRaw(House) },
   { key: 'projects', label: '项目管理', icon: markRaw(Notebook) },
   { key: 'resume', label: '简历中心', icon: markRaw(Document) },
   { key: 'hall', label: '模拟面试', icon: markRaw(Microphone) },
-  { key: 'library', label: '面试题库', icon: markRaw(Reading) },
-  { key: 'practice', label: '背题训练', icon: markRaw(EditPen) },
+  { key: 'library', label: '题库与刷题', icon: markRaw(Reading) },
   { key: 'jobs', label: '求职管理', icon: markRaw(Suitcase) },
-  { key: 'growth', label: '成长分析', icon: markRaw(TrendCharts) },
-  { key: 'history', label: '复盘历史', icon: markRaw(DataAnalysis) },
 ];
 
+// 精简后的 2 项底层资源与引擎配置
 const configNavItems: Array<{ key: TabKey; label: string; icon: Component }> = [
-  { key: 'interviewers', label: '面试官管理', icon: markRaw(User) },
   { key: 'knowledge', label: '本地资料库', icon: markRaw(FolderOpened) },
   { key: 'ai-settings', label: 'AI 引擎配置', icon: markRaw(Cpu) },
 ];
@@ -182,13 +210,15 @@ async function openReleasePage() {
 const finishedSessionId = ref<number | null>(null);
 function practiceFocus(text: string) {
   focusQuestion.value = text;
+  interviewSubTab.value = 'hall';
   activeTab.value = 'hall';
 }
 
 function showReport() {
   finishedSessionId.value = activeSessionId.value;
   activeSessionId.value = null;
-  activeTab.value = 'history';
+  interviewSubTab.value = 'history';
+  activeTab.value = 'hall';
 }
 
 function openSession(sessionId: number) {
@@ -200,12 +230,13 @@ function launchFromResume(payload: { candidateName: string; resumeText: string }
   focusQuestion.value = '';
   presetCandidateName.value = payload.candidateName;
   presetResumeText.value = payload.resumeText;
+  interviewSubTab.value = 'hall';
   activeTab.value = 'hall';
 }
 
 let clockTimer: number;
 onMounted(async () => {
-  clockTimer = window.setInterval(() => now.value = Date.now(), 30000);
+  clockTimer = window.setInterval(() => (now.value = Date.now()), 30000);
   await refreshActiveProvider();
   try {
     appVersion.value = await tauriApi.getAppVersion();
@@ -231,9 +262,9 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="h-screen w-screen flex overflow-hidden bg-blue-mesh text-slate-900 select-none">
-    <!-- 左侧纯白极简桌面导航栏（支持一键收缩） -->
+    <!-- 左侧纯白极简桌面导航栏（6+2 精简结构 + 一键收缩） -->
     <aside
-      v-show="!focused || activeTab !== 'practice'"
+      v-show="!focused || activeTab !== 'library' || questionSubTab !== 'practice'"
       class="shrink-0 bg-white/95 backdrop-blur border-r border-slate-200/80 flex flex-col h-full transition-[width] duration-200"
       :class="sidebarCollapsed ? 'w-[68px]' : 'w-52 xl:w-56'"
     >
@@ -340,7 +371,7 @@ onBeforeUnmount(() => {
             class="w-full flex items-center justify-between px-3 py-1.5 text-[11px] font-semibold uppercase tracking-wider text-slate-400 hover:text-slate-600 transition cursor-pointer"
             @click="configGroupOpen = !configGroupOpen"
           >
-            <span>资源与设置</span>
+            <span>资料与引擎</span>
             <el-icon
               :size="12"
               class="transition-transform duration-200"
@@ -480,35 +511,36 @@ onBeforeUnmount(() => {
       </div>
     </aside>
 
-    <!-- 主内容区（KeepAlive 保活各工作台，切页不丢草稿、刷题进度与扫描结果） -->
+    <!-- 主内容区（KeepAlive 保活各工作台） -->
     <main class="flex-1 min-w-0 h-full overflow-y-auto select-text">
       <KeepAlive>
-        <TodayView v-if="activeTab === 'today'" @go="t => activeTab = t" />
-        <JobsView v-else-if="activeTab === 'jobs'" @practice="practiceFocus" />
-        <LibraryView v-else-if="activeTab === 'library' || activeTab === 'growth'" :analysis="activeTab === 'growth'"
-          @go="t => activeTab = t" @add="collectCard('', '')" />
-        <PracticeView v-model:focused="focused" v-else-if="activeTab === 'practice'" :incoming="incomingCard" @practice="practiceFocus" />
-        <HallView
+        <TodayView v-if="activeTab === 'today'" @go="navigateFromToday" />
+        <ProjectsView v-else-if="activeTab === 'projects'" />
+        <ResumeView v-else-if="activeTab === 'resume'" @launch-interview="launchFromResume" />
+        <InterviewHubView
           v-else-if="activeTab === 'hall'"
-          :active-provider="activeProvider"
+          v-model:sub-tab="interviewSubTab"
           v-model:focus="focusQuestion"
+          :active-provider="activeProvider"
           :preset-candidate-name="presetCandidateName"
           :preset-resume-text="presetResumeText"
+          :finished-id="finishedSessionId"
           @open-session="openSession"
           @go-tab="(t) => (activeTab = t)"
-        />
-        <ProjectsView v-else-if="activeTab === 'projects'" />
-        <InterviewersView v-else-if="activeTab === 'interviewers'" />
-        <KnowledgeView v-else-if="activeTab === 'knowledge'" />
-        <ResumeView v-else-if="activeTab === 'resume'" @launch-interview="launchFromResume" />
-        <QuizView @collect="collectCard" v-else-if="activeTab === 'quiz'" />
-        <HistoryView
-          v-else-if="activeTab === 'history'"
-          :finished-id="finishedSessionId"
           @opened="finishedSessionId = null"
           @collect="collectCard"
-          @resume-session="openSession"
         />
+        <QuestionHubView
+          v-else-if="activeTab === 'library'"
+          v-model:sub-tab="questionSubTab"
+          v-model:focused="focused"
+          :incoming="incomingCard"
+          @practice="practiceFocus"
+          @collect="collectCard"
+          @open-history="() => { interviewSubTab = 'history'; activeTab = 'hall'; }"
+        />
+        <JobsView v-else-if="activeTab === 'jobs'" @practice="practiceFocus" @collect="collectCard" />
+        <KnowledgeView v-else-if="activeTab === 'knowledge'" />
         <AiSettingsView v-else-if="activeTab === 'ai-settings'" @updated="refreshActiveProvider" />
       </KeepAlive>
       <InterviewView

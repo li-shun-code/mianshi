@@ -145,7 +145,6 @@ async function renderAllMermaid() {
         [seg.key]: { svg, error: '', loading: false },
       };
     } catch (err) {
-      // 清理 mermaid 失败时可能残留的临时节点
       const orphan = document.getElementById(`d${id}`);
       if (orphan) orphan.remove();
       diagramStates.value = {
@@ -206,12 +205,12 @@ onMounted(() => {
 </script>
 
 <template>
-  <div class="mmd-container space-y-3">
+  <div class="mmd-container space-y-4">
     <template v-for="seg in segments" :key="seg.key">
       <div
         v-if="seg.type === 'markdown'"
-        class="md-body text-slate-700 leading-relaxed"
-        :class="compact ? 'text-[13px]' : 'text-[13.5px]'"
+        class="mmd-prose md-body text-slate-800"
+        :class="compact ? 'mmd-prose-compact text-[13px]' : 'mmd-prose-doc text-[14.5px]'"
         v-html="seg.html"
       />
 
@@ -219,8 +218,8 @@ onMounted(() => {
         v-else
         class="rounded-xl border border-blue-200/80 bg-white overflow-hidden shadow-2xs"
       >
-        <div class="px-3 py-1.5 bg-blue-50/70 border-b border-blue-100 flex items-center justify-between gap-2">
-          <span class="text-[11px] font-semibold text-blue-700 flex items-center gap-1.5">
+        <div class="px-3.5 py-2 bg-blue-50/70 border-b border-blue-100 flex items-center justify-between gap-2">
+          <span class="text-xs font-semibold text-blue-700 flex items-center gap-1.5">
             <span class="w-1.5 h-1.5 rounded-full bg-blue-500" />
             {{ detectDiagramTitle(seg.raw) }}
           </span>
@@ -254,17 +253,17 @@ onMounted(() => {
 
         <div
           v-else-if="diagramStates[seg.key]?.error"
-          class="p-3 bg-amber-50/60 space-y-2"
+          class="p-3.5 bg-amber-50/60 space-y-2"
         >
           <div class="text-xs text-amber-700 font-medium">
             Mermaid 语法解析失败，已保留源码展示：{{ diagramStates[seg.key].error }}
           </div>
-          <pre class="text-xs font-mono text-slate-700 bg-white border border-amber-200/80 rounded-lg p-2.5 overflow-x-auto whitespace-pre">{{ seg.raw }}</pre>
+          <pre class="text-xs font-mono text-slate-700 bg-white border border-amber-200/80 rounded-lg p-3 overflow-x-auto whitespace-pre">{{ seg.raw }}</pre>
         </div>
 
         <div
           v-else-if="diagramStates[seg.key]?.svg"
-          class="mmd-svg-wrap p-3 overflow-x-auto bg-white flex justify-center cursor-zoom-in"
+          class="mmd-svg-wrap p-4 overflow-x-auto bg-white flex justify-center cursor-zoom-in"
           @click="openZoom(seg)"
           v-html="diagramStates[seg.key].svg"
         />
@@ -338,5 +337,108 @@ onMounted(() => {
 .mmd-zoom-canvas :deep(svg) {
   max-width: none;
   height: auto;
+}
+
+/* 飞书/Notion 风格文档正文排版增强 */
+.mmd-prose-doc {
+  line-height: 1.85;
+  color: #1e293b;
+}
+
+.mmd-prose-doc :deep(h1) {
+  font-size: 1.5rem;
+  font-weight: 700;
+  color: #0f172a;
+  margin: 0.25rem 0 1rem;
+  padding-bottom: 0.5rem;
+  border-bottom: 1px solid #e2e8f0;
+}
+
+.mmd-prose-doc :deep(h2) {
+  font-size: 1.2rem;
+  font-weight: 700;
+  color: #0f172a;
+  margin: 1.5rem 0 0.75rem;
+  padding-bottom: 0.35rem;
+  border-bottom: 1px solid #f1f5f9;
+}
+
+.mmd-prose-doc :deep(h3) {
+  font-size: 1.02rem;
+  font-weight: 700;
+  color: #1d4ed8;
+  margin: 1.15rem 0 0.5rem;
+}
+
+.mmd-prose-doc :deep(p) {
+  margin: 0.6rem 0;
+}
+
+.mmd-prose-doc :deep(ul),
+.mmd-prose-doc :deep(ol) {
+  margin: 0.65rem 0;
+  padding-left: 1.5rem;
+}
+
+.mmd-prose-doc :deep(li) {
+  margin: 0.3rem 0;
+}
+
+.mmd-prose-doc :deep(blockquote) {
+  margin: 0.9rem 0;
+  padding: 0.65rem 1rem;
+  border-left: 3px solid #2563eb;
+  background: #f8fafc;
+  border-radius: 0 0.5rem 0.5rem 0;
+  color: #334155;
+}
+
+.mmd-prose-doc :deep(pre) {
+  margin: 0.9rem 0;
+  padding: 0.9rem 1rem;
+  border-radius: 0.75rem;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  overflow-x: auto;
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.mmd-prose-doc :deep(code) {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+.mmd-prose-doc :deep(:not(pre) > code) {
+  background: #eff6ff;
+  color: #1d4ed8;
+  padding: 0.1rem 0.35rem;
+  border-radius: 0.35rem;
+  font-size: 0.9em;
+}
+
+.mmd-prose-doc :deep(table) {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 1rem 0;
+  font-size: 13.5px;
+}
+
+.mmd-prose-doc :deep(th) {
+  background: #eff6ff;
+  color: #1e3a8a;
+  font-weight: 600;
+  text-align: left;
+  padding: 0.55rem 0.75rem;
+  border: 1px solid #dbeafe;
+}
+
+.mmd-prose-doc :deep(td) {
+  padding: 0.55rem 0.75rem;
+  border: 1px solid #e2e8f0;
+  vertical-align: top;
+}
+
+.mmd-prose-doc :deep(tr:nth-child(even) td) {
+  background: #f8fafc;
 }
 </style>

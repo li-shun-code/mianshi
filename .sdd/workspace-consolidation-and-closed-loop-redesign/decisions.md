@@ -23,3 +23,12 @@
 - **Decision**: 移除大面积纯装饰背景，改版为紧凑高密度的「今日总览」仪表盘：展示目标岗位与倒计时、4 项核心实时指标（即将到来的面试/求职进度、项目管理与文档总数、今日待复习与薄弱题数、最近模拟面试评分）、待办快捷入口与近期面试日程提醒。
 - **Rejected Alternatives**: 移除首页直接进项目管理；保持旧版不变。
 - **Impact**: `src/views/TodayView.vue`。
+
+## DEC-004: 项目文档「最多两栏」大阅读区重构 + AI 覆盖/追加/撤回与历史快照
+- **Date**: 2026-12-15
+- **Context**: 用户实际体验后反馈两个核心痛点：（1）应用侧边栏 + 文档目录 + 文档正文 + AI 对话四栏并排，导致中间正文被挤成极窄一条根本没法阅读；（2）AI 回复只有「追加」按钮，反复迭代导致正文越堆越乱，且点错无法撤回。
+- **Decision**:
+  1. **彻底打破三/四栏挤压（最多两栏原则）**：项目详情页默认采用 **「左侧文档目录 + 右侧超宽文档阅读主区」**（AI 助手默认收起，点击顶栏「AI 助手」按钮滑出/展开右侧面板，且打开 AI 助手时自动收起文档目录，也可手动切换目录抽屉/折叠，保证正文区域任何时候都宽敞可读）。同步强化 `MarkdownWithMermaid` 飞书/Notion 风格阅读排版（清晰标题层级、字号与行高、表格、代码块、引用块）。
+  2. **AI 写入防误触与版本保护**：`ProjectDocRecord` 增加 `snapshots` 历史快照（自动保留最近 10 次修改前正文），提供 `replaceProjectDocContent` 与 `restoreProjectDocSnapshot` 纯函数；AI 回复支持「覆盖当前文档」（带确认）、「追加到末尾」、「另存为新文档」三种写入方式，文档顶栏直接提供「撤回上次写入」与「历史版本」一键回滚。
+- **Rejected Alternatives**: 维持三栏固定并排仅加一个小按钮（默认依然极窄）。
+- **Impact**: `src/utils/projectStore.ts`、`src/components/MarkdownWithMermaid.vue`、`src/views/ProjectsView.vue`。

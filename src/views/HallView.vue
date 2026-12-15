@@ -1,11 +1,12 @@
 <script setup lang="ts">
-import { onActivated, ref, watch } from 'vue';
+import { onActivated, onMounted, ref, watch } from 'vue';
 import { ElMessage } from 'element-plus';
 import {
   ArrowRight,
   Cpu,
   Document,
   FolderOpened,
+  Notebook,
   Paperclip,
 } from '@element-plus/icons-vue';
 import {
@@ -15,6 +16,11 @@ import {
   type ResumeSummary,
 } from '../api/tauri';
 import { resumeToPlainText, type ResumeContent } from '../utils/resumeTemplates';
+import {
+  exportProjectDocsToMarkdown,
+  loadProjects,
+  type ProjectRecord,
+} from '../utils/projectStore';
 
 const props = defineProps<{
   focus: string;
@@ -31,6 +37,7 @@ const emit = defineEmits<{
 
 const interviewers = ref<InterviewerView[]>([]);
 const resumes = ref<ResumeSummary[]>([]);
+const projects = ref<ProjectRecord[]>([]);
 const mode = ref('综合面试');
 const modes = [
   ['综合面试', '从自我介绍到岗位能力'],
@@ -44,8 +51,10 @@ const selectedInterviewer = ref<InterviewerView | null>(null);
 const candidateName = ref('候选人');
 const resumeText = ref('');
 const selectedResumeId = ref<number | undefined>(undefined);
+const selectedProjectIds = ref<string[]>([]);
 
 async function loadData() {
+  projects.value = loadProjects();
   try {
     const [iv, rs] = await Promise.all([
       tauriApi.listInterviewers(),
@@ -74,6 +83,7 @@ function openStartDialog(item: InterviewerView) {
     emit('go-tab', 'ai-settings');
     return;
   }
+  projects.value = loadProjects();
   selectedInterviewer.value = item;
   startDialogVisible.value = true;
 }
@@ -110,18 +120,36 @@ async function importLocalResumeFile() {
   }
 }
 
+function buildSelectedProjectsContext(): string {
+  if (!selectedProjectIds.value.length) return '';
+  const blocks: string[] = [];
+  for (const pid of selectedProjectIds.value) {
+    const proj = projects.value.find((p) => p.id === pid);
+    if (!proj) continue;
+    const md = exportProjectDocsToMarkdown(proj).slice(0, 2600);
+    blocks.push(md);
+  }
+  if (!blocks.length) return '';
+  return `【关联项目深度文档（请围绕真实业务流程、数据库表结构与架构取舍深度追问）】\n${blocks.join('\n\n---\n\n')}`;
+}
+
 async function startInterview() {
   if (!selectedInterviewer.value) return;
   starting.value = true;
   try {
     const direction = modes.find(([name]) => name === mode.value)!;
     const focus = [mode.value === '综合面试' ? '' : direction.join('，'), props.focus.trim()].filter(Boolean).join('\n');
+    const projectDocsContext = buildSelectedProjectsContext();
+
+    const sections: string[] = [];
+    if (focus) sections.push(`【本轮练习重点，请围绕此内容提问并追问】\n${focus}`);
+    if (resumeText.value.trim()) sections.push(`【简历】\n${resumeText.value.trim()}`);
+    if (projectDocsContext) sections.push(projectDocsContext);
+
     const sid = await tauriApi.startInterview(
       selectedInterviewer.value.id,
       candidateName.value,
-      focus
-        ? `【本轮练习重点，请围绕此内容提问并追问】${focus}\n【简历】\n${resumeText.value}`
-        : resumeText.value,
+      sections.join('\n\n'),
     );
     startDialogVisible.value = false;
     mode.value = '综合面试';
@@ -140,38 +168,53 @@ function difficultyTagType(d: string): 'success' | 'primary' | 'warning' | 'dang
   return 'primary';
 }
 
-
+onMounted(loadData);
 onActivated(loadData);
 </script>
 
 <template>
-  <div class="max-w-7xl mx-auto px-6 py-6 space-y-6">
+  <div class="max-w-7xl mx-auto px-6 py-5 space-y-5">
     <header class="flex justify-between items-center">
-      <h1 class="text-2xl font-bold">模拟面试</h1>
       <div>
-        <el-button :icon="Document" @click="emit('go-tab','resume')">简历中心</el-button>
-        <el-button :icon="Cpu" @click="emit('go-tab','ai-settings')">{{ activeProvider?.name || '接入 AI' }}</el-button>
+        <h1 class="text-xl font-bold text-slate-900">模拟面试</h1>
+        <p class="text-xs text-slate-500 mt-1">支持带入简历与「项目管理」沉淀的业务流程图、表结构文档进行深度拷打</p>
+      </div>
+      <div class="flex items-center gap-2">
+        <el-button size="small" :icon="Document" @click="emit('go-tab', 'resume')">简历中心</el-button>
+        <el-button size="small" :icon="Cpu" @click="emit('go-tab', 'ai-settings')">{{ activeProvider?.name || '接入 AI' }}</el-button>
       </div>
     </header>
+
     <section class="app-card p-5">
-      <h2 class="font-semibold mb-4">这次想练什么？</h2>
+      <h2 class="font-semibold text-sm text-slate-900 mb-3.5">这次想练什么？</h2>
       <div class="grid grid-cols-2 lg:grid-cols-4 gap-3">
-        <button v-for="[name, desc] in modes" :key="name" :aria-label="name" :aria-pressed="name === mode"
+        <button
+          v-for="[name, desc] in modes"
+          :key="name"
+          :aria-label="name"
+          :aria-pressed="name === mode"
           class="flex flex-col p-3.5 rounded-xl border text-left transition cursor-pointer hover:border-blue-400"
           :class="name === mode ? 'bg-blue-50 border-blue-500 text-blue-800 shadow-2xs' : 'bg-white border-slate-200 hover:bg-slate-50/70'"
-          @click="mode = name">
+          @click="mode = name"
+        >
           <strong class="text-sm">{{ name }}</strong>
           <span class="block text-xs text-slate-500 leading-5 mt-1">{{ desc }}</span>
         </button>
       </div>
-      <label class="block mt-4 text-sm">
+      <label class="block mt-4 text-xs font-medium text-slate-700">
         <span>练习重点（可选）</span>
-        <el-input class="mt-2" :model-value="focus" @update:model-value="emit('update:focus', $event)"
-          type="textarea" :rows="2" placeholder="输入岗位要求或想练的题目" />
+        <el-input
+          class="mt-1.5"
+          :model-value="focus"
+          @update:model-value="emit('update:focus', $event)"
+          type="textarea"
+          :rows="2"
+          placeholder="输入目标岗位要求、想深挖的项目模块或指定题目"
+        />
       </label>
-      <p v-if="focus.length > 500" class="mt-2 text-amber-700 text-sm">建议将重点精简到 500 字以内，给面试官留出更多简历阅读空间。</p>
-      <p v-if="resumeText" class="mt-3 text-sm text-teal-700">已带入 {{ candidateName }} 的简历，可在开始前核对。</p>
-      <p v-if="!activeProvider" class="mt-3 text-sm text-slate-500">首次面试请先接入 AI，配置后回到这里继续。</p>
+      <p v-if="focus.length > 500" class="mt-2 text-amber-700 text-xs">建议将重点精简到 500 字以内，给面试官留出更多简历阅读空间。</p>
+      <p v-if="resumeText" class="mt-2.5 text-xs text-blue-700 font-medium">已带入 {{ candidateName }} 的简历，可在开始前核对并勾选关联项目文档。</p>
+      <p v-if="!activeProvider" class="mt-2.5 text-xs text-amber-700">首次面试请先接入 AI，配置后回到这里继续。</p>
     </section>
 
     <!-- 面试官卡片区 -->
@@ -183,7 +226,7 @@ onActivated(loadData);
         </el-button>
       </div>
 
-      <el-button v-if="!interviewers.length" @click="emit('go-tab','interviewers')">添加第一位面试官</el-button>
+      <el-button v-if="!interviewers.length" @click="emit('go-tab', 'interviewers')">添加第一位面试官</el-button>
       <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
         <div
           v-for="item in interviewers"
@@ -240,15 +283,40 @@ onActivated(loadData);
     <el-dialog
       v-model="startDialogVisible"
       :title="selectedInterviewer ? `向 ${selectedInterviewer.name} 发起面试` : '发起面试'"
-      width="560px" top="4vh" append-to-body
+      width="580px"
+      top="4vh"
+      append-to-body
     >
       <el-form label-position="top" class="space-y-2">
-        <p class="text-sm mb-3">{{ mode }} · 练习重点和简历将发送给 {{ activeProvider?.name }}</p>
+        <p class="text-xs text-slate-500 mb-3">{{ mode }} · 练习重点、简历与关联项目文档将发送给 {{ activeProvider?.name }}</p>
         <el-form-item label="本轮练习重点（可选）">
-          <el-input :model-value="focus" @update:model-value="emit('update:focus', $event)" type="textarea" placeholder="确认本轮练习重点" />
+          <el-input :model-value="focus" @update:model-value="emit('update:focus', $event)" type="textarea" :rows="2" placeholder="确认本轮练习重点" />
         </el-form-item>
         <el-form-item label="你的称呼">
           <el-input v-model="candidateName" placeholder="例如：李明" />
+        </el-form-item>
+
+        <el-form-item v-if="projects.length > 0" label="关联项目管理文档（可选，让面试官按真实业务流程与表结构深挖）">
+          <el-select
+            v-model="selectedProjectIds"
+            multiple
+            clearable
+            collapse-tags
+            collapse-tags-tooltip
+            placeholder="勾选要被深挖的项目（自动带入项目总览与业务分组文档）"
+            class="w-full"
+          >
+            <el-option
+              v-for="p in projects"
+              :key="p.id"
+              :label="`${p.name}（${p.docs.length} 篇文档）`"
+              :value="p.id"
+            />
+          </el-select>
+          <div v-if="selectedProjectIds.length" class="text-[11px] text-blue-600 mt-1 flex items-center gap-1">
+            <Notebook class="w-3.5 h-3.5" />
+            已选 {{ selectedProjectIds.length }} 个项目，开场后 AI 将结合你的真实业务文档逐层追问
+          </div>
         </el-form-item>
 
         <el-form-item v-if="resumes.length > 0" label="从简历中心快速带入">

@@ -1,5 +1,12 @@
 import type { ResumeContent } from './resumeTemplates';
 
+export interface ProjectDocSnapshot {
+  id: string;
+  content: string;
+  reason: string;
+  createdAt: string;
+}
+
 export interface ProjectDocRecord {
   id: string;
   title: string;
@@ -7,6 +14,8 @@ export interface ProjectDocRecord {
   group: string;
   content: string;
   updatedAt: string;
+  /** 历史版本快照（倒序，最多保留 10 份） */
+  snapshots?: ProjectDocSnapshot[];
 }
 
 export interface ProjectRecord {
@@ -48,6 +57,7 @@ export interface StorageLike {
 
 export const PROJECTS_STORAGE_KEY = 'mianshi.projects.v1';
 export const DEFAULT_OVERVIEW_DOC_TITLE = '项目总览';
+const MAX_DOC_SNAPSHOTS = 10;
 
 function resolveStorage(storage?: StorageLike): StorageLike | null {
   if (storage) return storage;
@@ -69,6 +79,10 @@ function makeDocId(): string {
   return `doc_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
 }
 
+function makeSnapshotId(): string {
+  return `snap_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+}
+
 function normalizeHighlights(list?: string[]): string[] {
   if (!Array.isArray(list)) return [];
   return list.map((x) => String(x || '').trim()).filter(Boolean);
@@ -88,6 +102,22 @@ function normalizeLinkedIds(list?: number[]): number[] {
   return out;
 }
 
+function normalizeSnapshots(raw: unknown): ProjectDocSnapshot[] {
+  if (!Array.isArray(raw)) return [];
+  const out: ProjectDocSnapshot[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Record<string, unknown>;
+    out.push({
+      id: typeof obj.id === 'string' && obj.id ? obj.id : makeSnapshotId(),
+      content: typeof obj.content === 'string' ? obj.content : '',
+      reason: typeof obj.reason === 'string' && obj.reason ? obj.reason : '历史版本',
+      createdAt: typeof obj.createdAt === 'string' && obj.createdAt ? obj.createdAt : nowIso(),
+    });
+  }
+  return out.slice(0, MAX_DOC_SNAPSHOTS);
+}
+
 function makeDefaultOverviewDoc(content = '', ts = nowIso()): ProjectDocRecord {
   return {
     id: makeDocId(),
@@ -95,6 +125,7 @@ function makeDefaultOverviewDoc(content = '', ts = nowIso()): ProjectDocRecord {
     group: '',
     content: String(content || ''),
     updatedAt: ts,
+    snapshots: [],
   };
 }
 
@@ -113,7 +144,8 @@ function normalizeDocs(
       const group = typeof obj.group === 'string' ? obj.group.trim() : '';
       const content = typeof obj.content === 'string' ? obj.content : '';
       const updatedAt = typeof obj.updatedAt === 'string' && obj.updatedAt ? obj.updatedAt : fallbackTs;
-      cleaned.push({ id, title, group, content, updatedAt });
+      const snapshots = normalizeSnapshots(obj.snapshots);
+      cleaned.push({ id, title, group, content, updatedAt, snapshots });
     }
     if (cleaned.length > 0) return cleaned;
   }
@@ -130,6 +162,22 @@ function resolveActiveDocId(docs: ProjectDocRecord[], candidate?: unknown): stri
     return candidate;
   }
   return docs[0]?.id || '';
+}
+
+function pushSnapshot(
+  existingSnapshots: ProjectDocSnapshot[] | undefined,
+  previousContent: string,
+  reason: string,
+  ts: string,
+): ProjectDocSnapshot[] {
+  const list = Array.isArray(existingSnapshots) ? [...existingSnapshots] : [];
+  const snap: ProjectDocSnapshot = {
+    id: makeSnapshotId(),
+    content: previousContent,
+    reason: reason.trim() || '修改前自动备份',
+    createdAt: ts,
+  };
+  return [snap, ...list].slice(0, MAX_DOC_SNAPSHOTS);
 }
 
 export function loadProjects(storage?: StorageLike): ProjectRecord[] {
@@ -221,7 +269,6 @@ export function updateProject(
     if (patch.docs !== undefined) {
       nextDocs = normalizeDocs(patch.docs, p.businessNotes, ts);
     } else if (patch.businessNotes !== undefined) {
-      // 兼容通过 businessNotes 直接更新：同步写入顶层「项目总览」或首篇文档
       const targetId =
         p.docs.find((d) => !d.group && d.title === DEFAULT_OVERVIEW_DOC_TITLE)?.id || p.docs[0]?.id;
       nextDocs = p.docs.map((d) =>
@@ -279,6 +326,7 @@ export function createProjectDoc(
     group: cleanGroup,
     content: String(content || ''),
     updatedAt: ts,
+    snapshots: [],
   };
   return updateProject(
     projectId,
@@ -293,7 +341,7 @@ export function createProjectDoc(
 export function updateProjectDoc(
   projectId: string,
   docId: string,
-  patch: Partial<Pick<ProjectDocRecord, 'title' | 'group' | 'content'>>,
+  patch: Partial<Pick<ProjectDocRecord, 'title' | 'group' | 'content' | 'snapshots'>>,
   storage?: StorageLike,
 ): ProjectRecord | null {
   const existing = loadProjects(storage).find((p) => p.id === projectId);
@@ -306,10 +354,35 @@ export function updateProjectDoc(
       ...(patch.title !== undefined ? { title: patch.title.trim() || d.title } : {}),
       ...(patch.group !== undefined ? { group: patch.group.trim() } : {}),
       ...(patch.content !== undefined ? { content: String(patch.content) } : {}),
+      ...(patch.snapshots !== undefined ? { snapshots: normalizeSnapshots(patch.snapshots) } : {}),
       updatedAt: ts,
     };
   });
   return updateProject(projectId, { docs: nextDocs }, storage);
+}
+
+export function replaceProjectDocContent(
+  projectId: string,
+  docId: string,
+  nextContent: string,
+  reason = '覆盖写入前自动备份',
+  storage?: StorageLike,
+): ProjectRecord | null {
+  const existing = loadProjects(storage).find((p) => p.id === projectId);
+  if (!existing) return null;
+  const target = existing.docs.find((d) => d.id === docId) || existing.docs[0];
+  if (!target) return existing;
+  const ts = nowIso();
+  const snapshots =
+    target.content !== nextContent
+      ? pushSnapshot(target.snapshots, target.content, reason, ts)
+      : target.snapshots || [];
+  return updateProjectDoc(
+    projectId,
+    target.id,
+    { content: String(nextContent), snapshots },
+    storage,
+  );
 }
 
 export function appendToProjectDoc(
@@ -325,7 +398,38 @@ export function appendToProjectDoc(
   const target = existing.docs.find((d) => d.id === docId) || existing.docs[0];
   if (!target) return existing;
   const merged = target.content.trim() ? `${target.content.trim()}\n\n${clean}` : clean;
-  return updateProjectDoc(projectId, target.id, { content: merged }, storage);
+  const ts = nowIso();
+  const snapshots = pushSnapshot(target.snapshots, target.content, '追加内容前自动备份', ts);
+  return updateProjectDoc(projectId, target.id, { content: merged, snapshots }, storage);
+}
+
+export function restoreProjectDocSnapshot(
+  projectId: string,
+  docId: string,
+  snapshotId?: string,
+  storage?: StorageLike,
+): ProjectRecord | null {
+  const existing = loadProjects(storage).find((p) => p.id === projectId);
+  if (!existing) return null;
+  const target = existing.docs.find((d) => d.id === docId);
+  if (!target || !target.snapshots?.length) return existing;
+
+  const idx = snapshotId
+    ? target.snapshots.findIndex((s) => s.id === snapshotId)
+    : 0;
+  if (idx < 0) return existing;
+
+  const chosen = target.snapshots[idx];
+  const remaining = target.snapshots.filter((_, i) => i !== idx);
+  return updateProjectDoc(
+    projectId,
+    target.id,
+    {
+      content: chosen.content,
+      snapshots: remaining,
+    },
+    storage,
+  );
 }
 
 export function deleteProjectDoc(

@@ -13,8 +13,11 @@ import {
   Delete,
   Document,
   DocumentAdd,
+  DocumentCopy,
   Download,
   EditPen,
+  Expand,
+  Fold,
   Folder,
   FolderOpened,
   Grid,
@@ -49,9 +52,12 @@ import {
   markProjectLinkedResume,
   mergeProjectIntoResumeContent,
   renameProjectDocGroup,
+  replaceProjectDocContent,
+  restoreProjectDocSnapshot,
   updateProject,
   updateProjectDoc,
   type ProjectDocRecord,
+  type ProjectDocSnapshot,
   type ProjectRecord,
 } from '../utils/projectStore';
 import {
@@ -102,7 +108,7 @@ const ER_DIAGRAM_TEMPLATE = [
   '```',
 ].join('\n');
 
-// 视图层级：list（项目卡片列表） / detail（项目学习双栏）
+// 视图层级：list（项目卡片列表） / detail（最多两栏大阅读区工作台）
 const viewMode = ref<'list' | 'detail'>('list');
 const projects = ref<ProjectRecord[]>([]);
 const resumes = ref<ResumeSummary[]>([]);
@@ -110,6 +116,13 @@ const listSearch = ref('');
 const activeProjectId = ref<string | null>(null);
 const leftTab = ref<'notes' | 'profile'>('notes');
 const editingDoc = ref(false);
+
+// 最多两栏布局控制：默认「目录 + 超宽正文」，AI 助手按需一键呼出（打开 AI 时自动收起目录）
+const docTreeOpen = ref(true);
+const aiPanelOpen = ref(false);
+
+// 历史版本快照弹窗
+const snapshotDialogVisible = ref(false);
 
 // 多文档与自定义分组状态
 const activeDocId = ref<string>('');
@@ -127,6 +140,8 @@ const activeDoc = computed<ProjectDocRecord | null>(() => {
     null
   );
 });
+
+const activeDocSnapshots = computed<ProjectDocSnapshot[]>(() => activeDoc.value?.snapshots || []);
 
 const existingGroups = computed<string[]>(() => {
   if (!activeProject.value) return [];
@@ -221,7 +236,7 @@ const syncingResume = ref(false);
 const initialProjectGreeting: ChatMessageRecord = {
   role: 'assistant',
   content:
-    '你好！我是你的 **AI 项目学习助手**。你可以直接和我对话来梳理这个项目：\n- **业务与流程图**：例如「帮我用 Mermaid 流程图梳理下单到支付的完整链路」；\n- **数据库表结构**：例如「帮我画一份核心业务表的 Mermaid ER 图并解释字段关系」；\n- **分模块沉淀**：回复可直接「追加到当前文档」或「另存为新文档」并归入你的自定义业务分组。',
+    '你好！我是你的 **AI 项目学习助手**。你可以直接和我对话来梳理这个项目：\n- **业务与流程图**：例如「帮我用 Mermaid 流程图梳理下单到支付的完整链路」；\n- **数据库表结构**：例如「帮我画一份核心业务表的 Mermaid ER 图并解释字段关系」；\n- **灵活写入不杂乱**：回复支持「覆盖当前文档」「追加到当前文档」或「另存为新文档」，写入前自动备份快照，随时一键撤回。',
 };
 
 const chatHistoryDrawerVisible = ref(false);
@@ -245,6 +260,21 @@ let isHydrating = false;
 const canSendChat = computed(
   () => !chatSending.value && (chatInput.value.trim().length > 0 || chatAttachments.value.length > 0),
 );
+
+function toggleAiPanel() {
+  aiPanelOpen.value = !aiPanelOpen.value;
+  if (aiPanelOpen.value) {
+    // 打开 AI 助手时自动收起左侧目录，保证屏幕最多两栏、正文宽敞
+    docTreeOpen.value = false;
+    scrollChatToBottom();
+  } else {
+    docTreeOpen.value = true;
+  }
+}
+
+function toggleDocTree() {
+  docTreeOpen.value = !docTreeOpen.value;
+}
 
 function chatNamespace(projectId: string): string {
   return `project:${projectId}`;
@@ -348,6 +378,8 @@ function hydrateProject(p: ProjectRecord) {
   activeProjectId.value = p.id;
   docSearch.value = '';
   collapsedGroups.value = {};
+  docTreeOpen.value = true;
+  aiPanelOpen.value = false;
   draft.value = {
     name: p.name,
     role: p.role,
@@ -651,7 +683,7 @@ async function pickDirForDraft() {
   if (!draft.value.name.trim()) {
     draft.value.name = basenameOfPath(dir);
   }
-  ElMessage.success(`已关联目录「${basenameOfPath(dir)}」，可直接和右侧 AI 对话梳理项目`);
+  ElMessage.success(`已关联目录「${basenameOfPath(dir)}」，点击右上角「AI 助手」即可对话梳理项目`);
 }
 
 function confirmCreateProject() {
@@ -766,7 +798,45 @@ async function handleDeleteChatSession(session: ChatSessionRecord) {
   }
 }
 
-// ==================== AI 回复写入文档 ====================
+// ==================== AI 回复写入文档（覆盖 / 追加 / 一键撤回 / 历史快照） ====================
+async function overwriteCurrentDocWithReply(replyText: string) {
+  if (!activeProjectId.value || !activeDocId.value) return;
+  flushActiveDocSave();
+  if (activeDocContent.value.trim()) {
+    try {
+      await ElMessageBox.confirm(
+        `将用本次 AI 回复替换「${activeDoc.value?.title || '当前文档'}」的现有正文。旧内容会自动保存为历史快照，可随时点击「撤回上次写入」还原。`,
+        '覆盖当前文档',
+        {
+          type: 'info',
+          confirmButtonText: '确认覆盖',
+          cancelButtonText: '取消',
+        },
+      );
+    } catch {
+      return;
+    }
+  }
+  const updated = replaceProjectDocContent(
+    activeProjectId.value,
+    activeDocId.value,
+    replyText,
+    'AI 覆盖写入前备份',
+  );
+  if (updated) {
+    const cur = updated.docs.find((d) => d.id === activeDocId.value) || updated.docs[0];
+    isHydrating = true;
+    activeDocContent.value = cur?.content || '';
+    refreshProjects();
+    nextTick(() => {
+      isHydrating = false;
+    });
+    leftTab.value = 'notes';
+    editingDoc.value = false;
+    ElMessage.success(`已覆盖写入「${cur?.title || '当前文档'}」，误操作可随时点击顶部「撤回上次写入」`);
+  }
+}
+
 function appendReplyToCurrentDoc(replyText: string) {
   if (!activeProjectId.value || !activeDocId.value) return;
   flushActiveDocSave();
@@ -781,7 +851,24 @@ function appendReplyToCurrentDoc(replyText: string) {
     });
     leftTab.value = 'notes';
     editingDoc.value = false;
-    ElMessage.success(`已追加到「${cur?.title || '当前文档'}」`);
+    ElMessage.success(`已追加到「${cur?.title || '当前文档'}」末尾，误操作可随时撤回`);
+  }
+}
+
+function handleUndoLastWrite(snapshotId?: string) {
+  if (!activeProjectId.value || !activeDocId.value) return;
+  flushActiveDocSave();
+  const updated = restoreProjectDocSnapshot(activeProjectId.value, activeDocId.value, snapshotId);
+  if (updated) {
+    const cur = updated.docs.find((d) => d.id === activeDocId.value) || updated.docs[0];
+    isHydrating = true;
+    activeDocContent.value = cur?.content || '';
+    refreshProjects();
+    nextTick(() => {
+      isHydrating = false;
+    });
+    snapshotDialogVisible.value = false;
+    ElMessage.success('已恢复到历史版本');
   }
 }
 
@@ -1055,7 +1142,7 @@ onBeforeUnmount(() => {
         <div>
           <h1 class="text-2xl font-bold text-slate-900">项目管理</h1>
           <p class="text-xs text-slate-500 mt-1">
-            共 {{ projects.length }} 个项目 · 通过与 AI 对话沉淀多文档、流程图与业务表结构，并一键同步到简历
+            共 {{ projects.length }} 个项目 · 通过与 AI 对话沉淀多文档、流程图与业务表结构，并一键同步到简历或模拟面试
           </p>
         </div>
 
@@ -1156,7 +1243,7 @@ onBeforeUnmount(() => {
       </div>
     </template>
 
-    <!-- ==================== 二级页面：项目多文档学习工作台 ==================== -->
+    <!-- ==================== 二级页面：「最多两栏」大阅读区工作台 ==================== -->
     <template v-else-if="activeProject">
       <div class="app-card px-4 py-2.5 flex flex-wrap items-center justify-between gap-2.5 shrink-0">
         <div class="flex items-center gap-2.5 min-w-0">
@@ -1176,7 +1263,25 @@ onBeforeUnmount(() => {
           </div>
         </div>
 
-        <div class="flex items-center gap-2">
+        <div class="flex items-center gap-2 flex-wrap">
+          <el-button
+            v-if="leftTab === 'notes'"
+            size="small"
+            plain
+            :icon="docTreeOpen ? Fold : Expand"
+            @click="toggleDocTree"
+          >
+            {{ docTreeOpen ? '收起目录' : '展开目录' }}
+          </el-button>
+          <el-button
+            size="small"
+            :type="aiPanelOpen ? 'primary' : 'default'"
+            :plain="!aiPanelOpen"
+            :icon="ChatDotRound"
+            @click="toggleAiPanel"
+          >
+            {{ aiPanelOpen ? '收起 AI 助手' : '打开 AI 助手' }}
+          </el-button>
           <el-button size="small" plain :icon="Download" @click="exportMarkdown">
             导出 Markdown
           </el-button>
@@ -1186,9 +1291,10 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
-      <div class="grid grid-cols-1 lg:grid-cols-12 gap-3.5 flex-1 min-h-0 overflow-hidden">
-        <!-- 左侧：多文档自定义分组工作台 + 项目档案 -->
-        <div class="lg:col-span-7 app-card p-3.5 flex flex-col gap-2.5 min-h-0 overflow-hidden">
+      <!-- 主体：默认「文档目录 + 超宽阅读正文」，呼出 AI 时自动收起目录，绝不挤压正文 -->
+      <div class="flex gap-3.5 flex-1 min-h-0 overflow-hidden">
+        <!-- 文档与档案主区 -->
+        <div class="flex-1 min-w-0 app-card p-4 flex flex-col gap-2.5 min-h-0 overflow-hidden">
           <div class="flex items-center justify-between gap-2 pb-2 border-b border-slate-100 shrink-0">
             <div class="flex items-center gap-1 bg-slate-100/85 p-1 rounded-xl">
               <button
@@ -1211,33 +1317,36 @@ onBeforeUnmount(() => {
               </button>
             </div>
 
-            <div class="flex items-center gap-1.5">
+            <div class="flex items-center gap-2 min-w-0">
+              <div
+                v-if="draft.projectDir"
+                class="hidden xl:flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-blue-50/70 border border-blue-200/70 text-[11px] text-blue-800 max-w-[260px]"
+                :title="draft.projectDir"
+              >
+                <FolderOpened class="w-3.5 h-3.5 text-blue-600 shrink-0" />
+                <span class="truncate font-mono">{{ basenameOfPath(draft.projectDir) }}</span>
+                <button
+                  type="button"
+                  class="text-slate-400 hover:text-rose-600 cursor-pointer shrink-0"
+                  title="解绑目录"
+                  @click="draft.projectDir = ''"
+                >
+                  <Close class="w-3 h-3" />
+                </button>
+              </div>
               <el-button size="small" plain :icon="FolderOpened" @click="pickDirForDraft">
                 {{ draft.projectDir ? '更换目录' : '关联本机目录' }}
               </el-button>
             </div>
           </div>
 
-          <!-- 目录条 -->
-          <div
-            class="px-3 py-1.5 rounded-xl border text-xs flex items-center justify-between gap-2 shrink-0"
-            :class="draft.projectDir ? 'bg-blue-50/70 border-blue-200/80 text-blue-800' : 'bg-slate-50 border-dashed border-slate-300 text-slate-500'"
-          >
-            <div class="flex items-center gap-2 min-w-0">
-              <FolderOpened class="w-3.5 h-3.5 shrink-0" :class="draft.projectDir ? 'text-blue-600' : 'text-slate-400'" />
-              <span class="truncate font-mono text-[11px]" :title="draft.projectDir">
-                {{ draft.projectDir || '未关联本机项目目录（关联后可在右侧直接让 AI 读源码梳理业务）' }}
-              </span>
-            </div>
-            <el-button v-if="draft.projectDir" size="small" text type="info" @click="draft.projectDir = ''">
-              解绑
-            </el-button>
-          </div>
-
-          <!-- Tab 1: 顶层「项目总览」+ 下方自定义业务分组多文档区 -->
-          <div v-if="leftTab === 'notes'" class="flex-1 min-h-0 flex gap-3 overflow-hidden">
-            <!-- 左侧文档列表栏 -->
-            <div class="w-44 xl:w-48 shrink-0 flex flex-col gap-2 border-r border-slate-100 pr-2.5 min-h-0">
+          <!-- Tab 1: 顶层「项目总览」+ 下方自定义业务分组 + 超宽阅读正文 -->
+          <div v-if="leftTab === 'notes'" class="flex-1 min-h-0 flex gap-4 overflow-hidden">
+            <!-- 左侧文档目录栏（可随时一键收起，打开 AI 时自动收起） -->
+            <div
+              v-show="docTreeOpen"
+              class="w-52 xl:w-56 shrink-0 flex flex-col gap-2 border-r border-slate-100 pr-3 min-h-0"
+            >
               <div class="flex items-center gap-1.5 shrink-0">
                 <el-input
                   v-model="docSearch"
@@ -1273,10 +1382,7 @@ onBeforeUnmount(() => {
                       />
                       <span class="truncate" :title="doc.title">{{ doc.title }}</span>
                     </div>
-                    <div
-                      class="hidden group-hover:flex items-center shrink-0"
-                      @click.stop
-                    >
+                    <div class="hidden group-hover:flex items-center shrink-0" @click.stop>
                       <button
                         type="button"
                         class="p-0.5 text-slate-400 hover:text-blue-600 cursor-pointer"
@@ -1388,17 +1494,17 @@ onBeforeUnmount(() => {
               </div>
             </div>
 
-            <!-- 右侧当前文档预览/编辑主区域 -->
-            <div v-if="activeDoc" class="flex-1 min-w-0 flex flex-col gap-2 min-h-0 overflow-hidden">
-              <div class="flex flex-wrap items-center justify-between gap-2 shrink-0">
-                <div class="flex items-center gap-1.5 min-w-0">
+            <!-- 右侧超宽文档正文阅读/编辑主区 -->
+            <div v-if="activeDoc" class="flex-1 min-w-0 flex flex-col gap-2.5 min-h-0 overflow-hidden">
+              <div class="flex flex-wrap items-center justify-between gap-2 pb-1.5 border-b border-slate-100 shrink-0">
+                <div class="flex items-center gap-2 min-w-0">
                   <span
                     v-if="activeDoc.group"
-                    class="px-2 py-0.5 rounded-md bg-blue-50 text-blue-700 border border-blue-200/80 text-[11px] font-medium shrink-0"
+                    class="px-2 py-0.5 rounded-md bg-blue-50 text-blue-700 border border-blue-200/80 text-xs font-medium shrink-0"
                   >
                     {{ activeDoc.group }}
                   </span>
-                  <span class="font-bold text-sm text-slate-900 truncate">{{ activeDoc.title }}</span>
+                  <span class="font-bold text-base text-slate-900 truncate">{{ activeDoc.title }}</span>
                   <button
                     type="button"
                     class="p-1 rounded-md text-slate-400 hover:text-blue-600 hover:bg-blue-50 transition cursor-pointer"
@@ -1409,7 +1515,26 @@ onBeforeUnmount(() => {
                   </button>
                 </div>
 
-                <div class="flex items-center gap-1.5 shrink-0">
+                <div class="flex items-center gap-1.5 flex-wrap shrink-0">
+                  <el-button
+                    v-if="activeDocSnapshots.length > 0"
+                    size="small"
+                    type="warning"
+                    plain
+                    :icon="RefreshLeft"
+                    @click="handleUndoLastWrite()"
+                  >
+                    撤回上次写入
+                  </el-button>
+                  <el-button
+                    v-if="activeDocSnapshots.length > 0"
+                    size="small"
+                    plain
+                    :icon="Clock"
+                    @click="snapshotDialogVisible = true"
+                  >
+                    历史版本 ({{ activeDocSnapshots.length }})
+                  </el-button>
                   <el-button
                     v-if="editingDoc"
                     size="small"
@@ -1435,7 +1560,7 @@ onBeforeUnmount(() => {
                     :icon="editingDoc ? Check : EditPen"
                     @click="editingDoc = !editingDoc"
                   >
-                    {{ editingDoc ? '预览图表' : '编辑文档' }}
+                    {{ editingDoc ? '完成预览' : '编辑文档' }}
                   </el-button>
                 </div>
               </div>
@@ -1445,26 +1570,29 @@ onBeforeUnmount(() => {
                   v-if="editingDoc"
                   v-model="activeDocContent"
                   type="textarea"
-                  :autosize="{ minRows: 16, maxRows: 42 }"
-                  placeholder="支持 Markdown 与 ```mermaid 流程图 / erDiagram 业务表关系图，点击上方「预览图表」查看渲染效果..."
+                  :autosize="{ minRows: 20, maxRows: 50 }"
+                  placeholder="支持 Markdown 与 ```mermaid 流程图 / erDiagram 业务表关系图，点击上方「完成预览」查看渲染效果..."
                 />
                 <div
                   v-else-if="activeDocContent.trim()"
-                  class="rounded-2xl bg-white border border-slate-200/80 p-4"
+                  class="rounded-2xl bg-white border border-slate-200/80 px-7 py-6 max-w-4xl mx-auto"
                 >
                   <MarkdownWithMermaid :content="activeDocContent" />
                 </div>
                 <div
                   v-else
-                  class="rounded-2xl border border-dashed border-slate-200 bg-slate-50/50 p-8 text-center space-y-3"
+                  class="rounded-2xl border border-dashed border-slate-200 bg-slate-50/50 p-10 text-center space-y-3 max-w-2xl mx-auto mt-6"
                 >
                   <div class="text-sm font-semibold text-slate-700">「{{ activeDoc.title }}」暂无内容</div>
-                  <p class="text-xs text-slate-500 max-w-sm mx-auto leading-5">
-                    可以在右侧向 AI 提问梳理业务流程或数据库表结构，再一键「追加到当前文档」或「另存为新文档」，也可以直接点击下方开始编写。
+                  <p class="text-xs text-slate-500 max-w-md mx-auto leading-6">
+                    点击右上角「打开 AI 助手」对话梳理业务流程或表结构，再一键「覆盖当前文档」或「另存为新文档」；也可以直接开始手动编写。
                   </p>
                   <div class="flex items-center justify-center gap-2 flex-wrap">
-                    <el-button size="small" type="primary" plain :icon="EditPen" @click="editingDoc = true">
-                      开始编写
+                    <el-button size="small" type="primary" :icon="ChatDotRound" @click="toggleAiPanel">
+                      打开 AI 助手帮我梳理
+                    </el-button>
+                    <el-button size="small" plain :icon="EditPen" @click="editingDoc = true">
+                      手动编写
                     </el-button>
                     <el-button size="small" plain :icon="Share" @click="insertMermaidTemplate('flowchart')">
                       插入流程图模板
@@ -1479,7 +1607,7 @@ onBeforeUnmount(() => {
           </div>
 
           <!-- Tab 2: 项目档案与亮点（同步到简历的数据源） -->
-          <div v-else class="flex-1 min-h-0 overflow-y-auto space-y-3 pr-1 text-xs">
+          <div v-else class="flex-1 min-h-0 overflow-y-auto space-y-3 pr-1 text-xs max-w-4xl">
             <div class="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
               <div class="space-y-1">
                 <label class="text-[11px] font-medium text-slate-500">项目名称</label>
@@ -1540,8 +1668,11 @@ onBeforeUnmount(() => {
           </div>
         </div>
 
-        <!-- 右侧：纯对话式 AI 项目学习助手 -->
-        <div class="lg:col-span-5 app-card p-3.5 flex flex-col gap-2.5 min-h-0 overflow-hidden">
+        <!-- 右侧：按需呼出的 AI 项目学习助手（默认收起，不挤压正文阅读） -->
+        <div
+          v-show="aiPanelOpen"
+          class="w-[420px] xl:w-[470px] shrink-0 app-card p-3.5 flex flex-col gap-2.5 min-h-0 overflow-hidden"
+        >
           <div class="flex items-center justify-between gap-2 pb-2 border-b border-slate-100 shrink-0">
             <div class="flex items-center gap-2.5 min-w-0 flex-1">
               <div class="w-8 h-8 rounded-xl bg-gradient-to-br from-blue-600 to-sky-500 text-white flex items-center justify-center shrink-0 shadow-sm">
@@ -1549,13 +1680,16 @@ onBeforeUnmount(() => {
               </div>
               <div class="min-w-0">
                 <div class="text-sm font-bold text-slate-900 truncate">AI 项目学习助手</div>
-                <div class="text-[11px] text-slate-500 truncate">对话梳理业务流程、ER 表与架构亮点</div>
+                <div class="text-[11px] text-slate-500 truncate">当前文档：{{ activeDoc?.title || '项目总览' }}</div>
               </div>
             </div>
 
-            <el-button size="small" plain :icon="Clock" @click="chatHistoryDrawerVisible = true">
-              历史对话 ({{ chatSessions.length }})
-            </el-button>
+            <div class="flex items-center gap-1 shrink-0">
+              <el-button size="small" plain :icon="Clock" @click="chatHistoryDrawerVisible = true">
+                历史 ({{ chatSessions.length }})
+              </el-button>
+              <el-button size="small" text :icon="Close" title="收起 AI 助手" @click="toggleAiPanel" />
+            </div>
           </div>
 
           <div
@@ -1574,7 +1708,7 @@ onBeforeUnmount(() => {
               :class="m.role === 'user' ? 'items-end' : 'items-start'"
             >
               <div
-                class="max-w-[94%] rounded-2xl px-4 py-3 text-[13px] leading-relaxed"
+                class="max-w-[95%] rounded-2xl px-4 py-3 text-[13px] leading-relaxed"
                 :class="
                   m.role === 'user'
                     ? 'bg-blue-600 text-white rounded-br-md shadow-sm'
@@ -1620,6 +1754,14 @@ onBeforeUnmount(() => {
                     size="small"
                     type="primary"
                     plain
+                    :icon="DocumentCopy"
+                    @click="overwriteCurrentDocWithReply(m.content)"
+                  >
+                    覆盖当前文档
+                  </el-button>
+                  <el-button
+                    size="small"
+                    plain
                     :icon="Notebook"
                     title="追加到当前文档（追加到业务笔记）"
                     @click="appendReplyToCurrentDoc(m.content)"
@@ -1639,7 +1781,7 @@ onBeforeUnmount(() => {
             </div>
 
             <div v-if="chatSending" class="flex flex-col items-start">
-              <div class="max-w-[94%] min-w-[200px] rounded-2xl rounded-bl-md px-4 py-3 text-[13px] bg-white border border-slate-200/90 shadow-2xs text-slate-800 space-y-2.5">
+              <div class="max-w-[95%] min-w-[200px] rounded-2xl rounded-bl-md px-4 py-3 text-[13px] bg-white border border-slate-200/90 shadow-2xs text-slate-800 space-y-2.5">
                 <ToolActivityTimeline v-if="chatActivities.length > 0" :activities="chatActivities" :running="true" />
                 <div v-if="!chatStreaming && chatActivities.length === 0" class="flex items-center gap-2 text-slate-500 py-0.5">
                   <span class="typing-dots"><span /><span /><span /></span>
@@ -1705,7 +1847,7 @@ onBeforeUnmount(() => {
                 </div>
 
                 <div class="flex items-center gap-2">
-                  <span class="hidden xl:inline text-[10px] text-slate-400 select-none">Enter 发送 · Shift+Enter 换行</span>
+                  <span class="hidden xl:inline text-[10px] text-slate-400 select-none">Enter 发送</span>
                   <el-tooltip v-if="chatSending" content="停止生成" placement="top">
                     <button
                       type="button"
@@ -1733,6 +1875,36 @@ onBeforeUnmount(() => {
         </div>
       </div>
     </template>
+
+    <!-- 文档历史版本快照弹窗 -->
+    <el-dialog v-model="snapshotDialogVisible" :title="`历史版本 · ${activeDoc?.title || ''}`" width="620px">
+      <div v-if="activeDocSnapshots.length === 0" class="py-8 text-center text-xs text-slate-400">
+        暂无历史快照
+      </div>
+      <div v-else class="space-y-2.5 max-h-[60vh] overflow-y-auto pr-1">
+        <div
+          v-for="(snap, idx) in activeDocSnapshots"
+          :key="snap.id"
+          class="rounded-xl border border-slate-200/80 bg-slate-50/60 p-3.5 space-y-2"
+        >
+          <div class="flex items-center justify-between gap-2">
+            <div class="flex items-center gap-2 text-xs">
+              <span class="px-2 py-0.5 rounded-md bg-blue-50 text-blue-700 font-semibold">
+                {{ idx === 0 ? '最近一次备份' : `备份 #${idx + 1}` }}
+              </span>
+              <span class="font-medium text-slate-700">{{ snap.reason }}</span>
+            </div>
+            <div class="flex items-center gap-2">
+              <span class="text-[11px] font-mono text-slate-400">{{ formatShortTime(snap.createdAt) }}</span>
+              <el-button size="small" type="primary" plain @click="handleUndoLastWrite(snap.id)">
+                恢复此版本
+              </el-button>
+            </div>
+          </div>
+          <pre class="text-[11px] font-mono text-slate-600 bg-white border border-slate-200/70 rounded-lg p-2.5 max-h-28 overflow-y-auto whitespace-pre-wrap">{{ snap.content || '（空文档）' }}</pre>
+        </div>
+      </div>
+    </el-dialog>
 
     <!-- 左侧历史对话抽屉 -->
     <el-drawer

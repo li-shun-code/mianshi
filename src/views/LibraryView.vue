@@ -1,25 +1,34 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue';
-import { ArrowRight, Plus, Reading, Search } from '@element-plus/icons-vue';
-import { cards, now, selected, type Card } from '../utils/training';
+import { ElMessage, ElMessageBox } from 'element-plus';
+import { ArrowDown, ArrowRight, Delete, Plus, Reading, Search } from '@element-plus/icons-vue';
+import { cards, key, now, selected, type Card } from '../utils/training';
+import MarkdownWithMermaid from '../components/MarkdownWithMermaid.vue';
 
-const props = defineProps<{ analysis: boolean }>();
+const props = defineProps<{ analysis?: boolean }>();
 const emit = defineEmits<{ (e: 'go', tab: 'practice' | 'quiz' | 'history'): void; (e: 'add'): void }>();
+
 const search = ref('');
 const topic = ref('');
+const statusFilter = ref<'all' | 'due' | 'weak'>(props.analysis ? 'weak' : 'all');
+const showMastery = ref(true);
 const expandedQuestions = ref<Record<string, boolean>>({});
 
 const topics = computed(() => [...new Set(cards.value.map((c) => c.topic))]);
-const weak = computed(() => cards.value.filter((c) => c.due && !c.streak));
-const results = computed(() =>
-  props.analysis
-    ? weak.value
-    : cards.value.filter(
-        (c) =>
-          (!topic.value || c.topic === topic.value) &&
-          [c.topic, c.question, c.answer].join(' ').toLowerCase().includes(search.value.trim().toLowerCase()),
-      ),
-);
+const weakCount = computed(() => cards.value.filter((c) => c.due && !c.streak).length);
+const dueCount = computed(() => cards.value.filter((c) => c.due && c.due <= now.value).length);
+
+const results = computed(() => {
+  const kw = search.value.trim().toLowerCase();
+  return cards.value.filter((c) => {
+    if (statusFilter.value === 'weak' && !(c.due && !c.streak)) return false;
+    if (statusFilter.value === 'due' && !(c.due && c.due <= now.value)) return false;
+    if (topic.value && c.topic !== topic.value) return false;
+    if (!kw) return true;
+    return [c.topic, c.question, c.answer].join(' ').toLowerCase().includes(kw);
+  });
+});
+
 const groups = computed(() =>
   topics.value.map((name) => {
     const group = cards.value.filter((c) => c.topic === name);
@@ -35,31 +44,65 @@ function practice(card: Card) {
   selected.value = card;
   emit('go', 'practice');
 }
+
+async function removeCard(card: Card) {
+  try {
+    await ElMessageBox.confirm(`确认删除题卡「${card.question.slice(0, 36)}」吗？`, '删除题卡', {
+      type: 'warning',
+      confirmButtonText: '确认删除',
+      cancelButtonText: '取消',
+      confirmButtonClass: 'el-button--danger',
+    });
+    const next = cards.value.filter((c) => c !== card);
+    localStorage.setItem(key, JSON.stringify(next));
+    cards.value = next;
+    ElMessage.success('已删除题卡');
+  } catch {
+    // cancelled
+  }
+}
 </script>
 
 <template>
-  <div class="max-w-6xl mx-auto p-7 space-y-5">
+  <div class="max-w-6xl mx-auto px-6 py-5 space-y-5">
     <header class="app-card px-5 py-4 flex flex-wrap items-center justify-between gap-3">
       <div>
-        <h1 class="text-2xl font-bold text-slate-900">{{ analysis ? '成长分析' : '面试题库' }}</h1>
+        <h1 class="text-xl font-bold text-slate-900">题库与薄弱项</h1>
         <p class="text-xs text-slate-500 mt-1">
-          {{ analysis ? '追踪各知识模块掌握度，集中攻克薄弱题卡' : `共收录 ${cards.length} 道高频面试题，支持按分类检索与专项刷题` }}
+          共收录 {{ cards.length }} 道题 · 待复习 {{ dueCount }} 道 · 薄弱未记住 {{ weakCount }} 道
         </p>
       </div>
-      <el-button v-if="analysis" @click="emit('go', 'history')">面试复盘</el-button>
-      <div v-else class="flex items-center gap-2">
-        <el-button :icon="Reading" @click="emit('go', 'quiz')">AI 专项刷题</el-button>
-        <el-button type="primary" :icon="Plus" @click="emit('add')">新增题卡</el-button>
+      <div class="flex items-center gap-2">
+        <el-button size="small" :icon="Reading" @click="emit('go', 'quiz')">AI 专项刷题</el-button>
+        <el-button size="small" type="primary" :icon="Plus" @click="emit('add')">新增题卡</el-button>
       </div>
     </header>
 
-    <section v-if="analysis" class="app-card p-6">
-      <h2 class="font-bold text-slate-900">各分类自评记住的题数</h2>
-      <div class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-x-10 gap-y-5 mt-5">
-        <div v-for="g in groups" :key="g.name">
-          <div class="flex justify-between text-sm mb-2 gap-2">
-            <span class="truncate font-medium text-slate-700">{{ g.name }}</span>
-            <span class="font-mono text-xs text-blue-700 font-semibold">{{ g.known }} / {{ g.count }}</span>
+    <!-- 融合原「成长分析」：可折叠各分类掌握度概览 -->
+    <section v-if="groups.length" class="app-card px-5 py-4">
+      <button
+        type="button"
+        class="w-full flex items-center justify-between text-left cursor-pointer"
+        @click="showMastery = !showMastery"
+      >
+        <span class="text-sm font-bold text-slate-900">各分类掌握进度</span>
+        <el-icon class="text-slate-400">
+          <ArrowDown v-if="showMastery" />
+          <ArrowRight v-else />
+        </el-icon>
+      </button>
+      <div v-show="showMastery" class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-x-8 gap-y-4 mt-4">
+        <div
+          v-for="g in groups"
+          :key="g.name"
+          class="cursor-pointer group"
+          @click="topic = topic === g.name ? '' : g.name"
+        >
+          <div class="flex justify-between text-xs mb-1.5 gap-2">
+            <span class="truncate font-medium group-hover:text-blue-600 transition" :class="topic === g.name ? 'text-blue-700 font-semibold' : 'text-slate-700'">
+              {{ g.name }}
+            </span>
+            <span class="font-mono text-blue-700 font-semibold">{{ g.known }} / {{ g.count }}</span>
           </div>
           <div class="bg-slate-100 rounded-full h-2 overflow-hidden">
             <div
@@ -71,29 +114,55 @@ function practice(card: Card) {
       </div>
     </section>
 
-    <div v-else class="flex flex-wrap gap-3">
+    <div class="flex flex-wrap items-center gap-3">
+      <div class="inline-flex items-center gap-1 p-1 rounded-xl bg-white border border-slate-200/80 text-xs">
+        <button
+          type="button"
+          class="px-3 py-1.5 rounded-lg transition cursor-pointer"
+          :class="statusFilter === 'all' ? 'bg-blue-600 text-white font-semibold' : 'text-slate-600 hover:bg-slate-50'"
+          @click="statusFilter = 'all'"
+        >
+          全部 ({{ cards.length }})
+        </button>
+        <button
+          type="button"
+          class="px-3 py-1.5 rounded-lg transition cursor-pointer"
+          :class="statusFilter === 'due' ? 'bg-blue-600 text-white font-semibold' : 'text-slate-600 hover:bg-slate-50'"
+          @click="statusFilter = 'due'"
+        >
+          待复习 ({{ dueCount }})
+        </button>
+        <button
+          type="button"
+          class="px-3 py-1.5 rounded-lg transition cursor-pointer"
+          :class="statusFilter === 'weak' ? 'bg-blue-600 text-white font-semibold' : 'text-slate-600 hover:bg-slate-50'"
+          @click="statusFilter = 'weak'"
+        >
+          薄弱未记住 ({{ weakCount }})
+        </button>
+      </div>
+
       <el-input
         v-model="search"
-        size="large"
         clearable
         :prefix-icon="Search"
         placeholder="搜索题目、分类或答案"
-        class="flex-1 min-w-[240px]"
+        class="flex-1 min-w-[220px]"
       />
-      <el-select v-model="topic" clearable size="large" placeholder="全部分类" style="width: 220px">
+      <el-select v-model="topic" clearable placeholder="全部分类" style="width: 190px">
         <el-option v-for="name in topics" :key="name" :value="name" />
       </el-select>
     </div>
 
     <div class="app-card px-6 pb-2">
-      <div class="py-4 flex items-center justify-between border-b border-slate-100">
-        <h2 class="font-semibold text-slate-900">{{ analysis ? '还没记住' : '题目列表' }} · {{ results.length }}</h2>
+      <div class="py-3.5 flex items-center justify-between border-b border-slate-100">
+        <h2 class="text-sm font-semibold text-slate-900">题目列表 · {{ results.length }}</h2>
       </div>
 
       <div
         v-for="c in results"
         :key="c.question"
-        class="border-b last:border-b-0 border-slate-100 py-4 flex items-start gap-4"
+        class="border-b last:border-b-0 border-slate-100 py-3.5 flex items-start gap-4"
       >
         <div class="flex-1 min-w-0">
           <button
@@ -114,24 +183,25 @@ function practice(card: Card) {
 
           <div
             v-if="expandedQuestions[c.question]"
-            class="mt-3 ml-6 p-4 rounded-xl bg-blue-50/55 border border-blue-100 text-sm whitespace-pre-wrap leading-7 text-slate-700"
+            class="mt-3 ml-6 p-4 rounded-xl bg-blue-50/45 border border-blue-100"
           >
-            {{ c.answer }}
+            <MarkdownWithMermaid :content="c.answer" compact />
           </div>
         </div>
 
-        <div class="flex items-center gap-3 shrink-0">
-          <el-tag size="small" effect="light" type="info" class="max-w-40 truncate">
+        <div class="flex items-center gap-2 shrink-0">
+          <el-tag size="small" effect="light" type="info" class="max-w-36 truncate">
             {{ c.topic }} · {{ !c.due ? '新题' : c.due <= now ? '待复习' : '已安排' }}
           </el-tag>
           <el-button size="small" plain type="primary" @click="practice(c)">
-            {{ analysis ? '重新练习' : '练这题' }}
+            练这题
           </el-button>
+          <el-button size="small" text type="danger" :icon="Delete" @click="removeCard(c)" />
         </div>
       </div>
 
-      <p v-if="!results.length" class="py-10 text-center text-sm text-slate-500">
-        {{ analysis ? '标记为「没记住」的题会出现在这里。' : '没有找到题目，试试其他关键词或分类。' }}
+      <p v-if="!results.length" class="py-10 text-center text-xs text-slate-500">
+        {{ statusFilter === 'weak' ? '目前没有标记为「没记住」的薄弱题，继续保持！' : '没有找到匹配题目，试试其他关键词或分类。' }}
       </p>
     </div>
   </div>

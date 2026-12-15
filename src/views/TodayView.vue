@@ -1,20 +1,61 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue';
-import { ArrowRight, Document, Microphone, Notebook, Reading, EditPen } from '@element-plus/icons-vue';
+import { computed, onActivated, onMounted, ref } from 'vue';
+import {
+  ArrowRight,
+  Calendar,
+  DataAnalysis,
+  Document,
+  EditPen,
+  Microphone,
+  Notebook,
+  Reading,
+  Suitcase,
+} from '@element-plus/icons-vue';
 import { ElMessage } from 'element-plus';
-import { clock, current, pending, reviewed, target } from '../utils/training';
+import { tauriApi, type HistoryItem } from '../api/tauri';
+import { cards, clock, current, pending, reviewed, target } from '../utils/training';
+import { loadProjects, type ProjectRecord } from '../utils/projectStore';
+import { findUpcomingInterviews, loadJobs, type JobRecord } from '../utils/jobStore';
 
-defineEmits<{ (e: 'go', tab: 'practice' | 'projects' | 'resume' | 'hall' | 'quiz' | 'history'): void }>();
+const emit = defineEmits<{
+  (e: 'go', tab: 'practice' | 'projects' | 'resume' | 'hall' | 'quiz' | 'history' | 'jobs' | 'library'): void;
+}>();
+
 const editing = ref(false);
 const form = ref({ ...target.value });
-const date = computed(() => clock.value.toLocaleDateString('zh-CN', { month: 'long', day: 'numeric', weekday: 'long' }));
-const days = computed(() =>
-  Math.round((Date.parse(target.value.date + 'T00:00:00') - new Date(clock.value).setHours(0, 0, 0, 0)) / 86400000),
-);
-const progress = computed(() => Math.min(100, (reviewed.value.length / target.value.count) * 100));
-const due = computed(() => pending.value.filter((c) => c.due).length);
+const projects = ref<ProjectRecord[]>([]);
+const jobs = ref<JobRecord[]>([]);
+const historyItems = ref<HistoryItem[]>([]);
 
-function save() {
+const date = computed(() =>
+  clock.value.toLocaleDateString('zh-CN', { month: 'long', day: 'numeric', weekday: 'long' }),
+);
+const days = computed(() =>
+  Math.round(
+    (Date.parse(target.value.date + 'T00:00:00') - new Date(clock.value).setHours(0, 0, 0, 0)) / 86400000,
+  ),
+);
+const progress = computed(() => Math.min(100, Math.round((reviewed.value.length / Math.max(1, target.value.count)) * 100)));
+const due = computed(() => pending.value.filter((c) => c.due).length);
+const weakCount = computed(() => cards.value.filter((c) => c.due && !c.streak).length);
+
+const totalDocs = computed(() => projects.value.reduce((acc, p) => acc + p.docs.length, 0));
+const upcomingInterviews = computed(() => findUpcomingInterviews(jobs.value, clock.value.getTime()));
+const latestFinishedInterview = computed(
+  () => historyItems.value.find((h) => h.status === 'FINISHED' && h.overallScore !== null) || null,
+);
+
+async function refreshDashboard() {
+  projects.value = loadProjects();
+  jobs.value = loadJobs();
+  try {
+    historyItems.value = await tauriApi.listInterviewHistory();
+  } catch {
+    historyItems.value = [];
+  }
+}
+
+function saveGoal() {
   try {
     localStorage.setItem('mianshi.goal', JSON.stringify(form.value));
     target.value = { ...form.value };
@@ -24,106 +65,197 @@ function save() {
     ElMessage.error('无法保存目标，请检查本地存储空间');
   }
 }
+
+onMounted(refreshDashboard);
+onActivated(refreshDashboard);
 </script>
 
 <template>
-  <div class="today max-w-6xl mx-auto px-6 xl:px-10 py-7">
-    <header class="flex items-center justify-between mb-6">
-      <div>
-        <h1 class="text-2xl font-bold text-slate-900 tracking-tight">今日备战</h1>
-        <p class="text-xs text-slate-500 mt-1">聚焦每日高频题、项目梳理与模拟实战</p>
+  <div class="max-w-6xl mx-auto px-6 xl:px-8 py-6 space-y-5">
+    <!-- 紧凑顶部目标抬头（去掉大面积纯装饰背景） -->
+    <header class="app-card px-6 py-5 flex flex-wrap items-center justify-between gap-4">
+      <div class="space-y-1.5">
+        <div class="flex items-center gap-2.5 flex-wrap">
+          <h1 class="text-2xl font-bold text-slate-900 tracking-tight">今日总览</h1>
+          <button
+            type="button"
+            class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-blue-50 border border-blue-200/80 text-blue-700 text-xs font-semibold hover:bg-blue-100/70 transition cursor-pointer"
+            @click="form = { ...target }; editing = true"
+          >
+            <span>{{ target.role || '设置目标岗位' }}</span>
+            <el-icon><EditPen /></el-icon>
+          </button>
+          <span
+            v-if="target.date && days >= 0"
+            class="px-2.5 py-1 rounded-full bg-slate-100 text-slate-700 text-xs font-medium"
+          >
+            {{ days === 0 ? '今天目标面试' : `距目标面试 ${days} 天` }}
+          </span>
+        </div>
+        <p class="text-xs text-slate-500">
+          {{ date }} · 统筹项目文档、求职日程、高频刷题与模拟实战
+        </p>
       </div>
-      <span class="px-3 py-1.5 rounded-full bg-white border border-slate-200/80 text-xs font-medium text-slate-600 shadow-2xs">
-        {{ date }}
-      </span>
+
+      <div class="flex items-center gap-2">
+        <el-button type="primary" :icon="Reading" @click="emit('go', 'practice')">
+          {{ reviewed.length || current?.due ? '继续背题' : '开始今日背题' }}
+        </el-button>
+        <el-button plain :icon="Microphone" @click="emit('go', 'hall')">模拟面试</el-button>
+      </div>
     </header>
 
-    <section class="landscape">
-      <svg viewBox="0 0 600 250" preserveAspectRatio="xMaxYMax slice" aria-hidden="true">
-        <circle cx="436" cy="94" r="62" fill="#e0f2fe" />
-        <path fill="#bfdbfe" d="M0 227 149 125 231 164 340 81 485 168 600 91V250H0" />
-        <path fill="#93c5fd" d="M0 244 183 175 288 193 461 90 600 157V250H0" />
-        <path fill="#3b82f6" d="M53 250 276 172 358 202 536 117 600 160V250" />
-        <path fill="#1d4ed8" d="M150 250 368 217 509 166 600 193V250" />
-        <path fill="#bae6fd" d="M284 250Q303 231 423 224T458 204Q432 194 509 166Q463 192 486 199Q577 224 431 233L366 250" />
-        <path stroke="#1e3a8a" stroke-width="3" d="M509 167V110" />
-        <path fill="#0284c7" d="M510 111q12-9 24-3t24-3l-7 12 7 9q-11 8-24 3t-24 3" />
-        <path d="M318 61q8-4 14 4 5-9 15-8m-58 19q5-2 10 3 3-7 11-6" stroke="#2563eb" stroke-width="2" fill="none" />
-      </svg>
+    <!-- 4 张全局实时指标卡 -->
+    <section class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+      <button
+        type="button"
+        class="app-card app-card-hover p-4 text-left space-y-2 cursor-pointer"
+        @click="emit('go', 'jobs')"
+      >
+        <div class="flex items-center justify-between text-xs text-slate-500">
+          <span>近期面试日程</span>
+          <el-icon class="text-blue-600" :size="16"><Suitcase /></el-icon>
+        </div>
+        <div class="text-2xl font-bold text-slate-900 tabular-nums">{{ upcomingInterviews.length }}</div>
+        <div class="text-[11px] text-slate-500 truncate">
+          {{ upcomingInterviews[0] ? `最近：${upcomingInterviews[0].company} · ${upcomingInterviews[0].date}` : `共跟进 ${jobs.length} 个投递岗位` }}
+        </div>
+      </button>
 
-      <div class="relative w-3/5">
-        <button
-          type="button"
-          class="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-white/85 border border-blue-200/80 text-blue-700 text-xs font-semibold max-w-full hover:bg-white transition cursor-pointer shadow-2xs"
-          @click="form = { ...target }; editing = true"
-        >
-          <span class="truncate">{{ target.role || '设置目标岗位' }}</span>
-          <el-icon><EditPen /></el-icon>
-        </button>
+      <button
+        type="button"
+        class="app-card app-card-hover p-4 text-left space-y-2 cursor-pointer"
+        @click="emit('go', 'projects')"
+      >
+        <div class="flex items-center justify-between text-xs text-slate-500">
+          <span>项目与文档沉淀</span>
+          <el-icon class="text-sky-600" :size="16"><Notebook /></el-icon>
+        </div>
+        <div class="text-2xl font-bold text-slate-900 tabular-nums">
+          {{ projects.length }} <span class="text-xs font-medium text-slate-400">项目 / {{ totalDocs }} 篇文档</span>
+        </div>
+        <div class="text-[11px] text-slate-500 truncate">支持 Mermaid 流程图与 ER 表直连面试</div>
+      </button>
 
-        <h2 class="text-2xl xl:text-3xl font-bold mt-4 mb-2 text-slate-900 tracking-tight">
-          {{ progress >= 100 ? '今天的背题目标已完成' : due ? '先复习，再学新题' : '从一道面试题开始' }}
-        </h2>
-        <p class="text-slate-600 text-sm mb-6">
-          {{ target.date && days >= 0 ? (days ? '距目标面试还有 ' + days + ' 天' : '今天面试') + ' · ' : '' }}
-          {{ due }} 道待复习，{{ pending.length - due }} 道新题
-        </p>
+      <button
+        type="button"
+        class="app-card app-card-hover p-4 text-left space-y-2 cursor-pointer"
+        @click="emit('go', 'library')"
+      >
+        <div class="flex items-center justify-between text-xs text-slate-500">
+          <span>待复习 / 薄弱题</span>
+          <el-icon class="text-amber-600" :size="16"><Reading /></el-icon>
+        </div>
+        <div class="text-2xl font-bold text-slate-900 tabular-nums">
+          {{ due }} <span class="text-xs font-medium text-slate-400">待复习 · {{ weakCount }} 薄弱</span>
+        </div>
+        <div class="text-[11px] text-slate-500 truncate">题库共 {{ cards.length }} 题 · 含 AI 专项刷题</div>
+      </button>
 
-        <button type="button" class="start cursor-pointer" @click="$emit('go', 'practice')">
-          {{ reviewed.length || current?.due ? '继续背题' : '开始背题' }}
-          <el-icon><ArrowRight /></el-icon>
-        </button>
-      </div>
+      <button
+        type="button"
+        class="app-card app-card-hover p-4 text-left space-y-2 cursor-pointer"
+        @click="emit('go', 'history')"
+      >
+        <div class="flex items-center justify-between text-xs text-slate-500">
+          <span>最近模拟面试</span>
+          <el-icon class="text-emerald-600" :size="16"><DataAnalysis /></el-icon>
+        </div>
+        <div class="text-2xl font-bold text-slate-900 tabular-nums">
+          {{ latestFinishedInterview ? `${latestFinishedInterview.overallScore} 分` : '—' }}
+        </div>
+        <div class="text-[11px] text-slate-500 truncate">
+          {{ latestFinishedInterview ? `${latestFinishedInterview.interviewerName} · ${latestFinishedInterview.recommendation}` : '尚未完成模拟面试' }}
+        </div>
+      </button>
     </section>
 
-    <div class="grid grid-cols-1 lg:grid-cols-[1.55fr_1fr] gap-5 mt-5">
-      <section class="panel">
-        <h3>备战清单</h3>
-        <button type="button" class="step" @click="$emit('go', 'practice')">
-          <el-icon class="bg-blue-50 text-blue-600"><Reading /></el-icon>
-          <span>背题训练<small>{{ current?.question || '已完成本轮，随时可以回顾' }}</small></span>
-          <el-icon><ArrowRight /></el-icon>
-        </button>
-        <button type="button" class="step" @click="$emit('go', 'projects')">
-          <el-icon class="bg-sky-50 text-sky-600"><Notebook /></el-icon>
-          <span>梳理项目业务<small>与 AI 对话吃透核心业务流程与架构，并同步到简历</small></span>
-          <el-icon><ArrowRight /></el-icon>
-        </button>
-        <button type="button" class="step" @click="$emit('go', 'resume')">
-          <el-icon class="bg-amber-50 text-amber-600"><Document /></el-icon>
-          <span>打磨简历<small>用真实项目经历写清 STAR 工程亮点</small></span>
-          <el-icon><ArrowRight /></el-icon>
-        </button>
-        <button type="button" class="step" @click="$emit('go', 'hall')">
-          <el-icon class="bg-emerald-50 text-emerald-600"><Microphone /></el-icon>
-          <span>模拟面试<small>带上简历，演练高强度项目深挖追问</small></span>
-          <el-icon><ArrowRight /></el-icon>
-        </button>
-      </section>
+    <!-- 下方双栏：近期面试日程 + 快捷动作 / 今日练题进度 -->
+    <div class="grid grid-cols-1 lg:grid-cols-12 gap-5">
+      <div class="lg:col-span-8 space-y-5">
+        <!-- 近期面试日程提醒 -->
+        <section v-if="upcomingInterviews.length" class="app-card p-5 space-y-3">
+          <div class="flex items-center justify-between">
+            <h2 class="text-sm font-bold text-slate-900 flex items-center gap-1.5">
+              <el-icon class="text-blue-600"><Calendar /></el-icon>
+              即将到来的面试
+            </h2>
+            <el-button text type="primary" size="small" @click="emit('go', 'jobs')">全部岗位</el-button>
+          </div>
+          <div class="space-y-2">
+            <div
+              v-for="job in upcomingInterviews.slice(0, 3)"
+              :key="job.id"
+              class="rounded-xl bg-blue-50/50 border border-blue-100 px-4 py-3 flex flex-wrap items-center justify-between gap-2"
+            >
+              <div class="min-w-0">
+                <div class="text-sm font-semibold text-slate-900 truncate">{{ job.company }} · {{ job.role }}</div>
+                <div class="text-xs text-blue-700 mt-0.5 font-mono">{{ job.date.replace('T', ' ') }}</div>
+              </div>
+              <el-button size="small" type="primary" plain @click="emit('go', 'jobs')">去押题 / 备战</el-button>
+            </div>
+          </div>
+        </section>
 
-      <section class="panel flex flex-col justify-between">
-        <h3>今日进度</h3>
+        <!-- 核心备战闭环快捷入口 -->
+        <section class="app-card p-5 space-y-1">
+          <h2 class="text-sm font-bold text-slate-900 mb-2">核心备战闭环</h2>
+          <button type="button" class="step" @click="emit('go', 'projects')">
+            <el-icon class="bg-sky-50 text-sky-600"><Notebook /></el-icon>
+            <span>梳理项目与流程图<small>沉淀多文档、业务流程图与 ER 表，支持一键同步简历和模拟面试</small></span>
+            <el-icon><ArrowRight /></el-icon>
+          </button>
+          <button type="button" class="step" @click="emit('go', 'resume')">
+            <el-icon class="bg-amber-50 text-amber-600"><Document /></el-icon>
+            <span>打磨简历与项目亮点<small>结合项目库用 STAR 法则提炼可量化工程成果</small></span>
+            <el-icon><ArrowRight /></el-icon>
+          </button>
+          <button type="button" class="step" @click="emit('go', 'hall')">
+            <el-icon class="bg-emerald-50 text-emerald-600"><Microphone /></el-icon>
+            <span>带上项目文档模拟面试<small>直接勾选项目文档与简历，演练高强度项目深挖与复盘</small></span>
+            <el-icon><ArrowRight /></el-icon>
+          </button>
+          <button type="button" class="step" @click="emit('go', 'practice')">
+            <el-icon class="bg-blue-50 text-blue-600"><Reading /></el-icon>
+            <span>背题与 AI 点评<small>{{ current?.question || '本轮待练已完成，可前往 AI 专项刷题继续强化' }}</small></span>
+            <el-icon><ArrowRight /></el-icon>
+          </button>
+        </section>
+      </div>
+
+      <section class="lg:col-span-4 app-card p-5 flex flex-col justify-between">
+        <div>
+          <h2 class="text-sm font-bold text-slate-900">今日背题目标</h2>
+          <p class="text-xs text-slate-500 mt-1">每天保持稳定输出，间隔重复巩固高频考点</p>
+        </div>
+
         <div
           class="progress-circle"
           :style="{ background: 'conic-gradient(#2563eb ' + progress + '%, #e2e8f0 0)' }"
         >
           <div>
             <strong class="text-2xl text-slate-900 tabular-nums">{{ reviewed.length }} / {{ target.count }}</strong>
-            <small>已练题数</small>
+            <small>今日已练题数</small>
           </div>
         </div>
-        <button
-          type="button"
-          class="text-blue-600 hover:text-blue-700 font-medium text-sm w-full py-2 rounded-xl hover:bg-blue-50/70 transition cursor-pointer"
-          @click="$emit('go', 'history')"
-        >
-          查看面试复盘
-        </button>
+
+        <div class="space-y-2">
+          <el-button type="primary" plain class="w-full" @click="emit('go', 'quiz')">
+            去 AI 专项刷题
+          </el-button>
+          <button
+            type="button"
+            class="text-blue-600 hover:text-blue-700 font-medium text-xs w-full py-2 rounded-xl hover:bg-blue-50/70 transition cursor-pointer"
+            @click="emit('go', 'history')"
+          >
+            查看全部面试复盘
+          </button>
+        </div>
       </section>
     </div>
 
     <el-dialog v-model="editing" title="设置备战目标" width="440px">
-      <el-form label-position="top" @submit.prevent="save">
+      <el-form label-position="top" @submit.prevent="saveGoal">
         <el-form-item label="目标岗位">
           <el-input v-model="form.role" placeholder="例如：后端开发工程师" maxlength="50" />
         </el-form-item>
@@ -149,64 +281,15 @@ function save() {
 </template>
 
 <style scoped>
-.landscape {
-  position: relative;
-  overflow: hidden;
-  border-radius: 22px;
-  background: linear-gradient(110deg, #eff6ff 0%, #dbeafe 55%, #e0f2fe 100%);
-  border: 1px solid #bfdbfe;
-  padding: 30px 34px;
-  color: #0f172a;
-  box-shadow: 0 8px 28px rgba(37, 99, 235, 0.08);
-}
-.landscape svg {
-  position: absolute;
-  right: 0;
-  bottom: 0;
-  height: 100%;
-  width: 65%;
-  mask-image: linear-gradient(90deg, transparent, #000 38%);
-}
-.start {
-  display: inline-flex;
-  align-items: center;
-  gap: 12px;
-  background: linear-gradient(135deg, #2563eb, #0284c7);
-  color: #ffffff;
-  border-radius: 12px;
-  padding: 11px 22px;
-  font-size: 14px;
-  font-weight: 600;
-  box-shadow: 0 6px 16px rgba(37, 99, 235, 0.25);
-  transition: transform 0.16s ease, box-shadow 0.16s ease;
-}
-.start:hover {
-  transform: translateY(-1px);
-  box-shadow: 0 8px 20px rgba(37, 99, 235, 0.32);
-}
-.panel {
-  background: #ffffff;
-  border: 1px solid #e2e8f0;
-  border-radius: 18px;
-  padding: 21px 23px 15px;
-  min-width: 0;
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03), 0 6px 20px rgba(37, 99, 235, 0.03);
-}
-h3 {
-  font-size: 16px;
-  font-weight: 700;
-  color: #0f172a;
-  margin-bottom: 8px;
-}
 .step {
   display: flex;
   align-items: center;
   gap: 14px;
   width: 100%;
   text-align: left;
-  padding: 14px 6px;
+  padding: 12px 8px;
   border-radius: 12px;
-  font-size: 14.5px;
+  font-size: 14px;
   font-weight: 600;
   color: #1e293b;
   transition: background-color 0.15s ease, color 0.15s ease;
@@ -224,20 +307,20 @@ h3 {
   flex: 1;
 }
 .step i:first-child {
-  width: 40px;
-  height: 40px;
-  border-radius: 12px;
-  font-size: 19px;
+  width: 38px;
+  height: 38px;
+  border-radius: 11px;
+  font-size: 18px;
 }
 .step i:last-child {
   color: #94a3b8;
 }
 small {
   display: block;
-  margin-top: 3px;
+  margin-top: 2px;
   color: #64748b;
   font-weight: 400;
-  font-size: 12.5px;
+  font-size: 12px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -252,7 +335,7 @@ small {
 .progress-circle {
   width: 152px;
   height: 152px;
-  margin: 20px auto;
+  margin: 18px auto;
 }
 .progress-circle div {
   width: 132px;
