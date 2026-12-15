@@ -56,30 +56,48 @@ test('Nested directories, empty dirs, atomic applyProjectAiActions & revertProje
   assert.equal(reverted.directories.length, 0);
 });
 
-test('projectAiActions parses <workspace_actions> and folds streaming blocks cleanly', async () => {
+test('projectAiActions parses zero-escape XML tags with Mermaid quotes, JSON fallback, and streaming folding', async () => {
   const actionsMod = await import(pathToFileURL(path.join(SRC, 'utils/projectAiActions.ts')).href);
 
-  const reply = [
-    '已为你梳理好订单与支付模块，并自动创建对应目录和文档。',
+  // 1. XML tags with Mermaid quotes & code fences (zero JSON escaping needed)
+  const xmlReply = [
+    '已直接为你创建裸金属目录并沉淀架构与流程图。',
     '',
-    '<workspace_actions>',
-    JSON.stringify([
-      { type: 'create_dir', path: '核心模块/订单' },
-      { type: 'create_doc', path: '核心模块/订单/下单流程', content: '# 下单流程\n\n步骤1' },
-    ]),
-    '</workspace_actions>',
+    '<workspace_dir path="核心业务/裸金属" />',
+    '<workspace_doc action="create" path="核心业务/裸金属/纳管流程">',
+    '# 裸金属纳管流程',
+    '```mermaid',
+    'flowchart TD',
+    '  A["用户发起纳管"] --> B["IPMI 校验"]',
+    '```',
+    '</workspace_doc>',
+    '<workspace_doc action="append" path="项目总览">',
+    '## 补充说明',
+    '已拆分子文档。',
+    '</workspace_doc>',
   ].join('\n');
 
-  const parsed = actionsMod.parseWorkspaceReply(reply);
-  assert.equal(parsed.hasActionBlock, true);
-  assert.equal(parsed.actions.length, 2);
-  assert.equal(parsed.displayMarkdown, '已为你梳理好订单与支付模块，并自动创建对应目录和文档。');
+  const parsedXml = actionsMod.parseWorkspaceReply(xmlReply);
+  assert.equal(parsedXml.hasActionBlock, true);
+  assert.equal(parsedXml.actions.length, 3);
+  assert.equal(parsedXml.actions[0].type, 'create_dir');
+  assert.equal(parsedXml.actions[1].type, 'create_doc');
+  assert.match(parsedXml.actions[1].content, /A\["用户发起纳管"\]/);
+  assert.equal(parsedXml.actions[2].type, 'append_doc');
+  assert.equal(parsedXml.displayMarkdown, '已直接为你创建裸金属目录并沉淀架构与流程图。');
 
-  const partial = '正在整理模块...\n<workspace_actions>\n[{"type":"create_dir","path":"核心模块/支付"},{"type":"create_doc","path":"核心模块/支付/回调处理","content":"# 回调';
-  const streamView = actionsMod.splitStreamingWorkspaceReply(partial);
-  assert.equal(streamView.inActionBlock, true);
-  assert.equal(streamView.visibleMarkdown, '正在整理模块...');
-  assert.ok(streamView.liveHints.some((h) => h.includes('核心模块/支付')));
+  // 2. Streaming folding hides unclosed <workspace_doc>
+  const partialXml = '正在为你整理...\n<workspace_dir path="核心业务/裸金属" />\n<workspace_doc action="create" path="核心业务/裸金属/纳管流程">\n# 标题';
+  const streamXml = actionsMod.splitStreamingWorkspaceReply(partialXml);
+  assert.equal(streamXml.inActionBlock, true);
+  assert.equal(streamXml.visibleMarkdown, '正在为你整理...');
+  assert.ok(streamXml.liveHints.some((h) => h.includes('核心业务/裸金属')));
+
+  // 3. Loose JSON repair (unescaped newlines + trailing comma)
+  const looseJsonReply = '已整理：\n<workspace_actions>\n[{"type":"create_doc","path":"订单/流程","content":"第一行\n第二行",},]\n</workspace_actions>';
+  const parsedLoose = actionsMod.parseWorkspaceReply(looseJsonReply);
+  assert.equal(parsedLoose.actions.length, 1);
+  assert.equal(parsedLoose.actions[0].content, '第一行\n第二行');
 });
 
 test('chatContextCompactor estimates tokens, triggers auto-compact, and builds local summary', async () => {

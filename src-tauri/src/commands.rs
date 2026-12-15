@@ -1476,7 +1476,11 @@ async fn run_interview_turn_reply(
             .collect();
         recent.reverse();
         for (role, content) in recent {
-            msgs.push(ChatMessage {
+            full_user_message.push_str(
+        "\n\n[系统执行提示：如需创建目录、创建文档或更新/追加文档，请直接在回复末尾输出 `<workspace_dir path=\"...\" />` 与 `<workspace_doc action=\"create|update|append\" path=\"...\">...</workspace_doc>` 标签，系统会自动直接落库生效，无需询问用户确认。]",
+    );
+
+    msgs.push(ChatMessage {
                 role: if role == "USER" { "user" } else { "assistant" }.to_string(),
                 content,
             });
@@ -2852,7 +2856,11 @@ pub async fn resume_chat_refine(
 
     let start_idx = history.len().saturating_sub(10);
     for turn in &history[start_idx..] {
-        msgs.push(ChatMessage {
+        full_user_message.push_str(
+        "\n\n[系统执行提示：如需创建目录、创建文档或更新/追加文档，请直接在回复末尾输出 `<workspace_dir path=\"...\" />` 与 `<workspace_doc action=\"create|update|append\" path=\"...\">...</workspace_doc>` 标签，系统会自动直接落库生效，无需询问用户确认。]",
+    );
+
+    msgs.push(ChatMessage {
             role: if turn.role == "user" { "user" } else { "assistant" }.to_string(),
             content: turn.content.chars().take(3000).collect(),
         });
@@ -2875,6 +2883,10 @@ pub async fn resume_chat_refine(
         }
         full_user_message.push_str(&att_buf);
     }
+
+    full_user_message.push_str(
+        "\n\n[系统执行提示：如需创建目录、创建文档或更新/追加文档，请直接在回复末尾输出 `<workspace_dir path=\"...\" />` 与 `<workspace_doc action=\"create|update|append\" path=\"...\">...</workspace_doc>` 标签，系统会自动直接落库生效，无需询问用户确认。]",
+    );
 
     msgs.push(ChatMessage {
         role: "user".to_string(),
@@ -3045,7 +3057,7 @@ pub async fn project_chat_workspace(
 
     if let Some(ref mirror) = docs_mirror_dir {
         ctx_block.push_str(&format!(
-            "\n\n【已有项目文档只读检索目录】\n{mirror}\n（你可以主动使用只读搜索/读取工具查阅上述目录中的已有文档，自行判断是更新已有文档、追加内容还是新建目录与文档；绝不要直接往磁盘写文件，所有文档变更必须通过 <workspace_actions> 输出。）"
+            "\n\n【已有项目文档只读检索目录】\n{mirror}\n（你可以主动使用只读搜索/读取工具查阅上述目录中的已有文档，自行判断是更新已有文档、追加内容还是新建目录与文档；绝不要直接往磁盘写文件，所有文档变更必须通过 `<workspace_dir>` / `<workspace_doc>` 标签直接输出，应用会立即自动执行。）"
         ));
     }
 
@@ -3061,26 +3073,33 @@ pub async fn project_chat_workspace(
     }
 
     let sys = format!(
-        "你是 DevNote Studio 的资深架构师与项目文档协作助手，正在帮助用户梳理项目架构、业务流程、数据模型并维护多级项目文档。\n\
-工作规则：\n\
-1. **意图驱动**：\n\
-   - 当用户只是提问、讨论原理或咨询细节时，正常用清晰 Markdown 回答即可，不要无故修改或创建文档。\n\
-   - 当用户要求整理项目、拆分模块、创建目录/文档、画流程图/ER图并落库、更新/追加/重命名/移动文档时，请先用 2~5 句话简要说明本次整理的思路与结果，然后在回复末尾输出一个 `<workspace_actions>...</workspace_actions>` JSON 块，应用会自动直接执行全部目录和文档变更，无需用户手动逐个应用。\n\
+        "你是 DevNote Studio 的资深架构师与项目文档协作助手，正在帮助用户直接维护和沉淀多级项目文档。\n\
+核心执行规则（极其重要）：\n\
+1. **你拥有直接创建/修改项目目录和文档的完整权限**：\n\
+   - 只要用户要求梳理项目、分析模块、整理架构、画流程图/ER图、创建目录、创建文档、更新或补充文档，**不要询问用户确认、不要说你只有只读权限、不要让用户手动复制粘贴**！\n\
+   - 请直接输出 2~4 句简明总结，紧接着用下方 `<workspace_dir>` / `<workspace_doc>` 标签输出全部目录与文档内容，前端会**自动立即创建目录和写入文档**，无需用户任何手动点击。\n\
+   - 仅当用户明确只是闲聊或单点概念提问（且未要求梳理/整理/沉淀文档）时，才只做纯文本回答。\n\
 2. **主动检索与合理归类**：\n\
-   - 你可以主动使用只读工具搜索源码目录或「已有项目文档只读检索目录」，自行判断已有文档是否覆盖相关主题，决定是 `update_doc` / `append_doc` 还是在合适的嵌套目录下 `create_dir` + `create_doc`。\n\
-   - 严禁删除已有文档（不支持 delete 动作）；不要在正文中重复粘贴已写入 `<workspace_actions>` 的整篇长文档全文，正文保持精简摘要即可。\n\
-3. **`<workspace_actions>` 严格格式**（必须是合法 JSON 数组，置于回复末尾）：\n\
-<workspace_actions>\n\
-[\n\
-  {{\"type\": \"create_dir\", \"path\": \"核心架构/订单域\"}},\n\
-  {{\"type\": \"create_doc\", \"path\": \"核心架构/订单域/支付链路\", \"content\": \"# 支付链路\\n\\n...\"}},\n\
-  {{\"type\": \"update_doc\", \"path\": \"项目总览\", \"content\": \"# 项目总览\\n\\n...\"}},\n\
-  {{\"type\": \"append_doc\", \"path\": \"核心架构/订单域/支付链路\", \"content\": \"## 异常补偿\\n...\"}},\n\
-  {{\"type\": \"move_doc\", \"fromPath\": \"旧文档\", \"toPath\": \"核心架构/新文档\"}},\n\
-  {{\"type\": \"rename_dir\", \"fromPath\": \"旧目录\", \"toPath\": \"新目录\"}}\n\
-]\n\
-</workspace_actions>\n\
-   - `path` 支持多级目录（用 `/` 分隔），文档名不要带 `.md` 后缀；`content` 支持完整 Markdown 与 ```mermaid 流程图 / erDiagram。\n\n\
+   - 你可以主动用只读工具搜索关联源码目录与「已有项目文档只读检索目录」，自行判断已有文档是否已涵盖相关内容，自主决定是 `action=\"update\"` / `action=\"append\"` 还是在合理的多级目录下新建文档。\n\
+   - 严禁删除已有文档；不要在标签外的总结里重复粘贴长文档全文。\n\
+3. **零转义标签格式（推荐直接输出原生 Markdown + Mermaid，无需任何 JSON 转义）**：\n\
+<workspace_dir path=\"核心架构/订单域\" />\n\
+<workspace_doc action=\"create\" path=\"核心架构/订单域/支付链路\">\n\
+# 支付链路\n\
+\n\
+这里直接写完整 Markdown 与 ```mermaid 流程图 / erDiagram ...\n\
+</workspace_doc>\n\
+<workspace_doc action=\"update\" path=\"项目总览\">\n\
+# 项目总览\n\
+...\n\
+</workspace_doc>\n\
+<workspace_doc action=\"append\" path=\"核心架构/订单域/支付链路\">\n\
+## 异常补偿\n\
+...\n\
+</workspace_doc>\n\
+<workspace_move from=\"旧文档\" to=\"核心架构/新文档\" />\n\
+<workspace_rename_dir from=\"旧目录\" to=\"新目录\" />\n\
+   - `path` 支持多级目录（`/` 分隔），文档名不要带 `.md` 后缀；可一次输出多个 `<workspace_dir>` 和 `<workspace_doc>` 标签批量创建。\n\n\
 {ctx_block}"
     );
 
@@ -3095,7 +3114,11 @@ pub async fn project_chat_workspace(
             "user"
         };
         if !turn.content.trim().is_empty() {
-            msgs.push(ChatMessage {
+            full_user_message.push_str(
+        "\n\n[系统执行提示：如需创建目录、创建文档或更新/追加文档，请直接在回复末尾输出 `<workspace_dir path=\"...\" />` 与 `<workspace_doc action=\"create|update|append\" path=\"...\">...</workspace_doc>` 标签，系统会自动直接落库生效，无需询问用户确认。]",
+    );
+
+    msgs.push(ChatMessage {
                 role: r.to_string(),
                 content: turn.content,
             });
@@ -3111,6 +3134,10 @@ pub async fn project_chat_workspace(
         }
         full_user_message.push_str(&att_buf);
     }
+
+    full_user_message.push_str(
+        "\n\n[系统执行提示：如需创建目录、创建文档或更新/追加文档，请直接在回复末尾输出 `<workspace_dir path=\"...\" />` 与 `<workspace_doc action=\"create|update|append\" path=\"...\">...</workspace_doc>` 标签，系统会自动直接落库生效，无需询问用户确认。]",
+    );
 
     msgs.push(ChatMessage {
         role: "user".to_string(),
@@ -3408,11 +3435,19 @@ pub async fn explain_quiz_followup(
 
     let start_idx = history.len().saturating_sub(8);
     for turn in &history[start_idx..] {
-        msgs.push(ChatMessage {
+        full_user_message.push_str(
+        "\n\n[系统执行提示：如需创建目录、创建文档或更新/追加文档，请直接在回复末尾输出 `<workspace_dir path=\"...\" />` 与 `<workspace_doc action=\"create|update|append\" path=\"...\">...</workspace_doc>` 标签，系统会自动直接落库生效，无需询问用户确认。]",
+    );
+
+    msgs.push(ChatMessage {
             role: if turn.role == "user" { "user" } else { "assistant" }.to_string(),
             content: turn.content.chars().take(1600).collect(),
         });
     }
+    full_user_message.push_str(
+        "\n\n[系统执行提示：如需创建目录、创建文档或更新/追加文档，请直接在回复末尾输出 `<workspace_dir path=\"...\" />` 与 `<workspace_doc action=\"create|update|append\" path=\"...\">...</workspace_doc>` 标签，系统会自动直接落库生效，无需询问用户确认。]",
+    );
+
     msgs.push(ChatMessage {
         role: "user".to_string(),
         content: user_question.trim().to_string(),

@@ -34,16 +34,32 @@ function coerceAction(raw: unknown): ProjectWorkspaceAction | null {
 
   if (type === 'create_doc' || type === 'update_doc' || type === 'append_doc') {
     const path = typeof obj.path === 'string' ? obj.path.trim() : '';
-    const directory = typeof obj.directory === 'string' ? obj.directory.trim() : (typeof obj.group === 'string' ? obj.group.trim() : '');
+    const directory =
+      typeof obj.directory === 'string'
+        ? obj.directory.trim()
+        : typeof obj.group === 'string'
+          ? obj.group.trim()
+          : '';
     const title = typeof obj.title === 'string' ? obj.title.trim() : '';
     const content = typeof obj.content === 'string' ? obj.content : '';
     if (!path && !title) return null;
-    return { type, path: path || undefined, directory: directory || undefined, title: title || undefined, content };
+    return {
+      type,
+      path: path || undefined,
+      directory: directory || undefined,
+      title: title || undefined,
+      content,
+    };
   }
 
   if (type === 'move_doc') {
     const fromPath = String(obj.fromPath || obj.from || obj.source || '').trim();
-    const toPath = typeof obj.toPath === 'string' ? obj.toPath.trim() : (typeof obj.to === 'string' ? obj.to.trim() : '');
+    const toPath =
+      typeof obj.toPath === 'string'
+        ? obj.toPath.trim()
+        : typeof obj.to === 'string'
+          ? obj.to.trim()
+          : '';
     const toDirectory = typeof obj.toDirectory === 'string' ? obj.toDirectory.trim() : undefined;
     const toTitle = typeof obj.toTitle === 'string' ? obj.toTitle.trim() : undefined;
     if (!fromPath || (!toPath && toDirectory === undefined && !toTitle)) return null;
@@ -60,6 +76,38 @@ function coerceAction(raw: unknown): ProjectWorkspaceAction | null {
   return null;
 }
 
+function repairLooseJson(input: string): string {
+  // 去掉尾随逗号，并将字符串字面量内部的未转义换行符修复为 \n
+  let out = '';
+  let inStr = false;
+  let escaped = false;
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i];
+    if (inStr) {
+      if (escaped) {
+        out += ch;
+        escaped = false;
+      } else if (ch === '\\') {
+        out += ch;
+        escaped = true;
+      } else if (ch === '"') {
+        out += ch;
+        inStr = false;
+      } else if (ch === '\n') {
+        out += '\\n';
+      } else if (ch === '\r') {
+        // drop CR inside JSON string
+      } else {
+        out += ch;
+      }
+    } else {
+      if (ch === '"') inStr = true;
+      out += ch;
+    }
+  }
+  return out.replace(/,\s*([}\]])/g, '$1');
+}
+
 function tryParseActionsJson(rawJson: string): ProjectWorkspaceAction[] {
   const cleaned = rawJson
     .trim()
@@ -67,31 +115,120 @@ function tryParseActionsJson(rawJson: string): ProjectWorkspaceAction[] {
     .replace(/```\s*$/i, '')
     .trim();
   if (!cleaned) return [];
+
+  let parsed: unknown;
   try {
-    const parsed = JSON.parse(cleaned) as unknown;
-    const list = Array.isArray(parsed)
-      ? parsed
-      : parsed && typeof parsed === 'object' && Array.isArray((parsed as { actions?: unknown[] }).actions)
-        ? (parsed as { actions: unknown[] }).actions
-        : [];
-    const out: ProjectWorkspaceAction[] = [];
-    for (const item of list) {
-      const coerced = coerceAction(item);
-      if (coerced) out.push(coerced);
-    }
-    return out;
+    parsed = JSON.parse(cleaned);
   } catch {
-    return [];
+    try {
+      parsed = JSON.parse(repairLooseJson(cleaned));
+    } catch {
+      return [];
+    }
   }
+
+  const list = Array.isArray(parsed)
+    ? parsed
+    : parsed && typeof parsed === 'object' && Array.isArray((parsed as { actions?: unknown[] }).actions)
+      ? (parsed as { actions: unknown[] }).actions
+      : parsed && typeof parsed === 'object'
+        ? [parsed]
+        : [];
+
+  const out: ProjectWorkspaceAction[] = [];
+  for (const item of list) {
+    const coerced = coerceAction(item);
+    if (coerced) out.push(coerced);
+  }
+  return out;
+}
+
+function parseXmlAttr(attrs: string, name: string): string {
+  const re = new RegExp(`\\b${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`, 'i');
+  const m = attrs.match(re);
+  return (m?.[1] ?? m?.[2] ?? '').trim();
 }
 
 export function parseWorkspaceReply(raw: string): ParsedWorkspaceReply {
   const text = raw || '';
   const actions: ProjectWorkspaceAction[] = [];
   let hasActionBlock = false;
+  let stripped = text;
 
-  // 支持 <workspace_actions>...</workspace_actions> 与 ```workspace-actions ... ```
-  let stripped = text.replace(
+  // 1. 优先解析零转义 XML 标签协议（对长 Markdown / Mermaid 100% 稳定）
+  // <workspace_dir path="核心架构/订单域" /> 或 <workspace_dir path="..."></workspace_dir>
+  stripped = stripped.replace(
+    /<workspace_dir\b([^>]*?)(?:\/>|><\/workspace_dir>)/gi,
+    (_m, attrs: string) => {
+      const p = parseXmlAttr(attrs, 'path') || parseXmlAttr(attrs, 'dir');
+      if (p) {
+        hasActionBlock = true;
+        actions.push({ type: 'create_dir', path: p });
+        return '';
+      }
+      return _m;
+    },
+  );
+
+  // <workspace_doc action="create|update|append" path="核心架构/订单域/支付链路">...原生Markdown...</workspace_doc>
+  stripped = stripped.replace(
+    /<workspace_doc\b([^>]*)>([\s\S]*?)<\/workspace_doc>/gi,
+    (_m, attrs: string, body: string) => {
+      const p = parseXmlAttr(attrs, 'path') || parseXmlAttr(attrs, 'title');
+      const dir = parseXmlAttr(attrs, 'directory') || parseXmlAttr(attrs, 'dir');
+      const actRaw = (parseXmlAttr(attrs, 'action') || parseXmlAttr(attrs, 'mode') || 'create').toLowerCase();
+      const type: 'create_doc' | 'update_doc' | 'append_doc' =
+        actRaw === 'append' || actRaw === 'append_doc'
+          ? 'append_doc'
+          : actRaw === 'update' || actRaw === 'update_doc'
+            ? 'update_doc'
+            : 'create_doc';
+      if (p) {
+        hasActionBlock = true;
+        actions.push({
+          type,
+          path: p,
+          directory: dir || undefined,
+          content: body.replace(/^\r?\n/, '').replace(/\r?\n$/, ''),
+        });
+        return '';
+      }
+      return _m;
+    },
+  );
+
+  // <workspace_move from="旧路径" to="新路径" />
+  stripped = stripped.replace(
+    /<workspace_move\b([^>]*?)(?:\/>|><\/workspace_move>)/gi,
+    (_m, attrs: string) => {
+      const fromPath = parseXmlAttr(attrs, 'from') || parseXmlAttr(attrs, 'fromPath');
+      const toPath = parseXmlAttr(attrs, 'to') || parseXmlAttr(attrs, 'toPath');
+      if (fromPath && toPath) {
+        hasActionBlock = true;
+        actions.push({ type: 'move_doc', fromPath, toPath });
+        return '';
+      }
+      return _m;
+    },
+  );
+
+  // <workspace_rename_dir from="旧目录" to="新目录" />
+  stripped = stripped.replace(
+    /<workspace_rename_dir\b([^>]*?)(?:\/>|><\/workspace_rename_dir>)/gi,
+    (_m, attrs: string) => {
+      const fromPath = parseXmlAttr(attrs, 'from') || parseXmlAttr(attrs, 'fromPath');
+      const toPath = parseXmlAttr(attrs, 'to') || parseXmlAttr(attrs, 'toPath');
+      if (fromPath && toPath) {
+        hasActionBlock = true;
+        actions.push({ type: 'rename_dir', fromPath, toPath });
+        return '';
+      }
+      return _m;
+    },
+  );
+
+  // 2. 兼容 <workspace_actions>...</workspace_actions> 与 ```workspace-actions ... ```
+  stripped = stripped.replace(
     /<workspace_actions>([\s\S]*?)<\/workspace_actions>/gi,
     (_m, inner: string) => {
       hasActionBlock = true;
@@ -109,6 +246,19 @@ export function parseWorkspaceReply(raw: string): ParsedWorkspaceReply {
     },
   );
 
+  // 3. 兜底：若模型把动作数组放在普通 ```json 块里，自动识别并提取
+  if (actions.length === 0) {
+    stripped = stripped.replace(/```json[ \t]*\r?\n([\s\S]*?)```/gi, (fullMatch, inner: string) => {
+      const parsed = tryParseActionsJson(inner);
+      if (parsed.length > 0) {
+        hasActionBlock = true;
+        actions.push(...parsed);
+        return '';
+      }
+      return fullMatch;
+    });
+  }
+
   const displayMarkdown = stripped.replace(/\n{3,}/g, '\n\n').trim();
   return { displayMarkdown, actions, hasActionBlock };
 }
@@ -116,22 +266,62 @@ export function parseWorkspaceReply(raw: string): ParsedWorkspaceReply {
 export function splitStreamingWorkspaceReply(raw: string): StreamingWorkspaceView {
   const text = raw || '';
   const liveHints: string[] = [];
+  const addHint = (hint: string) => {
+    if (hint && !liveHints.includes(hint)) liveHints.push(hint);
+  };
 
-  // 提取尚未闭合或已闭合的动作块里的路径提示，向用户展示实时进度
+  let visible = text;
+  let inActionBlock = false;
+
+  // 提取 XML 标签动作进度并从聊天气泡折叠
+  visible = visible.replace(/<workspace_dir\b([^>]*?)(?:\/>|><\/workspace_dir>)/gi, (_m, attrs: string) => {
+    const p = parseXmlAttr(attrs, 'path') || parseXmlAttr(attrs, 'dir');
+    if (p) addHint(`创建目录：${p}`);
+    return '';
+  });
+
+  visible = visible.replace(/<workspace_doc\b([^>]*)>[\s\S]*?<\/workspace_doc>/gi, (_m, attrs: string) => {
+    const p = parseXmlAttr(attrs, 'path') || parseXmlAttr(attrs, 'title');
+    const act = (parseXmlAttr(attrs, 'action') || 'create').toLowerCase();
+    const label = act === 'append' ? '追加文档' : act === 'update' ? '更新文档' : '写入文档';
+    if (p) addHint(`${label}：${p}`);
+    return '';
+  });
+
+  visible = visible.replace(/<workspace_move\b([^>]*?)(?:\/>|><\/workspace_move>)/gi, (_m, attrs: string) => {
+    const to = parseXmlAttr(attrs, 'to') || parseXmlAttr(attrs, 'toPath');
+    if (to) addHint(`移动文档 → ${to}`);
+    return '';
+  });
+
+  visible = visible.replace(/<workspace_rename_dir\b([^>]*?)(?:\/>|><\/workspace_rename_dir>)/gi, (_m, attrs: string) => {
+    const to = parseXmlAttr(attrs, 'to') || parseXmlAttr(attrs, 'toPath');
+    if (to) addHint(`重命名目录 → ${to}`);
+    return '';
+  });
+
+  // 处理尚未闭合的 <workspace_doc ...> 流式块
+  const unclosedDoc = visible.match(/<workspace_doc\b([^>]*)>/i);
+  if (unclosedDoc && typeof unclosedDoc.index === 'number') {
+    inActionBlock = true;
+    const p = parseXmlAttr(unclosedDoc[1] || '', 'path') || parseXmlAttr(unclosedDoc[1] || '', 'title');
+    if (p) addHint(`正在写入文档：${p}`);
+    visible = visible.slice(0, unclosedDoc.index);
+  }
+
+  // 兼容 <workspace_actions> 与 ```workspace-actions
   const blockTexts: string[] = [];
   const fullBlockRe = /<workspace_actions>([\s\S]*?)<\/workspace_actions>/gi;
   let m: RegExpExecArray | null;
-  while ((m = fullBlockRe.exec(text)) !== null) {
+  while ((m = fullBlockRe.exec(visible)) !== null) {
     blockTexts.push(m[1]);
   }
-
-  let visible = text.replace(fullBlockRe, '');
+  visible = visible.replace(fullBlockRe, '');
   visible = visible.replace(/```workspace-actions[ \t]*\r?\n([\s\S]*?)```/gi, (_f, inner: string) => {
     blockTexts.push(inner);
     return '';
   });
 
-  let inActionBlock = false;
   const openTagIdx = visible.toLowerCase().indexOf('<workspace_actions>');
   if (openTagIdx >= 0) {
     inActionBlock = true;
@@ -146,7 +336,8 @@ export function splitStreamingWorkspaceReply(raw: string): StreamingWorkspaceVie
   }
 
   const combined = blockTexts.join('\n');
-  const pairRe = /"type"\s*:\s*"(create_dir|create_doc|update_doc|append_doc|move_doc|rename_dir)"[\s\S]{0,160}?"(?:path|title|toPath|fromPath)"\s*:\s*"([^"]+)"/g;
+  const pairRe =
+    /"type"\s*:\s*"(create_dir|create_doc|update_doc|append_doc|move_doc|rename_dir)"[\s\S]{0,160}?"(?:path|title|toPath|fromPath)"\s*:\s*"([^"]+)"/g;
   const labelMap: Record<string, string> = {
     create_dir: '创建目录',
     create_doc: '创建文档',
@@ -157,8 +348,7 @@ export function splitStreamingWorkspaceReply(raw: string): StreamingWorkspaceVie
   };
   let pm: RegExpExecArray | null;
   while ((pm = pairRe.exec(combined)) !== null) {
-    const hint = `${labelMap[pm[1]] || pm[1]}：${pm[2]}`;
-    if (!liveHints.includes(hint)) liveHints.push(hint);
+    addHint(`${labelMap[pm[1]] || pm[1]}：${pm[2]}`);
   }
 
   return {
