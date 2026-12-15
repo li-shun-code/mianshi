@@ -65,7 +65,7 @@ test('AC-2: projectStore supports doc snapshots, replaceProjectDocContent & rest
 
   const projectsVue = readFile('src/views/ProjectsView.vue');
   assert.match(projectsVue, /aiPanelOpen/, 'ProjectsView must control collapsible AI assistant panel');
-  assert.match(projectsVue, /覆盖当前文档/, 'ProjectsView must provide 覆盖当前文档 action');
+  assert.match(projectsVue, /applyProjectAiActions/, 'ProjectsView must support direct AI document/directory actions');
   assert.match(projectsVue, /撤回上次写入/, 'ProjectsView must provide 撤回上次写入 undo action');
   assert.match(projectsVue, /历史版本/, 'ProjectsView must provide 历史版本 drawer/dialog');
 });

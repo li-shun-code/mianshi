@@ -13,8 +13,6 @@ import {
   Cpu,
   Delete,
   Document,
-  DocumentAdd,
-  DocumentCopy,
   Download,
   EditPen,
   Expand,
@@ -44,7 +42,6 @@ import {
 } from '../api/tauri';
 import { type ResumeContent } from '../utils/resumeTemplates';
 import {
-  appendToProjectDoc,
   applyProjectAiActions,
   createProject,
   createProjectDirectory,
@@ -60,7 +57,6 @@ import {
   mergeProjectIntoResumeContent,
   renameProjectDirectory,
   renameProjectDocGroup,
-  replaceProjectDocContent,
   restoreProjectDocSnapshot,
   revertProjectChangeBatch,
   updateProject,
@@ -818,23 +814,6 @@ function openEditDocModal(doc: ProjectDocRecord) {
   docModalVisible.value = true;
 }
 
-function openSaveReplyAsDocModal(replyContent: string) {
-  const firstHeading = replyContent
-    .split('\n')
-    .map((l) => l.trim())
-    .find((l) => /^#{1,3}\s+/.test(l))
-    ?.replace(/^#{1,3}\s+/, '')
-    .slice(0, 28);
-  docModalMode.value = 'save-from-ai';
-  docModalEditingId.value = '';
-  docModalForm.value = {
-    title: firstHeading || 'AI 梳理笔记',
-    group: activeDoc.value?.group || '',
-    content: replyContent,
-  };
-  docModalVisible.value = true;
-}
-
 function confirmDocModal() {
   if (!activeProjectId.value) return;
   const cleanTitle = docModalForm.value.title.trim();
@@ -1120,63 +1099,7 @@ async function handleDeleteChatSession(session: ChatSessionRecord) {
   }
 }
 
-// ==================== AI 回复写入文档（覆盖 / 追加 / 一键撤回 / 历史快照） ====================
-async function overwriteCurrentDocWithReply(replyText: string) {
-  if (!activeProjectId.value || !activeDocId.value) return;
-  flushActiveDocSave();
-  if (activeDocContent.value.trim()) {
-    try {
-      await ElMessageBox.confirm(
-        `将用本次 AI 回复替换「${activeDoc.value?.title || '当前文档'}」的现有正文。旧内容会自动保存为历史快照，可随时点击「撤回上次写入」还原。`,
-        '覆盖当前文档',
-        {
-          type: 'info',
-          confirmButtonText: '确认覆盖',
-          cancelButtonText: '取消',
-        },
-      );
-    } catch {
-      return;
-    }
-  }
-  const updated = replaceProjectDocContent(
-    activeProjectId.value,
-    activeDocId.value,
-    replyText,
-    'AI 覆盖写入前备份',
-  );
-  if (updated) {
-    const cur = updated.docs.find((d) => d.id === activeDocId.value) || updated.docs[0];
-    isHydrating = true;
-    activeDocContent.value = cur?.content || '';
-    refreshProjects();
-    nextTick(() => {
-      isHydrating = false;
-    });
-    leftTab.value = 'notes';
-    editingDoc.value = false;
-    ElMessage.success(`已覆盖写入「${cur?.title || '当前文档'}」，误操作可随时点击顶部「撤回上次写入」`);
-  }
-}
-
-function appendReplyToCurrentDoc(replyText: string) {
-  if (!activeProjectId.value || !activeDocId.value) return;
-  flushActiveDocSave();
-  const updated = appendToProjectDoc(activeProjectId.value, activeDocId.value, replyText);
-  if (updated) {
-    const cur = updated.docs.find((d) => d.id === activeDocId.value) || updated.docs[0];
-    isHydrating = true;
-    activeDocContent.value = cur?.content || '';
-    refreshProjects();
-    nextTick(() => {
-      isHydrating = false;
-    });
-    leftTab.value = 'notes';
-    editingDoc.value = false;
-    ElMessage.success(`已追加到「${cur?.title || '当前文档'}」末尾，误操作可随时撤回`);
-  }
-}
-
+// ==================== 文档历史快照撤回 ====================
 function handleUndoLastWrite(snapshotId?: string) {
   if (!activeProjectId.value || !activeDocId.value) return;
   flushActiveDocSave();
@@ -2347,38 +2270,6 @@ onBeforeUnmount(() => {
                       <span v-if="item.docId && !m.changeBatch.reverted" class="text-[10px] text-blue-600 shrink-0">查看</span>
                     </button>
                   </div>
-                </div>
-
-                <div
-                  v-if="m.role === 'assistant' && idx > 0 && m.content.trim() && !m.changeBatch?.items?.length"
-                  class="mt-2.5 pt-2 border-t border-slate-200/75 flex items-center justify-end gap-1.5 flex-wrap"
-                >
-                  <el-button
-                    size="small"
-                    type="primary"
-                    plain
-                    :icon="DocumentCopy"
-                    @click="overwriteCurrentDocWithReply(m.content)"
-                  >
-                    覆盖当前文档
-                  </el-button>
-                  <el-button
-                    size="small"
-                    plain
-                    :icon="Notebook"
-                    title="追加到当前文档（追加到业务笔记）"
-                    @click="appendReplyToCurrentDoc(m.content)"
-                  >
-                    追加到当前文档
-                  </el-button>
-                  <el-button
-                    size="small"
-                    plain
-                    :icon="DocumentAdd"
-                    @click="openSaveReplyAsDocModal(m.content)"
-                  >
-                    另存为新文档
-                  </el-button>
                 </div>
               </div>
             </div>

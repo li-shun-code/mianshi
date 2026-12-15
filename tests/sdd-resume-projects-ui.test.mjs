@@ -251,7 +251,7 @@ test('AC-7: App.vue mounts ProjectsView, ProjectsView provides conversational AI
   const projectsPath = path.join(SRC, 'views/ProjectsView.vue');
   assert.ok(fs.existsSync(projectsPath), 'src/views/ProjectsView.vue must exist');
   const projectsVue = fs.readFileSync(projectsPath, 'utf8');
-  assert.match(projectsVue, /追加到业务笔记/, 'ProjectsView should allow saving AI reply to business notes');
+  assert.match(projectsVue, /applyProjectAiActions/, 'ProjectsView should auto-apply AI workspace document/directory actions');
   assert.match(projectsVue, /同步到简历/, 'ProjectsView should support syncing project to resume');
   assert.match(projectsVue, /<el-drawer[\s\S]*direction="ltr"/, 'ProjectsView should have left history drawer');
   assert.doesNotMatch(projectsVue, /一键扫描/, 'ProjectsView must not include one-click scan button per DEC-005');

@@ -135,8 +135,8 @@ test('AC-4: ProjectsView integrates top-level overview, custom groups, Mermaid r
   const vue = readFile('src/views/ProjectsView.vue');
   assert.match(vue, /MarkdownWithMermaid/, 'ProjectsView must use MarkdownWithMermaid');
   assert.match(vue, /导出 Markdown/, 'ProjectsView must provide 导出 Markdown button');
-  assert.match(vue, /追加到当前文档/, 'ProjectsView must provide 追加到当前文档 button');
-  assert.match(vue, /另存为新文档/, 'ProjectsView must provide 另存为新文档 button');
+  assert.match(vue, /applyProjectAiActions/, 'ProjectsView must auto-apply AI workspace actions');
+  assert.match(vue, /handleRevertChangeBatch/, 'ProjectsView must support reverting AI change batch');
   assert.match(vue, /插入流程图模板/, 'ProjectsView must provide flowchart template button');
   assert.match(vue, /插入业务表 ER 图模板/, 'ProjectsView must provide ER diagram template button');
   assert.doesNotMatch(vue, /一键扫描/, 'ProjectsView must still not have one-click scan button');
