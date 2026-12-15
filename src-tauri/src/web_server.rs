@@ -467,8 +467,8 @@ async fn dispatch_command(app: &AppHandle, cmd: &str, args: Value) -> Result<Val
         "get_app_version" => Ok(json!(commands::get_app_version())),
         "get_web_server_status" => Ok(serde_json::to_value(app.state::<WebServerState>().status()).unwrap_or(Value::Null)),
         "cancel_ai_stream" => to_val(commands::cancel_ai_stream(streams, arg_str(&args, "streamKey"))),
-        "detect_local_ai_clis" => Ok(serde_json::to_value(commands::detect_local_ai_clis()).unwrap_or(Value::Null)),
-        "list_ai_providers" => to_val(commands::list_ai_providers(db, crypto)),
+        "detect_local_ai_clis" => to_val(commands::detect_local_ai_clis().await),
+        "list_ai_providers" => to_val(commands::list_ai_providers(db)),
         "save_ai_provider" => {
             let req = serde_json::from_value(args.get("req").cloned().unwrap_or(Value::Null))
                 .map_err(|e| e.to_string())?;

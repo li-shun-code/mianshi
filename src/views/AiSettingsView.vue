@@ -363,11 +363,11 @@ onMounted(() => {
             <div class="rounded-lg bg-slate-50 border border-slate-100 px-3 py-2 flex items-center justify-between text-xs">
               <span v-if="item.providerType === 'openai_api'" class="inline-flex items-center gap-1.5 font-mono text-slate-700 truncate">
                 <el-icon class="text-blue-600"><Lock /></el-icon>
-                {{ item.apiKeyMasked }} · {{ item.modelName }}
+                {{ item.apiKeyMasked }} · ID: {{ item.modelName }}
               </span>
               <span v-else class="inline-flex items-center gap-1.5 font-mono text-slate-700 truncate">
                 <el-icon class="text-blue-600"><Monitor /></el-icon>
-                {{ item.modelName ? `模型: ${item.modelName}` : '使用本地 CLI 默认模型' }}
+                {{ item.modelName ? `模型 ID: ${item.modelName}` : '使用本地 CLI 默认模型' }}
               </span>
               <span class="text-[11px] text-slate-400 shrink-0 ml-2">{{ item.timeoutSeconds }}s</span>
             </div>
@@ -459,8 +459,8 @@ onMounted(() => {
               <el-option v-for="o in providerTypeOptions" :key="o.value" :label="o.label" :value="o.value" />
             </el-select>
           </el-form-item>
-          <el-form-item label="显示名称">
-            <el-input v-model="form.name" placeholder="例如：Claude Code / DeepSeek" />
+          <el-form-item label="显示名称（仅用于界面展示，不作为 API 请求参数）">
+            <el-input v-model="form.name" placeholder="例如：DeepSeek 生产 / 公司千问" />
           </el-form-item>
         </div>
 
@@ -481,26 +481,33 @@ onMounted(() => {
               @blur="handleApiCredentialBlur"
             />
           </el-form-item>
-          <el-form-item label="模型名称（可自动拉取列表，留空保存将自动选用首个可用模型）">
+          <el-form-item label="模型 ID（实际请求接口时传给 model 字段的精确值）">
             <div class="flex items-center gap-2 w-full">
               <el-select
                 v-model="form.modelName"
                 filterable
                 allow-create
-                default-first-option
                 clearable
                 class="flex-1"
                 :loading="fetchingModels"
-                placeholder="自动获取或从下拉列表选择（也可手动输入）"
+                placeholder="输入精确模型 ID（如 deepseek-chat / gpt-4o），或点击右侧拉取"
               >
                 <el-option v-for="m in fetchedModels" :key="m" :label="m" :value="m" />
               </el-select>
               <el-button :icon="Refresh" :loading="fetchingModels" @click="fetchFormModels(false)">
-                获取模型列表
+                拉取模型 ID
               </el-button>
             </div>
-            <div v-if="fetchModelsHint" class="text-[11px] text-emerald-600 mt-1">
-              {{ fetchModelsHint }}
+            <div class="flex items-center justify-between gap-2 mt-1 w-full">
+              <span v-if="form.modelName.trim()" class="text-[11px] font-mono text-blue-600 truncate">
+                实际请求参数：model = "{{ form.modelName.trim() }}"
+              </span>
+              <span v-else class="text-[11px] text-slate-400">
+                请填写接口要求的精确模型 ID，不要填中文别名
+              </span>
+              <span v-if="fetchModelsHint" class="text-[11px] text-emerald-600 shrink-0">
+                {{ fetchModelsHint }}
+              </span>
             </div>
           </el-form-item>
         </template>
@@ -510,8 +517,8 @@ onMounted(() => {
             <el-form-item label="可执行命令或完整路径（留空自动查找）">
               <el-input v-model="form.cliCommand" placeholder="claude / codex / pi 或绝对路径" />
             </el-form-item>
-            <el-form-item label="覆盖模型名称（可选，留空用默认）">
-              <el-input v-model="form.modelName" placeholder="例如：sonnet / o3" />
+            <el-form-item label="模型 ID（可选，留空用 CLI 默认）">
+              <el-input v-model="form.modelName" placeholder="例如：sonnet / o3 / gpt-5" />
             </el-form-item>
           </div>
           <div class="grid grid-cols-2 gap-4">

@@ -2959,9 +2959,8 @@ fn materialize_project_docs_mirror(project_id: &str, docs: &[ProjectDocBrief]) -
     }
 
     for doc in docs {
-        let rel = doc
-            .path
-            .replace('\\', "/")
+        let normalized = doc.path.replace('\\', "/");
+        let rel = normalized
             .split('/')
             .map(str::trim)
             .filter(|s| !s.is_empty() && *s != "." && *s != "..")
@@ -3192,7 +3191,7 @@ pub async fn compact_project_chat(
         },
     ];
 
-    let summary = ai_engine::chat_with_provider(&provider, &msgs, 0.2).await?;
+    let summary = ai_engine::chat_complete(&provider, &msgs, 0.2).await?;
     Ok(summary.trim().to_string())
 }
 

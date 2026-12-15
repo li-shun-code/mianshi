@@ -374,6 +374,7 @@ enum CliStreamMode {
 #[derive(Default)]
 struct ClaudeStreamState {
     saw_partial: bool,
+    emitted_thinking_notice: bool,
     error_message: Option<String>,
 }
 
@@ -398,6 +399,17 @@ impl ClaudeStreamState {
         let etype = ev.get("type").and_then(|v| v.as_str()).unwrap_or("");
 
         match etype {
+            "system" => {
+                let subtype = ev.get("subtype").and_then(|v| v.as_str()).unwrap_or("");
+                if subtype == "init" {
+                    let model = ev.get("model").and_then(|v| v.as_str()).unwrap_or("");
+                    if model.is_empty() {
+                        on_activity("status: Claude Code 已就绪，正在分析...");
+                    } else {
+                        on_activity(&format!("status: Claude Code ({model}) 已就绪，正在分析..."));
+                    }
+                }
+            }
             "stream_event" => {
                 let inner_type = ev
                     .pointer("/event/type")
@@ -405,16 +417,54 @@ impl ClaudeStreamState {
                     .unwrap_or("");
                 if inner_type == "message_start" {
                     self.saw_partial = false;
-                } else if inner_type == "content_block_delta"
-                    && ev.pointer("/event/delta/type").and_then(|v| v.as_str())
-                        == Some("text_delta")
-                {
-                    if let Some(text) = ev.pointer("/event/delta/text").and_then(|v| v.as_str()) {
+                    self.emitted_thinking_notice = false;
+                } else if inner_type == "content_block_start" {
+                    let btype = ev
+                        .pointer("/event/content_block/type")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    if btype == "thinking" {
+                        self.emitted_thinking_notice = true;
+                        on_activity("think: Claude 正在深度思考...");
+                    } else if btype == "tool_use" {
+                        let name = ev
+                            .pointer("/event/content_block/name")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("Tool");
+                        on_activity(&format!("tool: 正在调用 {name}..."));
+                    }
+                } else if inner_type == "content_block_delta" {
+                    let dtype = ev.pointer("/event/delta/type").and_then(|v| v.as_str()).unwrap_or("");
+                    if dtype == "text_delta" {
+                        if let Some(text) = ev.pointer("/event/delta/text").and_then(|v| v.as_str()) {
+                            if !text.is_empty() {
+                                self.saw_partial = true;
+                                full.push_str(text);
+                                on_delta(text);
+                            }
+                        }
+                    } else if dtype == "thinking_delta" && !self.emitted_thinking_notice {
+                        self.emitted_thinking_notice = true;
+                        on_activity("think: Claude 正在推理分析...");
+                    }
+                }
+            }
+            "content_block_delta" => {
+                if ev.pointer("/delta/type").and_then(|v| v.as_str()) == Some("text_delta") {
+                    if let Some(text) = ev.pointer("/delta/text").and_then(|v| v.as_str()) {
                         if !text.is_empty() {
                             self.saw_partial = true;
                             full.push_str(text);
                             on_delta(text);
                         }
+                    }
+                }
+            }
+            "user" => {
+                // tool_result 回传，提示模型已拿到工具输出
+                if let Some(blocks) = ev.pointer("/message/content").and_then(|v| v.as_array()) {
+                    if blocks.iter().any(|b| b.get("type").and_then(|v| v.as_str()) == Some("tool_result")) {
+                        on_activity("status: 已获取工具结果，继续分析...");
                     }
                 }
             }
@@ -435,6 +485,13 @@ impl ClaudeStreamState {
                                 on_activity(&format!("{name}"));
                             } else {
                                 on_activity(&format!("{name}: {target}"));
+                            }
+                        } else if btype == "thinking" {
+                            if let Some(thinking) = b.get("thinking").and_then(|v| v.as_str()) {
+                                let snippet: String = thinking.replace('\n', " ").trim().chars().take(72).collect();
+                                if !snippet.is_empty() {
+                                    on_activity(&format!("think: {snippet}"));
+                                }
                             }
                         } else if btype == "text" && !self.saw_partial {
                             if let Some(text) = b.get("text").and_then(|v| v.as_str()) {
@@ -537,15 +594,51 @@ impl CodexStreamState {
         let etype = ev.get("type").and_then(|v| v.as_str()).unwrap_or("");
 
         match etype {
+            "thread.started" => {
+                on_activity("status: Codex 会话已建立，正在初始化...");
+            }
+            "turn.started" => {
+                on_activity("status: Codex 正在分析任务...");
+            }
             "item.started" => {
                 if let Some(item) = ev.get("item") {
-                    if item.get("type").and_then(|v| v.as_str()) == Some("command_execution") {
-                        if let Some(cmd_str) = item.get("command").and_then(|v| v.as_str()) {
-                            let snippet: String = cmd_str.trim().chars().take(100).collect();
-                            if !snippet.is_empty() {
-                                on_activity(&format!("Exec: {snippet}"));
+                    let itype = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                    match itype {
+                        "command_execution" => {
+                            if let Some(cmd_str) = item.get("command").and_then(|v| v.as_str()) {
+                                let snippet: String = cmd_str.trim().chars().take(100).collect();
+                                if !snippet.is_empty() {
+                                    on_activity(&format!("Exec: {snippet}"));
+                                }
                             }
                         }
+                        "reasoning" => {
+                            let snippet = Self::extract_item_text(item)
+                                .map(|s| s.replace('\n', " ").trim().chars().take(72).collect::<String>())
+                                .unwrap_or_default();
+                            if snippet.is_empty() {
+                                on_activity("think: Codex 正在推理思考...");
+                            } else {
+                                on_activity(&format!("think: {snippet}"));
+                            }
+                        }
+                        "mcp_tool_call" | "tool_call" | "function_call" => {
+                            let name = item
+                                .get("tool")
+                                .or_else(|| item.get("name"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("工具");
+                            on_activity(&format!("tool: {name}"));
+                        }
+                        "file_change" => {
+                            let path = item.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                            on_activity(&format!("read: {path}"));
+                        }
+                        "web_search" => {
+                            let q = item.get("query").and_then(|v| v.as_str()).unwrap_or("");
+                            on_activity(&format!("search: {q}"));
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -559,6 +652,15 @@ impl CodexStreamState {
                         let snippet: String = cmd_str.trim().chars().take(100).collect();
                         if !snippet.is_empty() {
                             on_activity(&format!("Exec: {snippet}"));
+                        }
+                    }
+                    return;
+                }
+                if item_type == "reasoning" {
+                    if let Some(text) = Self::extract_item_text(item) {
+                        let snippet: String = text.replace('\n', " ").trim().chars().take(72).collect();
+                        if !snippet.is_empty() {
+                            on_activity(&format!("think: {snippet}"));
                         }
                     }
                     return;
@@ -589,7 +691,10 @@ impl CodexStreamState {
                     self.emitted_len_by_item.insert(item_id, text.len());
                 }
             }
-            "item.agent_message.delta" | "agent_message_delta" | "message.delta" => {
+            "item.agent_message.delta"
+            | "agent_message_delta"
+            | "message.delta"
+            | "response.output_text.delta" => {
                 if let Some(delta) = ev
                     .get("delta")
                     .or_else(|| ev.pointer("/item/delta"))
@@ -1663,7 +1768,17 @@ where
 
     cmd.stdin(if use_stdin { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .env("NO_COLOR", "1")
+        .env("FORCE_COLOR", "0");
+
+    let cli_label = match provider.provider_type.as_str() {
+        "claude_code" => "Claude Code",
+        "codex" => "Codex CLI",
+        "pi" => "Pi Agent",
+        _ => "本地 CLI",
+    };
+    on_activity(&format!("status: 正在启动 {cli_label}..."));
 
     let mut child = cmd
         .spawn()
@@ -1852,6 +1967,7 @@ pub async fn fetch_openai_models(
                 let id = item
                     .as_str()
                     .or_else(|| item.get("id").and_then(|v| v.as_str()))
+                    .or_else(|| item.get("model").and_then(|v| v.as_str()))
                     .or_else(|| item.get("name").and_then(|v| v.as_str()));
                 if let Some(raw_id) = id {
                     let clean = raw_id.trim().trim_start_matches("models/").to_string();

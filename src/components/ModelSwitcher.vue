@@ -195,7 +195,7 @@ onMounted(() => {
                 <Check v-if="p.active" class="w-3.5 h-3.5 text-blue-600 shrink-0" />
               </div>
               <div class="text-[11px] font-mono text-slate-500 truncate mt-0.5">
-                {{ p.modelName || '使用 CLI 默认模型' }}
+                {{ p.modelName ? `ID: ${p.modelName}` : '使用 CLI 默认模型' }}
               </div>
             </button>
 

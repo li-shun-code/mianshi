@@ -61,6 +61,18 @@ function parseStep(raw: string): ParsedStep {
     if (head === 'exec' || head === 'bash') {
       return { action: '执行只读检查', target: tail, kind: 'cmd' };
     }
+    if (head === 'think') {
+      return { action: '思考', target: tail, kind: 'info' };
+    }
+    if (head === 'status') {
+      return { action: tail, target: '', kind: 'info' };
+    }
+    if (head === 'tool') {
+      return { action: '调用工具', target: tail, kind: 'cmd' };
+    }
+    if (head === 'search') {
+      return { action: '检索', target: tail, kind: 'search' };
+    }
     return { action: s.slice(0, colonIdx).trim(), target: tail, kind: 'info' };
   }
   if (s.toLowerCase() === 'git_log') {
