@@ -2240,6 +2240,42 @@ pub fn open_external_url(url: String) -> Result<(), String> {
     updater::open_external_url(&url)
 }
 
+#[tauri::command]
+pub async fn start_web_server(
+    app: AppHandle,
+    port: Option<u16>,
+    allow_lan: Option<bool>,
+) -> Result<crate::web_server::WebServerStatus, String> {
+    crate::web_server::start_server(app, port.unwrap_or(19420), allow_lan.unwrap_or(false)).await
+}
+
+#[tauri::command]
+pub fn stop_web_server(app: AppHandle) -> crate::web_server::WebServerStatus {
+    crate::web_server::stop_server(&app)
+}
+
+#[tauri::command]
+pub fn get_web_server_status(
+    state: State<'_, crate::web_server::WebServerState>,
+) -> crate::web_server::WebServerStatus {
+    state.status()
+}
+
+#[tauri::command]
+pub fn sync_web_kv_get(
+    state: State<'_, crate::web_server::WebServerState>,
+) -> std::collections::HashMap<String, String> {
+    state.read_kv_map()
+}
+
+#[tauri::command]
+pub fn sync_web_kv_set(
+    state: State<'_, crate::web_server::WebServerState>,
+    entries: std::collections::HashMap<String, String>,
+) -> Result<(), String> {
+    state.merge_kv_map(entries)
+}
+
 // ============================================================
 // 7. 本地项目扫描、简历实时对话打磨 & 专项刷题测验
 // ============================================================
@@ -2896,6 +2932,268 @@ pub async fn resume_chat_refine(
         reply: clean_reply,
         updated_resume_json,
     })
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectDocBrief {
+    pub path: String,
+    pub content: String,
+}
+
+fn materialize_project_docs_mirror(project_id: &str, docs: &[ProjectDocBrief]) -> Option<String> {
+    if docs.is_empty() {
+        return None;
+    }
+    let safe_id: String = project_id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+        .collect();
+    let mirror_root = std::env::temp_dir()
+        .join("devnote-project-docs")
+        .join(if safe_id.is_empty() { "default".to_string() } else { safe_id });
+
+    let _ = std::fs::remove_dir_all(&mirror_root);
+    if std::fs::create_dir_all(&mirror_root).is_err() {
+        return None;
+    }
+
+    for doc in docs {
+        let rel = doc
+            .path
+            .replace('\\', "/")
+            .split('/')
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+            .collect::<Vec<_>>();
+        if rel.is_empty() {
+            continue;
+        }
+        let mut target = mirror_root.clone();
+        for seg in &rel[..rel.len() - 1] {
+            let safe_seg: String = seg
+                .chars()
+                .map(|c| if matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*') { '_' } else { c })
+                .collect();
+            target.push(safe_seg);
+        }
+        let _ = std::fs::create_dir_all(&target);
+        let raw_file = rel[rel.len() - 1];
+        let safe_file: String = raw_file
+            .chars()
+            .map(|c| if matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*') { '_' } else { c })
+            .collect();
+        let file_name = if safe_file.to_ascii_lowercase().ends_with(".md") {
+            safe_file
+        } else {
+            format!("{safe_file}.md")
+        };
+        target.push(file_name);
+        let _ = std::fs::write(&target, &doc.content);
+    }
+
+    Some(mirror_root.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+pub async fn project_chat_workspace(
+    app: AppHandle,
+    db: State<'_, DbState>,
+    crypto: State<'_, CryptoState>,
+    streams: State<'_, ActiveStreamsState>,
+    project_id: String,
+    project_name: String,
+    project_role: String,
+    directory_tree: String,
+    active_doc_path: String,
+    active_doc_content: String,
+    docs_snapshot: Vec<ProjectDocBrief>,
+    context_summary: Option<String>,
+    history: Vec<SimpleChatTurn>,
+    user_message: String,
+    project_paths: Option<Vec<String>>,
+    attachments: Option<Vec<ChatAttachmentInput>>,
+) -> Result<String, String> {
+    let provider = load_active_runtime_provider(&db, &crypto)?;
+    let mut workspace_dirs = collect_valid_project_dirs(project_paths, &user_message);
+
+    let docs_mirror_dir = materialize_project_docs_mirror(&project_id, &docs_snapshot);
+    if let Some(ref mirror) = docs_mirror_dir {
+        if !workspace_dirs.contains(mirror) {
+            workspace_dirs.push(mirror.clone());
+        }
+    }
+
+    let mut ctx_block = format!(
+        "【当前项目】{}\n【角色】{}\n\n【当前项目文档目录树】\n{}",
+        project_name,
+        if project_role.trim().is_empty() { "未填写" } else { project_role.trim() },
+        if directory_tree.trim().is_empty() { "（暂无目录与文档）" } else { directory_tree.trim() }
+    );
+
+    if !active_doc_path.trim().is_empty() {
+        let excerpt: String = active_doc_content.chars().take(6000).collect();
+        ctx_block.push_str(&format!(
+            "\n\n【当前正在阅读的文档】{}\n{}",
+            active_doc_path.trim(),
+            if excerpt.trim().is_empty() { "（当前文档为空）" } else { excerpt.trim() }
+        ));
+    }
+
+    if let Some(summary) = context_summary.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        ctx_block.push_str(&format!("\n\n【历史对话压缩摘要】\n{summary}"));
+    }
+
+    if let Some(ref mirror) = docs_mirror_dir {
+        ctx_block.push_str(&format!(
+            "\n\n【已有项目文档只读检索目录】\n{mirror}\n（你可以主动使用只读搜索/读取工具查阅上述目录中的已有文档，自行判断是更新已有文档、追加内容还是新建目录与文档；绝不要直接往磁盘写文件，所有文档变更必须通过 <workspace_actions> 输出。）"
+        ));
+    }
+
+    let code_dirs: Vec<&String> = workspace_dirs
+        .iter()
+        .filter(|d| docs_mirror_dir.as_deref() != Some(d.as_str()))
+        .collect();
+    if !code_dirs.is_empty() {
+        ctx_block.push_str(&format!(
+            "\n\n【关联本机源码目录（严格只读）】\n{}",
+            code_dirs.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("\n")
+        ));
+    }
+
+    let sys = format!(
+        "你是 DevNote Studio 的资深架构师与项目文档协作助手，正在帮助用户梳理项目架构、业务流程、数据模型并维护多级项目文档。\n\
+工作规则：\n\
+1. **意图驱动**：\n\
+   - 当用户只是提问、讨论原理或咨询细节时，正常用清晰 Markdown 回答即可，不要无故修改或创建文档。\n\
+   - 当用户要求整理项目、拆分模块、创建目录/文档、画流程图/ER图并落库、更新/追加/重命名/移动文档时，请先用 2~5 句话简要说明本次整理的思路与结果，然后在回复末尾输出一个 `<workspace_actions>...</workspace_actions>` JSON 块，应用会自动直接执行全部目录和文档变更，无需用户手动逐个应用。\n\
+2. **主动检索与合理归类**：\n\
+   - 你可以主动使用只读工具搜索源码目录或「已有项目文档只读检索目录」，自行判断已有文档是否覆盖相关主题，决定是 `update_doc` / `append_doc` 还是在合适的嵌套目录下 `create_dir` + `create_doc`。\n\
+   - 严禁删除已有文档（不支持 delete 动作）；不要在正文中重复粘贴已写入 `<workspace_actions>` 的整篇长文档全文，正文保持精简摘要即可。\n\
+3. **`<workspace_actions>` 严格格式**（必须是合法 JSON 数组，置于回复末尾）：\n\
+<workspace_actions>\n\
+[\n\
+  {{\"type\": \"create_dir\", \"path\": \"核心架构/订单域\"}},\n\
+  {{\"type\": \"create_doc\", \"path\": \"核心架构/订单域/支付链路\", \"content\": \"# 支付链路\\n\\n...\"}},\n\
+  {{\"type\": \"update_doc\", \"path\": \"项目总览\", \"content\": \"# 项目总览\\n\\n...\"}},\n\
+  {{\"type\": \"append_doc\", \"path\": \"核心架构/订单域/支付链路\", \"content\": \"## 异常补偿\\n...\"}},\n\
+  {{\"type\": \"move_doc\", \"fromPath\": \"旧文档\", \"toPath\": \"核心架构/新文档\"}},\n\
+  {{\"type\": \"rename_dir\", \"fromPath\": \"旧目录\", \"toPath\": \"新目录\"}}\n\
+]\n\
+</workspace_actions>\n\
+   - `path` 支持多级目录（用 `/` 分隔），文档名不要带 `.md` 后缀；`content` 支持完整 Markdown 与 ```mermaid 流程图 / erDiagram。\n\n\
+{ctx_block}"
+    );
+
+    let mut msgs = vec![ChatMessage {
+        role: "system".to_string(),
+        content: sys,
+    }];
+    for turn in history.into_iter().rev().take(12).collect::<Vec<_>>().into_iter().rev() {
+        let r = if turn.role.eq_ignore_ascii_case("assistant") {
+            "assistant"
+        } else {
+            "user"
+        };
+        if !turn.content.trim().is_empty() {
+            msgs.push(ChatMessage {
+                role: r.to_string(),
+                content: turn.content,
+            });
+        }
+    }
+
+    let mut full_user_message = user_message.clone();
+    if let Some(atts) = attachments.filter(|a| !a.is_empty()) {
+        let mut att_buf = String::from("\n\n【本轮附带的参考文档】\n");
+        for (idx, a) in atts.iter().take(6).enumerate() {
+            let excerpt: String = a.content.chars().take(6000).collect();
+            att_buf.push_str(&format!("\n--- 附件 {}: {} ---\n{}\n", idx + 1, a.name, excerpt));
+        }
+        full_user_message.push_str(&att_buf);
+    }
+
+    msgs.push(ChatMessage {
+        role: "user".to_string(),
+        content: full_user_message,
+    });
+
+    let (_guard, cancel_rx) = register_stream(&streams, "project-chat");
+    let app_delta = app.clone();
+    let app_act = app.clone();
+    let opts = ai_engine::StreamOptions {
+        temperature: 0.35,
+        read_only_tools: !workspace_dirs.is_empty(),
+        workspace_dirs,
+    };
+    let raw_reply = ai_engine::stream_chat_agentic(
+        &provider,
+        &msgs,
+        opts,
+        Some(cancel_rx),
+        move |delta| {
+            let _ = app_delta.emit(
+                "project-chat-stream",
+                TextStreamDelta {
+                    delta: delta.to_string(),
+                },
+            );
+        },
+        move |activity| {
+            let _ = app_act.emit(
+                "project-chat-activity",
+                TextStreamDelta {
+                    delta: activity.to_string(),
+                },
+            );
+        },
+    )
+    .await?;
+
+    Ok(raw_reply.trim().to_string())
+}
+
+#[tauri::command]
+pub async fn compact_project_chat(
+    db: State<'_, DbState>,
+    crypto: State<'_, CryptoState>,
+    project_name: String,
+    existing_summary: Option<String>,
+    history: Vec<SimpleChatTurn>,
+) -> Result<String, String> {
+    let provider = load_active_runtime_provider(&db, &crypto)?;
+    let mut transcript = String::new();
+    if let Some(prev) = existing_summary.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        transcript.push_str("【已有历史摘要】\n");
+        transcript.push_str(prev);
+        transcript.push_str("\n\n");
+    }
+    transcript.push_str("【待压缩对话记录】\n");
+    for turn in history {
+        let role_label = if turn.role.eq_ignore_ascii_case("assistant") { "助手" } else { "用户" };
+        let excerpt: String = turn.content.chars().take(1200).collect();
+        transcript.push_str(&format!("[{role_label}]: {excerpt}\n\n"));
+    }
+
+    let msgs = vec![
+        ChatMessage {
+            role: "system".to_string(),
+            content: format!(
+                "请将项目「{project_name}」的历史协作对话压缩为一份高信息密度的结构化上下文摘要（控制在 600 字以内），保留：\n\
+1. 用户的核心目标、关注模块与已确认的架构/业务结论；\n\
+2. 已创建或修改过的目录与文档路径；\n\
+3. 未完成的待办或约定规则。\n\
+直接输出 Markdown 摘要要点，不要废话。"
+            ),
+        },
+        ChatMessage {
+            role: "user".to_string(),
+            content: transcript,
+        },
+    ];
+
+    let summary = ai_engine::chat_with_provider(&provider, &msgs, 0.2).await?;
+    Ok(summary.trim().to_string())
 }
 
 #[derive(Debug, Serialize, Deserialize)]

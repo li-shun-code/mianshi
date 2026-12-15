@@ -5,6 +5,7 @@ import {
   ArrowDown,
   ArrowLeft,
   ArrowRight,
+  Brush,
   ChatDotRound,
   Check,
   Clock,
@@ -19,6 +20,7 @@ import {
   Expand,
   Fold,
   Folder,
+  FolderAdd,
   FolderOpened,
   Grid,
   Link,
@@ -43,20 +45,27 @@ import {
 import { type ResumeContent } from '../utils/resumeTemplates';
 import {
   appendToProjectDoc,
+  applyProjectAiActions,
   createProject,
+  createProjectDirectory,
   createProjectDoc,
   deleteProject,
+  deleteProjectDirectory,
   deleteProjectDoc,
   exportProjectDocsToMarkdown,
+  formatDocFullPath,
   listProjectDocGroups,
   loadProjects,
   markProjectLinkedResume,
   mergeProjectIntoResumeContent,
+  renameProjectDirectory,
   renameProjectDocGroup,
   replaceProjectDocContent,
   restoreProjectDocSnapshot,
+  revertProjectChangeBatch,
   updateProject,
   updateProjectDoc,
+  type ProjectChangeBatch,
   type ProjectDocRecord,
   type ProjectDocSnapshot,
   type ProjectRecord,
@@ -66,10 +75,19 @@ import {
   deleteChatSession,
   loadChatSessions,
   renameChatSession,
+  updateSessionCompaction,
   upsertSessionMessages,
   type ChatMessageRecord,
   type ChatSessionRecord,
 } from '../utils/resumeChatHistory';
+import { parseWorkspaceReply, splitStreamingWorkspaceReply } from '../utils/projectAiActions';
+import {
+  buildLocalCompactionSummary,
+  computeContextUsage,
+  formatTokenCount,
+  KEEP_RECENT_MESSAGES,
+  selectActiveMessages,
+} from '../utils/chatContextCompactor';
 import MarkdownWithMermaid from '../components/MarkdownWithMermaid.vue';
 import ModelSwitcher from '../components/ModelSwitcher.vue';
 import ToolActivityTimeline from '../components/ToolActivityTimeline.vue';
@@ -313,20 +331,155 @@ const filteredDocs = computed<ProjectDocRecord[]>(() => {
   );
 });
 
-const topLevelDocs = computed<ProjectDocRecord[]>(() =>
-  filteredDocs.value.filter((d) => !d.group.trim()),
-);
+interface TreeNode {
+  kind: 'dir' | 'doc';
+  key: string;
+  depth: number;
+  dirPath?: string;
+  dirName?: string;
+  docCount?: number;
+  doc?: ProjectDocRecord;
+}
 
-const groupedDocSections = computed<Array<{ group: string; docs: ProjectDocRecord[] }>>(() => {
-  const map = new Map<string, ProjectDocRecord[]>();
-  for (const doc of filteredDocs.value) {
-    const g = doc.group.trim();
-    if (!g) continue;
-    if (!map.has(g)) map.set(g, []);
-    map.get(g)!.push(doc);
+const visibleTreeNodes = computed<TreeNode[]>(() => {
+  if (!activeProject.value) return [];
+  const kw = docSearch.value.trim().toLowerCase();
+  const docs = filteredDocs.value;
+
+  // 汇总所有目录（包含显式空目录）
+  const allDirs = listProjectDocGroups(activeProject.value).filter((d) => {
+    if (!kw) return true;
+    return (
+      d.toLowerCase().includes(kw) ||
+      docs.some((doc) => doc.group === d || doc.group.startsWith(`${d}/`))
+    );
+  });
+
+  const dirSet = new Set(allDirs);
+  const childDirsMap = new Map<string, string[]>();
+  const docsInDirMap = new Map<string, ProjectDocRecord[]>();
+
+  for (const d of allDirs) {
+    const parent = d.includes('/') ? d.slice(0, d.lastIndexOf('/')) : '';
+    if (!childDirsMap.has(parent)) childDirsMap.set(parent, []);
+    childDirsMap.get(parent)!.push(d);
   }
-  return Array.from(map.entries()).map(([group, docs]) => ({ group, docs }));
+  for (const doc of docs) {
+    const g = doc.group.trim();
+    if (!docsInDirMap.has(g)) docsInDirMap.set(g, []);
+    docsInDirMap.get(g)!.push(doc);
+  }
+
+  const countDocsUnder = (dirPath: string): number =>
+    docs.filter((d) => d.group === dirPath || d.group.startsWith(`${dirPath}/`)).length;
+
+  const out: TreeNode[] = [];
+  // 先输出顶层文档（如「项目总览」）
+  for (const doc of docsInDirMap.get('') || []) {
+    out.push({ kind: 'doc', key: `doc:${doc.id}`, depth: 0, doc });
+  }
+
+  const walkDir = (parent: string, depth: number) => {
+    const children = (childDirsMap.get(parent) || []).sort((a, b) => a.localeCompare(b, 'zh-CN'));
+    for (const dirPath of children) {
+      if (!dirSet.has(dirPath)) continue;
+      const dirName = dirPath.includes('/') ? dirPath.slice(dirPath.lastIndexOf('/') + 1) : dirPath;
+      out.push({
+        kind: 'dir',
+        key: `dir:${dirPath}`,
+        depth,
+        dirPath,
+        dirName,
+        docCount: countDocsUnder(dirPath),
+      });
+      if (!collapsedGroups.value[dirPath] || kw) {
+        walkDir(dirPath, depth + 1);
+        for (const doc of docsInDirMap.get(dirPath) || []) {
+          out.push({ kind: 'doc', key: `doc:${doc.id}`, depth: depth + 1, doc });
+        }
+      }
+    }
+  };
+
+  walkDir('', 0);
+  return out;
 });
+
+async function handleCreateDirectory(parentDir = '') {
+  if (!activeProjectId.value) return;
+  try {
+    const { value } = await ElMessageBox.prompt(
+      parentDir
+        ? `在「${parentDir}」下新建子目录（支持多级路径如 订单域/支付）：`
+        : '请输入目录名称（支持多级路径，如 核心架构/订单域）：',
+      '新建目录',
+      {
+        confirmButtonText: '创建',
+        cancelButtonText: '取消',
+        inputPlaceholder: '例如：核心架构/订单域',
+        inputValidator: (v) => (v && v.trim().length > 0 ? true : '目录名称不能为空'),
+      },
+    );
+    const fullPath = parentDir ? `${parentDir}/${value.trim()}` : value.trim();
+    const updated = createProjectDirectory(activeProjectId.value, fullPath);
+    if (updated) {
+      refreshProjects();
+      ElMessage.success(`已创建目录「${fullPath}」`);
+    }
+  } catch {
+    // cancelled
+  }
+}
+
+async function handleDeleteDirectory(dirPath: string) {
+  if (!activeProjectId.value) return;
+  try {
+    await ElMessageBox.confirm(
+      `确认删除目录「${dirPath}」吗？其下文档会自动移至上级目录，不会丢失内容。`,
+      '删除目录',
+      {
+        type: 'warning',
+        confirmButtonText: '确认删除',
+        cancelButtonText: '取消',
+        confirmButtonClass: 'el-button--danger',
+      },
+    );
+    const updated = deleteProjectDirectory(activeProjectId.value, dirPath);
+    if (updated) {
+      refreshProjects();
+      ElMessage.success(`已删除目录「${dirPath}」`);
+    }
+  } catch {
+    // cancelled
+  }
+}
+
+function jumpToDocById(docId?: string) {
+  if (!docId || !activeProject.value) return;
+  const target = activeProject.value.docs.find((d) => d.id === docId);
+  if (target) {
+    leftTab.value = 'notes';
+    selectDoc(target);
+  }
+}
+
+function handleRevertChangeBatch(msg: ChatMessageRecord) {
+  if (!activeProjectId.value || !msg.changeBatch || msg.changeBatch.reverted) return;
+  const restored = revertProjectChangeBatch(activeProjectId.value, msg.changeBatch);
+  if (restored) {
+    msg.changeBatch = { ...msg.changeBatch, reverted: true };
+    persistCurrentProjectChat();
+    const cur = restored.docs.find((d) => d.id === restored.activeDocId) || restored.docs[0];
+    isHydrating = true;
+    activeDocId.value = cur?.id || '';
+    activeDocContent.value = cur?.content || '';
+    refreshProjects();
+    nextTick(() => {
+      isHydrating = false;
+    });
+    ElMessage.success('已一键撤回本次 AI 全部目录与文档变更');
+  }
+}
 
 const filteredProjects = computed(() => {
   const kw = listSearch.value.trim().toLowerCase();
@@ -389,7 +542,7 @@ const syncingResume = ref(false);
 const initialProjectGreeting: ChatMessageRecord = {
   role: 'assistant',
   content:
-    '你好！我是你的 **AI 项目学习助手**。你可以直接和我对话来梳理这个项目：\n- **业务与流程图**：例如「帮我用 Mermaid 流程图梳理下单到支付的完整链路」；\n- **数据库表结构**：例如「帮我画一份核心业务表的 Mermaid ER 图并解释字段关系」；\n- **灵活写入不杂乱**：回复支持「覆盖当前文档」「追加到当前文档」或「另存为新文档」，写入前自动备份快照，随时一键撤回。',
+    '你好！我是你的 **AI 项目文档助手**。你可以直接让我：\n- **自动建目录与多篇文档**：例如「帮我按核心模块建目录，分别整理架构、核心流程和数据库 ER 图」；\n- **主动查阅已有文档**：我会自行检索项目已有文档和源码目录，决定更新已有文档还是新建文档；\n- **安全可撤回**：所有批量变更都会自动记录快照并支持**一键全部撤回**。',
 };
 
 const chatHistoryDrawerVisible = ref(false);
@@ -398,9 +551,25 @@ const activeChatSessionId = ref('');
 const chatMessages = ref<ChatMessageRecord[]>([{ ...initialProjectGreeting }]);
 const chatInput = ref('');
 const chatSending = ref(false);
+const compactingChat = ref(false);
 const chatStreaming = ref('');
 const chatActivities = ref<string[]>([]);
 const chatAttachments = ref<ChatAttachmentInput[]>([]);
+
+const activeChatSession = computed<ChatSessionRecord | null>(
+  () => chatSessions.value.find((s) => s.id === activeChatSessionId.value) || null,
+);
+
+const contextUsage = computed(() =>
+  computeContextUsage({
+    baseContextTokens: 1600,
+    contextSummary: activeChatSession.value?.contextSummary || '',
+    messages: chatMessages.value,
+    compactedCount: activeChatSession.value?.compactedCount || 0,
+  }),
+);
+
+const streamingView = computed(() => splitStreamingWorkspaceReply(chatStreaming.value));
 const chatScrollRef = ref<HTMLElement | null>(null);
 const chatTextareaRef = ref<HTMLTextAreaElement | null>(null);
 
@@ -1127,7 +1296,71 @@ function removeChatAttachment(idx: number) {
 }
 
 async function stopProjectChat() {
-  await tauriApi.cancelAiStream('resume-chat');
+  await tauriApi.cancelAiStream('project-chat');
+}
+
+async function compactCurrentChat(silent = false): Promise<boolean> {
+  if (!activeProjectId.value || !activeChatSessionId.value || compactingChat.value) return false;
+  const session = activeChatSession.value;
+  const compactedCount = session?.compactedCount || 0;
+  const activeMsgs = selectActiveMessages(chatMessages.value, compactedCount);
+  if (activeMsgs.length <= 2) {
+    if (!silent) ElMessage.info('当前对话较短，暂无需压缩上下文');
+    return false;
+  }
+
+  const keepCount = silent ? KEEP_RECENT_MESSAGES : Math.min(4, Math.max(2, activeMsgs.length - 2));
+  const sliceLen = Math.max(0, activeMsgs.length - keepCount);
+  if (sliceLen === 0) {
+    if (!silent) ElMessage.info('当前仅保留最近几轮对话，暂无需压缩');
+    return false;
+  }
+
+  const toCompact = activeMsgs.slice(0, sliceLen);
+  compactingChat.value = true;
+  try {
+    let summary = '';
+    try {
+      summary = await tauriApi.compactProjectChat({
+        projectName: draft.value.name || '未命名项目',
+        existingSummary: session?.contextSummary || null,
+        history: toCompact.map((m) => ({ role: m.role, content: m.content })),
+      });
+    } catch {
+      summary = buildLocalCompactionSummary(session?.contextSummary || '', toCompact);
+    }
+
+    const nextCompactedCount = compactedCount + sliceLen;
+    const state = updateSessionCompaction(
+      chatNamespace(activeProjectId.value),
+      activeChatSessionId.value,
+      summary,
+      nextCompactedCount,
+      initialProjectGreeting,
+    );
+    chatSessions.value = state.sessions;
+    if (!silent) {
+      ElMessage.success(`已压缩 ${sliceLen} 条历史消息，上下文空间已释放`);
+    }
+    return true;
+  } finally {
+    compactingChat.value = false;
+  }
+}
+
+function buildDirectoryTreeText(): string {
+  const proj = activeProject.value;
+  if (!proj) return '';
+  const dirs = listProjectDocGroups(proj);
+  const lines: string[] = [];
+  for (const d of dirs) {
+    lines.push(`📁 ${d}/`);
+  }
+  for (const doc of proj.docs) {
+    const full = formatDocFullPath(doc);
+    lines.push(`📄 ${full}${doc.id === activeDoc.value?.id ? ' （当前打开）' : ''}`);
+  }
+  return lines.join('\n');
 }
 
 async function retryLastChat() {
@@ -1155,7 +1388,15 @@ async function sendProjectChat(presetText?: string) {
   const finalMsg = msg || '请结合我上传的文档和关联的项目目录，帮我梳理这个项目的核心业务与架构。';
   const dir = draft.value.projectDir.trim();
   const dirsSnapshot = dir ? [dir] : [];
-  const history: SimpleChatTurn[] = chatMessages.value.map((m) => ({
+
+  // 上下文占用超过阈值时自动执行智能压缩，保留最近几轮对话
+  if (contextUsage.value.shouldAutoCompact) {
+    await compactCurrentChat(true);
+  }
+
+  const compactedCount = activeChatSession.value?.compactedCount || 0;
+  const activeHistoryMsgs = selectActiveMessages(chatMessages.value, compactedCount);
+  const history: SimpleChatTurn[] = activeHistoryMsgs.map((m) => ({
     role: m.role,
     content: m.content,
   }));
@@ -1179,62 +1420,68 @@ async function sendProjectChat(presetText?: string) {
   scrollChatToBottom();
 
   const curDoc = activeDoc.value;
-  const docOutline = (activeProject.value?.docs || [])
-    .map((d) => `  - ${d.group ? `[${d.group}] ` : '[顶层] '}${d.title}${d.id === curDoc?.id ? '（当前打开）' : ''}`)
-    .join('\n');
-
-  const projectContextSummary = [
-    `【当前学习项目档案】`,
-    `- 项目名称：${draft.value.name || '未命名项目'}`,
-    `- 担任角色：${draft.value.role || '未填写'}`,
-    `- 起止时间：${draft.value.period || '未填写'}`,
-    `- 技术栈：${draft.value.techStack || '未填写'}`,
-    `- 项目背景：${draft.value.description || '未填写'}`,
-    `- 已有亮点：${draft.value.highlights.filter((x) => x.trim()).join('；') || '暂无'}`,
-    docOutline ? `- 项目文档结构：\n${docOutline}` : '',
-    curDoc
-      ? `- 当前正在阅读/编辑的文档：${curDoc.group ? `[${curDoc.group}] ` : '[顶层] '}${curDoc.title}\n${(activeDocContent.value || '（当前文档为空）').slice(0, 4000)}`
-      : '',
-    `\n请以资深技术导师身份，围绕本项目帮我梳理业务流程、系统架构、数据库表关系或面试深挖问答（本次是项目业务学习对话，无需输出 resume_json 代码块）。当涉及业务链路、调用时序或数据库表结构时，请优先使用标准 \`\`\`mermaid 代码块（如 flowchart TD、sequenceDiagram、erDiagram），前端会自动渲染为可缩放的可视化图表。`,
-  ]
-    .filter(Boolean)
-    .join('\n');
+  const docsSnapshot = (activeProject.value?.docs || []).map((d) => ({
+    path: formatDocFullPath(d),
+    content: d.content || '',
+  }));
 
   try {
-    const res = await tauriApi.resumeChatRefine({
-      resumeJson: JSON.stringify({
-        projectExperiences: [
-          {
-            name: draft.value.name,
-            role: draft.value.role,
-            period: draft.value.period,
-            techStack: draft.value.techStack,
-            projectDir: draft.value.projectDir,
-            description: draft.value.description,
-            highlights: draft.value.highlights.filter((x) => x.trim()),
-          },
-        ],
-      }),
-      targetRole: draft.value.role || '项目架构与业务学习',
+    const rawReply = await tauriApi.projectChatWorkspace({
+      projectId: activeProjectId.value,
+      projectName: draft.value.name || '未命名项目',
+      projectRole: draft.value.role || '',
+      directoryTree: buildDirectoryTreeText(),
+      activeDocPath: curDoc ? formatDocFullPath(curDoc) : '',
+      activeDocContent: activeDocContent.value || '',
+      docsSnapshot,
+      contextSummary: activeChatSession.value?.contextSummary || null,
       history,
       userMessage: finalMsg,
-      projectContext: projectContextSummary,
       projectPaths: dirsSnapshot,
       attachments: pendingAtts.length ? pendingAtts : null,
     });
 
+    const parsed = parseWorkspaceReply(rawReply);
+    let appliedBatch: ProjectChangeBatch | undefined;
+    if (parsed.actions.length > 0 && activeProjectId.value) {
+      const result = applyProjectAiActions(activeProjectId.value, parsed.actions);
+      if (result) {
+        appliedBatch = result.batch;
+        const targetDoc =
+          result.project.docs.find((d) => d.id === result.project.activeDocId) ||
+          result.project.docs[0];
+        isHydrating = true;
+        activeDocId.value = targetDoc?.id || '';
+        activeDocContent.value = targetDoc?.content || '';
+        refreshProjects();
+        nextTick(() => {
+          isHydrating = false;
+        });
+        leftTab.value = 'notes';
+        editingDoc.value = false;
+        ElMessage.success(`AI 已自动完成 ${result.batch.items.length} 项目录/文档变更`);
+      }
+    }
+
+    const displayContent =
+      parsed.displayMarkdown ||
+      (appliedBatch ? `已自动完成 ${appliedBatch.items.length} 项目录与文档整理，可点击下方清单查看或一键撤回。` : rawReply);
+
     chatMessages.value.push({
       role: 'assistant',
-      content: res.reply,
+      content: displayContent,
       activities: chatActivities.value.length ? [...chatActivities.value] : undefined,
+      changeBatch: appliedBatch,
+      autoApplied: Boolean(appliedBatch),
     });
     persistCurrentProjectChat();
     scrollChatToBottom();
   } catch (e: unknown) {
     if (isStreamCancelled(e)) {
+      const partial = splitStreamingWorkspaceReply(chatStreaming.value).visibleMarkdown;
       chatMessages.value.push({
         role: 'assistant',
-        content: chatStreaming.value.trim() || '（已手动停止生成）',
+        content: partial || '（已手动停止生成）',
         activities: chatActivities.value.length ? [...chatActivities.value] : undefined,
         cancelled: true,
       });
@@ -1262,13 +1509,13 @@ function handleChatKeydown(e: KeyboardEvent) {
 onMounted(async () => {
   refreshProjects();
   await refreshResumes();
-  unlistenStream = await tauriApi.onResumeChatStream((payload) => {
+  unlistenStream = await tauriApi.onProjectChatStream((payload) => {
     if (chatSending.value) {
       chatStreaming.value += payload.delta;
       scrollChatToBottom();
     }
   });
-  unlistenActivity = await tauriApi.onResumeChatActivity((payload) => {
+  unlistenActivity = await tauriApi.onProjectChatActivity((payload) => {
     if (chatSending.value) {
       chatActivities.value.push(payload.delta);
       if (chatActivities.value.length > 24) {
@@ -1539,160 +1786,145 @@ onBeforeUnmount(() => {
                   </button>
                 </div>
 
-                <el-tooltip v-if="sidebarMode === 'files'" content="新建文档" placement="top">
-                  <button
-                    type="button"
-                    class="w-6 h-6 rounded-md flex items-center justify-center text-blue-600 hover:bg-blue-50 transition cursor-pointer"
-                    @click="openCreateDocModal('')"
-                  >
-                    <Plus class="w-3.5 h-3.5" />
-                  </button>
-                </el-tooltip>
+                <div v-if="sidebarMode === 'files'" class="flex items-center gap-0.5">
+                  <el-tooltip content="新建目录（支持多级路径）" placement="top">
+                    <button
+                      type="button"
+                      class="w-6 h-6 rounded-md flex items-center justify-center text-slate-500 hover:text-blue-600 hover:bg-blue-50 transition cursor-pointer"
+                      @click="handleCreateDirectory('')"
+                    >
+                      <FolderAdd class="w-3.5 h-3.5" />
+                    </button>
+                  </el-tooltip>
+                  <el-tooltip content="新建文档" placement="top">
+                    <button
+                      type="button"
+                      class="w-6 h-6 rounded-md flex items-center justify-center text-blue-600 hover:bg-blue-50 transition cursor-pointer"
+                      @click="openCreateDocModal('')"
+                    >
+                      <Plus class="w-3.5 h-3.5" />
+                    </button>
+                  </el-tooltip>
+                </div>
               </div>
 
-              <!-- 左侧模式 A：文档目录树 -->
+              <!-- 左侧模式 A：多级嵌套文档目录树 -->
               <template v-if="sidebarMode === 'files'">
                 <div class="shrink-0">
                   <el-input
                     v-model="docSearch"
                     size="small"
-                    placeholder="搜索文档/分组..."
+                    placeholder="搜索文档/目录..."
                     :prefix-icon="Search"
                     clearable
                   />
                 </div>
 
-                <div class="flex-1 min-h-0 overflow-y-auto space-y-2 pr-0.5">
-                <!-- 顶层直出文档（默认即「项目总览」，无多余目录壳） -->
-                <div v-if="topLevelDocs.length" class="space-y-0.5">
-                  <div
-                    v-for="doc in topLevelDocs"
-                    :key="doc.id"
-                    class="group flex items-center justify-between gap-1 px-2.5 py-2 rounded-xl text-xs cursor-pointer transition"
-                    :class="
-                      doc.id === activeDocId
-                        ? 'bg-blue-50 text-blue-700 font-semibold border border-blue-200/80'
-                        : 'text-slate-700 hover:bg-slate-50 border border-transparent'
-                    "
-                    @click="selectDoc(doc)"
-                  >
-                    <div class="flex items-center gap-1.5 min-w-0 flex-1">
-                      <span
-                        class="w-1.5 h-1.5 rounded-full shrink-0"
-                        :class="doc.content.trim() ? 'bg-blue-500' : 'bg-slate-300'"
-                      />
-                      <span class="truncate" :title="doc.title">{{ doc.title }}</span>
-                    </div>
-                    <div class="hidden group-hover:flex items-center shrink-0" @click.stop>
-                      <button
-                        type="button"
-                        class="p-0.5 text-slate-400 hover:text-blue-600 cursor-pointer"
-                        title="重命名或移入分组"
-                        @click="openEditDocModal(doc)"
-                      >
-                        <EditPen class="w-3 h-3" />
-                      </button>
-                      <button
-                        v-if="activeProject.docs.length > 1"
-                        type="button"
-                        class="p-0.5 text-slate-400 hover:text-rose-600 cursor-pointer"
-                        title="删除文档"
-                        @click="handleDeleteDoc(doc)"
-                      >
-                        <Delete class="w-3 h-3" />
-                      </button>
-                    </div>
-                  </div>
-                </div>
-
-                <!-- 自定义业务分组（用户创建分组后才展示） -->
-                <div
-                  v-for="section in groupedDocSections"
-                  :key="section.group"
-                  class="pt-1.5 border-t border-slate-100 space-y-0.5"
-                >
-                  <div class="group flex items-center justify-between gap-1 px-1.5 py-1 rounded-lg hover:bg-slate-50">
-                    <button
-                      type="button"
-                      class="flex items-center gap-1 min-w-0 flex-1 text-left text-[11px] font-semibold text-slate-500 hover:text-slate-800 cursor-pointer"
-                      @click="toggleGroupCollapse(section.group)"
-                    >
-                      <el-icon :size="11" class="shrink-0">
-                        <ArrowRight v-if="collapsedGroups[section.group]" />
-                        <ArrowDown v-else />
-                      </el-icon>
-                      <Folder class="w-3 h-3 text-blue-500 shrink-0" />
-                      <span class="truncate" :title="section.group">{{ section.group }}</span>
-                      <span class="text-[10px] text-slate-400 font-normal">({{ section.docs.length }})</span>
-                    </button>
-                    <div class="hidden group-hover:flex items-center gap-0.5 shrink-0">
-                      <button
-                        type="button"
-                        class="p-0.5 text-slate-400 hover:text-blue-600 cursor-pointer"
-                        title="在此分组新建文档"
-                        @click="openCreateDocModal(section.group)"
-                      >
-                        <Plus class="w-3 h-3" />
-                      </button>
-                      <button
-                        type="button"
-                        class="p-0.5 text-slate-400 hover:text-blue-600 cursor-pointer"
-                        title="重命名分组"
-                        @click="handleRenameGroup(section.group)"
-                      >
-                        <EditPen class="w-3 h-3" />
-                      </button>
-                    </div>
-                  </div>
-
-                  <div v-show="!collapsedGroups[section.group]" class="pl-2 space-y-0.5">
+                <div class="flex-1 min-h-0 overflow-y-auto space-y-0.5 pr-0.5">
+                  <template v-for="node in visibleTreeNodes" :key="node.key">
+                    <!-- 目录节点 -->
                     <div
-                      v-for="doc in section.docs"
-                      :key="doc.id"
-                      class="group flex items-center justify-between gap-1 px-2 py-1.5 rounded-lg text-xs cursor-pointer transition"
-                      :class="
-                        doc.id === activeDocId
-                          ? 'bg-blue-50 text-blue-700 font-semibold border border-blue-200/80'
-                          : 'text-slate-600 hover:bg-slate-50 border border-transparent'
-                      "
-                      @click="selectDoc(doc)"
+                      v-if="node.kind === 'dir' && node.dirPath"
+                      class="group flex items-center justify-between gap-1 py-1.5 pr-1.5 rounded-lg hover:bg-slate-50 transition"
+                      :style="{ paddingLeft: `${6 + node.depth * 14}px` }"
                     >
-                      <div class="flex items-center gap-1.5 min-w-0 flex-1">
-                        <span
-                          class="w-1.5 h-1.5 rounded-full shrink-0"
-                          :class="doc.content.trim() ? 'bg-blue-500' : 'bg-slate-300'"
-                        />
-                        <span class="truncate" :title="doc.title">{{ doc.title }}</span>
-                      </div>
-                      <div class="hidden group-hover:flex items-center shrink-0" @click.stop>
+                      <button
+                        type="button"
+                        class="flex items-center gap-1 min-w-0 flex-1 text-left text-[11.5px] font-semibold text-slate-600 hover:text-slate-900 cursor-pointer"
+                        @click="toggleGroupCollapse(node.dirPath)"
+                      >
+                        <el-icon :size="11" class="shrink-0 text-slate-400">
+                          <ArrowRight v-if="collapsedGroups[node.dirPath]" />
+                          <ArrowDown v-else />
+                        </el-icon>
+                        <Folder class="w-3.5 h-3.5 text-blue-500 shrink-0" />
+                        <span class="truncate" :title="node.dirPath">{{ node.dirName }}</span>
+                        <span class="text-[10px] text-slate-400 font-normal">({{ node.docCount }})</span>
+                      </button>
+                      <div class="hidden group-hover:flex items-center gap-0.5 shrink-0">
                         <button
                           type="button"
                           class="p-0.5 text-slate-400 hover:text-blue-600 cursor-pointer"
-                          title="重命名或改分组"
-                          @click="openEditDocModal(doc)"
+                          title="在此目录新建文档"
+                          @click="openCreateDocModal(node.dirPath)"
+                        >
+                          <Plus class="w-3 h-3" />
+                        </button>
+                        <button
+                          type="button"
+                          class="p-0.5 text-slate-400 hover:text-blue-600 cursor-pointer"
+                          title="新建子目录"
+                          @click="handleCreateDirectory(node.dirPath)"
+                        >
+                          <FolderAdd class="w-3 h-3" />
+                        </button>
+                        <button
+                          type="button"
+                          class="p-0.5 text-slate-400 hover:text-blue-600 cursor-pointer"
+                          title="重命名目录"
+                          @click="handleRenameGroup(node.dirPath)"
                         >
                           <EditPen class="w-3 h-3" />
                         </button>
                         <button
                           type="button"
                           class="p-0.5 text-slate-400 hover:text-rose-600 cursor-pointer"
-                          title="删除文档"
-                          @click="handleDeleteDoc(doc)"
+                          title="删除目录"
+                          @click="handleDeleteDirectory(node.dirPath)"
                         >
                           <Delete class="w-3 h-3" />
                         </button>
                       </div>
                     </div>
+
+                    <!-- 文档节点 -->
+                    <div
+                      v-else-if="node.kind === 'doc' && node.doc"
+                      class="group flex items-center justify-between gap-1 py-1.5 pr-2 rounded-lg text-xs cursor-pointer transition"
+                      :class="
+                        node.doc.id === activeDocId
+                          ? 'bg-blue-50 text-blue-700 font-semibold border border-blue-200/80'
+                          : 'text-slate-700 hover:bg-slate-50 border border-transparent'
+                      "
+                      :style="{ paddingLeft: `${10 + node.depth * 14}px` }"
+                      @click="selectDoc(node.doc)"
+                    >
+                      <div class="flex items-center gap-1.5 min-w-0 flex-1">
+                        <span
+                          class="w-1.5 h-1.5 rounded-full shrink-0"
+                          :class="node.doc.content.trim() ? 'bg-blue-500' : 'bg-slate-300'"
+                        />
+                        <span class="truncate" :title="formatDocFullPath(node.doc)">{{ node.doc.title }}</span>
+                      </div>
+                      <div class="hidden group-hover:flex items-center shrink-0" @click.stop>
+                        <button
+                          type="button"
+                          class="p-0.5 text-slate-400 hover:text-blue-600 cursor-pointer"
+                          title="重命名或移入目录"
+                          @click="openEditDocModal(node.doc)"
+                        >
+                          <EditPen class="w-3 h-3" />
+                        </button>
+                        <button
+                          v-if="activeProject.docs.length > 1"
+                          type="button"
+                          class="p-0.5 text-slate-400 hover:text-rose-600 cursor-pointer"
+                          title="删除文档"
+                          @click="handleDeleteDoc(node.doc)"
+                        >
+                          <Delete class="w-3 h-3" />
+                        </button>
+                      </div>
+                    </div>
+                  </template>
+
+                  <div
+                    v-if="visibleTreeNodes.length === 0"
+                    class="text-[11px] text-slate-400 text-center py-6"
+                  >
+                    未找到匹配文档
                   </div>
                 </div>
-
-                <div
-                  v-if="topLevelDocs.length === 0 && groupedDocSections.length === 0"
-                  class="text-[11px] text-slate-400 text-center py-6"
-                >
-                  未找到匹配文档
-                </div>
-              </div>
               </template>
 
               <!-- 左侧模式 B：文档大纲（H1-H6 折叠树 + 平滑跳转 + 当前章节高亮） -->
@@ -1945,22 +2177,77 @@ onBeforeUnmount(() => {
           class="w-[420px] xl:w-[470px] shrink-0 app-card p-3.5 flex flex-col gap-2.5 min-h-0 overflow-hidden"
         >
           <div class="flex items-center justify-between gap-2 pb-2 border-b border-slate-100 shrink-0">
-            <div class="flex items-center gap-2.5 min-w-0 flex-1">
-              <div class="w-8 h-8 rounded-xl bg-gradient-to-br from-blue-600 to-sky-500 text-white flex items-center justify-center shrink-0 shadow-sm">
-                <ChatDotRound class="w-4 h-4" />
+            <div class="flex items-center gap-2 min-w-0 flex-1">
+              <div class="w-7 h-7 rounded-xl bg-gradient-to-br from-blue-600 to-sky-500 text-white flex items-center justify-center shrink-0 shadow-sm">
+                <ChatDotRound class="w-3.5 h-3.5" />
               </div>
               <div class="min-w-0">
-                <div class="text-sm font-bold text-slate-900 truncate">AI 项目学习助手</div>
-                <div class="text-[11px] text-slate-500 truncate">当前文档：{{ activeDoc?.title || '项目总览' }}</div>
+                <div class="text-xs font-bold text-slate-900 truncate">AI 文档助手</div>
+                <el-tooltip
+                  :content="`当前上下文占用约 ${formatTokenCount(contextUsage.usedTokens)} / ${formatTokenCount(contextUsage.budgetTokens)} tokens（活跃 ${contextUsage.activeMessageCount} 条，已压缩 ${contextUsage.compactedCount} 条；达到 75% 时自动压缩）`"
+                  placement="bottom"
+                >
+                  <div class="inline-flex items-center gap-1.5 mt-0.5 cursor-default">
+                    <span
+                      class="w-1.5 h-1.5 rounded-full"
+                      :class="
+                        contextUsage.level === 'danger'
+                          ? 'bg-rose-500'
+                          : contextUsage.level === 'warn'
+                            ? 'bg-amber-500'
+                            : 'bg-emerald-500'
+                      "
+                    />
+                    <span class="text-[10px] font-mono text-slate-500">
+                      上下文 {{ contextUsage.percent }}% · {{ formatTokenCount(contextUsage.usedTokens) }}/{{ formatTokenCount(contextUsage.budgetTokens) }}
+                    </span>
+                  </div>
+                </el-tooltip>
               </div>
             </div>
 
             <div class="flex items-center gap-1 shrink-0">
-              <el-button size="small" plain :icon="Clock" @click="chatHistoryDrawerVisible = true">
-                历史 ({{ chatSessions.length }})
-              </el-button>
-              <el-button size="small" text :icon="Close" title="收起 AI 助手" @click="toggleAiPanel" />
+              <el-tooltip content="主动压缩上下文（保留最近对话与关键结论）" placement="bottom">
+                <el-button
+                  size="small"
+                  circle
+                  plain
+                  :icon="Brush"
+                  :loading="compactingChat"
+                  :disabled="chatSending"
+                  @click="compactCurrentChat(false)"
+                />
+              </el-tooltip>
+              <el-tooltip content="新建对话" placement="bottom">
+                <el-button
+                  size="small"
+                  circle
+                  plain
+                  :icon="Plus"
+                  :disabled="chatSending"
+                  @click="handleCreateChatSession"
+                />
+              </el-tooltip>
+              <el-tooltip :content="`会话列表 (${chatSessions.length})`" placement="bottom">
+                <el-button
+                  size="small"
+                  circle
+                  plain
+                  :icon="Clock"
+                  @click="chatHistoryDrawerVisible = true"
+                />
+              </el-tooltip>
+              <el-tooltip content="收起 AI 助手" placement="bottom">
+                <el-button size="small" circle text :icon="Close" @click="toggleAiPanel" />
+              </el-tooltip>
             </div>
+          </div>
+
+          <div
+            v-if="activeChatSession?.contextSummary"
+            class="px-2.5 py-1 rounded-lg bg-slate-50 border border-slate-200/70 text-[10.5px] text-slate-500 flex items-center justify-between gap-2 shrink-0"
+          >
+            <span class="truncate">已压缩 {{ activeChatSession.compactedCount || 0 }} 条早期消息为上下文摘要</span>
           </div>
 
           <div
@@ -2017,8 +2304,53 @@ onBeforeUnmount(() => {
 
                 <div v-if="m.cancelled" class="mt-1.5 text-[10px] text-amber-600">（本次回复已手动停止）</div>
 
+                <!-- AI 自动执行的目录/文档 Change Batch 清单卡片（支持点击跳转与一键全部撤回） -->
                 <div
-                  v-if="m.role === 'assistant' && idx > 0 && m.content.trim()"
+                  v-if="m.role === 'assistant' && m.changeBatch?.items?.length"
+                  class="mt-2.5 rounded-xl border p-2.5 space-y-2"
+                  :class="
+                    m.changeBatch.reverted
+                      ? 'bg-slate-100/70 border-slate-200 text-slate-500'
+                      : 'bg-blue-50/60 border-blue-200/80 text-slate-800'
+                  "
+                >
+                  <div class="flex items-center justify-between gap-2">
+                    <span class="text-[11px] font-semibold flex items-center gap-1.5" :class="m.changeBatch.reverted ? 'text-slate-500' : 'text-blue-700'">
+                      <Check class="w-3.5 h-3.5" />
+                      {{ m.changeBatch.reverted ? '已撤回本次全部变更' : `已自动落库 ${m.changeBatch.items.length} 项变更` }}
+                    </span>
+                    <el-button
+                      v-if="!m.changeBatch.reverted"
+                      size="small"
+                      type="warning"
+                      text
+                      :icon="RefreshLeft"
+                      @click="handleRevertChangeBatch(m)"
+                    >
+                      一键撤回
+                    </el-button>
+                  </div>
+                  <div class="space-y-1">
+                    <button
+                      v-for="(item, ci) in m.changeBatch.items"
+                      :key="ci"
+                      type="button"
+                      class="w-full text-left px-2 py-1 rounded-lg text-[11px] flex items-center justify-between gap-2 transition"
+                      :class="
+                        item.docId && !m.changeBatch.reverted
+                          ? 'bg-white/90 hover:bg-blue-100/70 text-slate-700 cursor-pointer border border-blue-100'
+                          : 'bg-white/60 text-slate-500 cursor-default border border-transparent'
+                      "
+                      @click="!m.changeBatch.reverted && jumpToDocById(item.docId)"
+                    >
+                      <span class="truncate">{{ item.label }}</span>
+                      <span v-if="item.docId && !m.changeBatch.reverted" class="text-[10px] text-blue-600 shrink-0">查看</span>
+                    </button>
+                  </div>
+                </div>
+
+                <div
+                  v-if="m.role === 'assistant' && idx > 0 && m.content.trim() && !m.changeBatch?.items?.length"
                   class="mt-2.5 pt-2 border-t border-slate-200/75 flex items-center justify-end gap-1.5 flex-wrap"
                 >
                   <el-button
@@ -2058,7 +2390,19 @@ onBeforeUnmount(() => {
                   <span class="typing-dots"><span /><span /><span /></span>
                   <span>正在梳理项目上下文...</span>
                 </div>
-                <div v-if="chatStreaming" class="md-body text-[13px]" v-html="renderMd(chatStreaming)" />
+                <div v-if="streamingView.visibleMarkdown" class="md-body text-[13px]" v-html="renderMd(streamingView.visibleMarkdown)" />
+                <div
+                  v-if="streamingView.inActionBlock || streamingView.liveHints.length > 0"
+                  class="rounded-xl bg-blue-50/70 border border-blue-200/80 px-3 py-2 text-[11px] text-blue-800 space-y-1"
+                >
+                  <div class="font-semibold flex items-center gap-1.5">
+                    <span class="w-1.5 h-1.5 rounded-full bg-blue-600 animate-pulse" />
+                    <span>正在生成并写入项目目录/文档...</span>
+                  </div>
+                  <div v-for="(h, hi) in streamingView.liveHints" :key="hi" class="truncate text-blue-700/90 pl-3">
+                    • {{ h }}
+                  </div>
+                </div>
               </div>
             </div>
           </div>

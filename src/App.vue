@@ -267,9 +267,58 @@ function handleGlobalKeydown(e: KeyboardEvent) {
 }
 
 let clockTimer: number;
+let kvSyncTimer: number;
+
+function collectWorkspaceKv(): Record<string, string> {
+  const out: Record<string, string> = {};
+  try {
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (k && (k.startsWith('mianshi.') || k.startsWith('devnote.'))) {
+        const v = localStorage.getItem(k);
+        if (v !== null) out[k] = v;
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return out;
+}
+
 onMounted(async () => {
   window.addEventListener('keydown', handleGlobalKeydown);
   clockTimer = window.setInterval(() => (now.value = Date.now()), 30000);
+
+  // 桌面端 <-> 浏览器工作区数据双向同步（项目文档 / 职位 / 对话历史 / 隐身设置）
+  try {
+    if (tauriApi.isTauriRuntime()) {
+      await tauriApi.syncWebKvSet(collectWorkspaceKv());
+      if (localStorage.getItem('devnote.web.enabled') === '1') {
+        const savedPort = Number(localStorage.getItem('devnote.web.port') || 19420) || 19420;
+        const savedLan = localStorage.getItem('devnote.web.allowLan') === '1';
+        void tauriApi.startWebServer(savedPort, savedLan).catch(() => {});
+      }
+    } else {
+      const remoteKv = await tauriApi.syncWebKvGet();
+      let changed = false;
+      for (const [k, v] of Object.entries(remoteKv)) {
+        if (localStorage.getItem(k) !== v) {
+          localStorage.setItem(k, v);
+          changed = true;
+        }
+      }
+      if (changed) {
+        window.dispatchEvent(new Event('storage'));
+      }
+    }
+  } catch {
+    // ignore sync errors
+  }
+
+  kvSyncTimer = window.setInterval(() => {
+    void tauriApi.syncWebKvSet(collectWorkspaceKv()).catch(() => {});
+  }, 15000);
+
   await refreshActiveProvider();
   try {
     appVersion.value = await tauriApi.getAppVersion();
@@ -279,14 +328,17 @@ onMounted(async () => {
   } catch {
     // 非 Tauri 环境忽略
   }
-  window.setTimeout(() => {
-    void checkForUpdates(true);
-  }, 2500);
+  if (tauriApi.isTauriRuntime()) {
+    window.setTimeout(() => {
+      void checkForUpdates(true);
+    }, 2500);
+  }
 });
 
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', handleGlobalKeydown);
   clearInterval(clockTimer);
+  clearInterval(kvSyncTimer);
   if (unlistenProgress) {
     unlistenProgress();
     unlistenProgress = null;

@@ -10,7 +10,7 @@ export interface ProjectDocSnapshot {
 export interface ProjectDocRecord {
   id: string;
   title: string;
-  /** 空字符串 '' 表示顶层文档（无分组）；非空字符串表示自定义业务分组 */
+  /** 空字符串 '' 表示顶层文档；非空字符串表示目录路径（支持多级嵌套如 '核心架构/订单域'） */
   group: string;
   content: string;
   updatedAt: string;
@@ -29,6 +29,8 @@ export interface ProjectRecord {
   highlights: string[];
   /** 兼容旧版单文档字段，与顶层「项目总览」正文保持同步 */
   businessNotes: string;
+  /** 显式目录列表（支持多级嵌套路径与空目录，例如 ['核心架构', '核心架构/订单域']） */
+  directories?: string[];
   docs: ProjectDocRecord[];
   activeDocId: string;
   linkedResumeIds: number[];
@@ -45,9 +47,35 @@ export interface ProjectInput {
   description?: string;
   highlights?: string[];
   businessNotes?: string;
+  directories?: string[];
   docs?: ProjectDocRecord[];
   activeDocId?: string;
   linkedResumeIds?: number[];
+}
+
+export type ProjectWorkspaceAction =
+  | { type: 'create_dir'; path: string }
+  | { type: 'create_doc'; path?: string; directory?: string; title?: string; content: string }
+  | { type: 'update_doc'; path?: string; directory?: string; title?: string; content: string }
+  | { type: 'append_doc'; path?: string; directory?: string; title?: string; content: string }
+  | { type: 'move_doc'; fromPath: string; toPath?: string; toDirectory?: string; toTitle?: string }
+  | { type: 'rename_dir'; fromPath: string; toPath: string };
+
+export interface ProjectChangeItem {
+  kind: 'create_dir' | 'create_doc' | 'update_doc' | 'append_doc' | 'move_doc' | 'rename_dir';
+  label: string;
+  path: string;
+  docId?: string;
+}
+
+export interface ProjectChangeBatch {
+  id: string;
+  createdAt: string;
+  reverted?: boolean;
+  items: ProjectChangeItem[];
+  beforeDocs: ProjectDocRecord[];
+  beforeDirectories: string[];
+  beforeActiveDocId: string;
 }
 
 export interface StorageLike {
@@ -81,6 +109,74 @@ function makeDocId(): string {
 
 function makeSnapshotId(): string {
   return `snap_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+}
+
+function makeBatchId(): string {
+  return `batch_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+}
+
+export function normalizeDirectoryPath(raw: string): string {
+  return String(raw || '')
+    .replace(/\\/g, '/')
+    .split('/')
+    .map((s) => s.trim())
+    .filter((s) => s && s !== '.' && s !== '..')
+    .join('/');
+}
+
+export function expandDirectoryAncestors(dirPath: string): string[] {
+  const norm = normalizeDirectoryPath(dirPath);
+  if (!norm) return [];
+  const segs = norm.split('/');
+  const out: string[] = [];
+  for (let i = 0; i < segs.length; i++) {
+    out.push(segs.slice(0, i + 1).join('/'));
+  }
+  return out;
+}
+
+function normalizeDirectories(rawDirs: unknown, docs: ProjectDocRecord[]): string[] {
+  const set = new Set<string>();
+  if (Array.isArray(rawDirs)) {
+    for (const item of rawDirs) {
+      for (const anc of expandDirectoryAncestors(String(item || ''))) {
+        set.add(anc);
+      }
+    }
+  }
+  for (const doc of docs) {
+    for (const anc of expandDirectoryAncestors(doc.group || '')) {
+      set.add(anc);
+    }
+  }
+  return Array.from(set);
+}
+
+export function splitDocPath(
+  pathOrTitle: string,
+  explicitDir?: string,
+  explicitTitle?: string,
+): { directory: string; title: string } {
+  if (explicitTitle && explicitTitle.trim()) {
+    return {
+      directory: normalizeDirectoryPath(explicitDir || ''),
+      title: explicitTitle.trim().replace(/\.md$/i, ''),
+    };
+  }
+  const cleaned = String(pathOrTitle || '').replace(/\\/g, '/').trim();
+  if (!cleaned) {
+    return { directory: normalizeDirectoryPath(explicitDir || ''), title: '未命名文档' };
+  }
+  const parts = cleaned.split('/').map((s) => s.trim()).filter(Boolean);
+  const rawTitle = (parts.pop() || '未命名文档').replace(/\.md$/i, '').trim() || '未命名文档';
+  const dirFromPath = normalizeDirectoryPath(parts.join('/'));
+  const dir = dirFromPath || normalizeDirectoryPath(explicitDir || '');
+  return { directory: dir, title: rawTitle };
+}
+
+export function formatDocFullPath(doc: Pick<ProjectDocRecord, 'group' | 'title'>): string {
+  const dir = normalizeDirectoryPath(doc.group || '');
+  return dir ? `${dir}/${doc.title}` : doc.title;
 }
 
 function normalizeHighlights(list?: string[]): string[] {
@@ -141,7 +237,7 @@ function normalizeDocs(
       const obj = item as Record<string, unknown>;
       const id = typeof obj.id === 'string' && obj.id.trim() ? obj.id.trim() : makeDocId();
       const title = typeof obj.title === 'string' && obj.title.trim() ? obj.title.trim() : '未命名文档';
-      const group = typeof obj.group === 'string' ? obj.group.trim() : '';
+      const group = typeof obj.group === 'string' ? normalizeDirectoryPath(obj.group) : '';
       const content = typeof obj.content === 'string' ? obj.content : '';
       const updatedAt = typeof obj.updatedAt === 'string' && obj.updatedAt ? obj.updatedAt : fallbackTs;
       const snapshots = normalizeSnapshots(obj.snapshots);
@@ -194,6 +290,7 @@ export function loadProjects(storage?: StorageLike): ProjectRecord[] {
         const updatedAt = typeof p.updatedAt === 'string' ? p.updatedAt : nowIso();
         const legacyNotes = String(p.businessNotes || '');
         const docs = normalizeDocs(p.docs, legacyNotes, updatedAt);
+        const directories = normalizeDirectories(p.directories, docs);
         const activeDocId = resolveActiveDocId(docs, p.activeDocId);
         return {
           id: String(p.id),
@@ -205,6 +302,7 @@ export function loadProjects(storage?: StorageLike): ProjectRecord[] {
           description: String(p.description || ''),
           highlights: normalizeHighlights(p.highlights),
           businessNotes: syncBusinessNotesFromDocs(docs),
+          directories,
           docs,
           activeDocId,
           linkedResumeIds: normalizeLinkedIds(p.linkedResumeIds),
@@ -234,6 +332,7 @@ export function createProject(input: ProjectInput, storage?: StorageLike): Proje
   const ts = nowIso();
   const initialNotes = (input.businessNotes || '').trim();
   const docs = normalizeDocs(input.docs, initialNotes, ts);
+  const directories = normalizeDirectories(input.directories, docs);
   const activeDocId = resolveActiveDocId(docs, input.activeDocId);
   const record: ProjectRecord = {
     id: makeProjectId(),
@@ -245,6 +344,7 @@ export function createProject(input: ProjectInput, storage?: StorageLike): Proje
     description: (input.description || '').trim(),
     highlights: normalizeHighlights(input.highlights),
     businessNotes: syncBusinessNotesFromDocs(docs),
+    directories,
     docs,
     activeDocId,
     linkedResumeIds: normalizeLinkedIds(input.linkedResumeIds),
@@ -279,6 +379,10 @@ export function updateProject(
       nextDocs,
       patch.activeDocId !== undefined ? patch.activeDocId : p.activeDocId,
     );
+    const nextDirectories = normalizeDirectories(
+      patch.directories !== undefined ? patch.directories : p.directories,
+      nextDocs,
+    );
     updated = {
       ...p,
       ...(patch.name !== undefined ? { name: patch.name.trim() || p.name } : {}),
@@ -288,6 +392,7 @@ export function updateProject(
       ...(patch.projectDir !== undefined ? { projectDir: patch.projectDir.trim() } : {}),
       ...(patch.description !== undefined ? { description: patch.description.trim() } : {}),
       ...(patch.highlights !== undefined ? { highlights: normalizeHighlights(patch.highlights) } : {}),
+      directories: nextDirectories,
       docs: nextDocs,
       activeDocId: nextActiveDocId,
       businessNotes: syncBusinessNotesFromDocs(nextDocs),
@@ -461,26 +566,304 @@ export function renameProjectDocGroup(
   newGroup: string,
   storage?: StorageLike,
 ): ProjectRecord | null {
-  const existing = loadProjects(storage).find((p) => p.id === projectId);
-  if (!existing) return null;
-  const from = (oldGroup || '').trim();
-  const to = (newGroup || '').trim();
-  if (!from || from === to) return existing;
-  const ts = nowIso();
-  const nextDocs = existing.docs.map((d) =>
-    d.group === from ? { ...d, group: to, updatedAt: ts } : d,
-  );
-  return updateProject(projectId, { docs: nextDocs }, storage);
+  return renameProjectDirectory(projectId, oldGroup, newGroup, storage);
 }
 
-export function listProjectDocGroups(project: Pick<ProjectRecord, 'docs'>): string[] {
+export function createProjectDirectory(
+  projectId: string,
+  dirPath: string,
+  storage?: StorageLike,
+): ProjectRecord | null {
+  const existing = loadProjects(storage).find((p) => p.id === projectId);
+  if (!existing) return null;
+  const norm = normalizeDirectoryPath(dirPath);
+  if (!norm) return existing;
+  const nextDirs = normalizeDirectories([...(existing.directories || []), norm], existing.docs);
+  return updateProject(projectId, { directories: nextDirs }, storage);
+}
+
+export function renameProjectDirectory(
+  projectId: string,
+  oldPath: string,
+  newPath: string,
+  storage?: StorageLike,
+): ProjectRecord | null {
+  const existing = loadProjects(storage).find((p) => p.id === projectId);
+  if (!existing) return null;
+  const from = normalizeDirectoryPath(oldPath);
+  const to = normalizeDirectoryPath(newPath);
+  if (!from || from === to) return existing;
+  const ts = nowIso();
+
+  const rewritePath = (p: string): string => {
+    const norm = normalizeDirectoryPath(p);
+    if (norm === from) return to;
+    if (norm.startsWith(`${from}/`)) {
+      const suffix = norm.slice(from.length + 1);
+      return to ? `${to}/${suffix}` : suffix;
+    }
+    return norm;
+  };
+
+  const nextDocs = existing.docs.map((d) => {
+    const rewritten = rewritePath(d.group);
+    return rewritten !== d.group ? { ...d, group: rewritten, updatedAt: ts } : d;
+  });
+
+  const nextRawDirs = (existing.directories || []).map(rewritePath).filter(Boolean);
+  if (to) nextRawDirs.push(to);
+  const nextDirs = normalizeDirectories(nextRawDirs, nextDocs);
+
+  return updateProject(projectId, { docs: nextDocs, directories: nextDirs }, storage);
+}
+
+export function deleteProjectDirectory(
+  projectId: string,
+  dirPath: string,
+  storage?: StorageLike,
+): ProjectRecord | null {
+  const existing = loadProjects(storage).find((p) => p.id === projectId);
+  if (!existing) return null;
+  const target = normalizeDirectoryPath(dirPath);
+  if (!target) return existing;
+  const parentDir = target.includes('/') ? target.slice(0, target.lastIndexOf('/')) : '';
+  const ts = nowIso();
+
+  // 删除目录时将其下文档安全移至父目录，避免意外丢失内容
+  const nextDocs = existing.docs.map((d) => {
+    const g = normalizeDirectoryPath(d.group);
+    if (g === target || g.startsWith(`${target}/`)) {
+      return { ...d, group: parentDir, updatedAt: ts };
+    }
+    return d;
+  });
+
+  const nextRawDirs = (existing.directories || []).filter(
+    (d) => d !== target && !d.startsWith(`${target}/`),
+  );
+  const nextDirs = normalizeDirectories(nextRawDirs, nextDocs);
+  return updateProject(projectId, { docs: nextDocs, directories: nextDirs }, storage);
+}
+
+export function applyProjectAiActions(
+  projectId: string,
+  actions: ProjectWorkspaceAction[],
+  storage?: StorageLike,
+): { project: ProjectRecord; batch: ProjectChangeBatch } | null {
+  const existing = loadProjects(storage).find((p) => p.id === projectId);
+  if (!existing || !actions.length) return null;
+
+  const ts = nowIso();
+  const beforeDocs: ProjectDocRecord[] = existing.docs.map((d) => ({
+    ...d,
+    snapshots: d.snapshots ? d.snapshots.map((s) => ({ ...s })) : [],
+  }));
+  const beforeDirectories = [...(existing.directories || [])];
+  const beforeActiveDocId = existing.activeDocId;
+
+  let docs: ProjectDocRecord[] = existing.docs.map((d) => ({
+    ...d,
+    snapshots: d.snapshots ? d.snapshots.map((s) => ({ ...s })) : [],
+  }));
+  let dirSet = new Set<string>(normalizeDirectories(existing.directories, docs));
+  let nextActiveDocId = existing.activeDocId;
+  const items: ProjectChangeItem[] = [];
+
+  const ensureDir = (rawDir: string) => {
+    for (const anc of expandDirectoryAncestors(rawDir)) {
+      dirSet.add(anc);
+    }
+  };
+
+  const findDocByPath = (dir: string, title: string): number => {
+    const normDir = normalizeDirectoryPath(dir);
+    const normTitle = title.trim().toLowerCase();
+    return docs.findIndex(
+      (d) => normalizeDirectoryPath(d.group) === normDir && d.title.trim().toLowerCase() === normTitle,
+    );
+  };
+
+  for (const act of actions) {
+    if (act.type === 'create_dir') {
+      const norm = normalizeDirectoryPath(act.path);
+      if (!norm) continue;
+      const existed = dirSet.has(norm);
+      ensureDir(norm);
+      if (!existed) {
+        items.push({ kind: 'create_dir', label: `创建目录「${norm}」`, path: norm });
+      }
+      continue;
+    }
+
+    if (act.type === 'create_doc' || act.type === 'update_doc') {
+      const { directory, title } = splitDocPath(act.path || '', act.directory, act.title);
+      if (directory) ensureDir(directory);
+      const idx = findDocByPath(directory, title);
+      const fullPath = directory ? `${directory}/${title}` : title;
+      if (idx >= 0) {
+        const cur = docs[idx];
+        const nextSnaps = cur.content.trim()
+          ? pushSnapshot(cur.snapshots, cur.content, 'AI 自动更新前备份', ts)
+          : cur.snapshots || [];
+        docs[idx] = {
+          ...cur,
+          content: String(act.content || ''),
+          updatedAt: ts,
+          snapshots: nextSnaps,
+        };
+        nextActiveDocId = cur.id;
+        items.push({ kind: 'update_doc', label: `更新文档「${fullPath}」`, path: fullPath, docId: cur.id });
+      } else {
+        const newDoc: ProjectDocRecord = {
+          id: makeDocId(),
+          title,
+          group: directory,
+          content: String(act.content || ''),
+          updatedAt: ts,
+          snapshots: [],
+        };
+        docs.push(newDoc);
+        nextActiveDocId = newDoc.id;
+        items.push({ kind: 'create_doc', label: `创建文档「${fullPath}」`, path: fullPath, docId: newDoc.id });
+      }
+      continue;
+    }
+
+    if (act.type === 'append_doc') {
+      const { directory, title } = splitDocPath(act.path || '', act.directory, act.title);
+      if (directory) ensureDir(directory);
+      const idx = findDocByPath(directory, title);
+      const fullPath = directory ? `${directory}/${title}` : title;
+      const chunk = String(act.content || '').trim();
+      if (!chunk) continue;
+      if (idx >= 0) {
+        const cur = docs[idx];
+        const nextSnaps = cur.content.trim()
+          ? pushSnapshot(cur.snapshots, cur.content, 'AI 追加前备份', ts)
+          : cur.snapshots || [];
+        const merged = cur.content.trim() ? `${cur.content.trim()}\n\n${chunk}` : chunk;
+        docs[idx] = { ...cur, content: merged, updatedAt: ts, snapshots: nextSnaps };
+        nextActiveDocId = cur.id;
+        items.push({ kind: 'append_doc', label: `追加文档「${fullPath}」`, path: fullPath, docId: cur.id });
+      } else {
+        const newDoc: ProjectDocRecord = {
+          id: makeDocId(),
+          title,
+          group: directory,
+          content: chunk,
+          updatedAt: ts,
+          snapshots: [],
+        };
+        docs.push(newDoc);
+        nextActiveDocId = newDoc.id;
+        items.push({ kind: 'create_doc', label: `创建文档「${fullPath}」`, path: fullPath, docId: newDoc.id });
+      }
+      continue;
+    }
+
+    if (act.type === 'move_doc') {
+      const from = splitDocPath(act.fromPath);
+      const idx = findDocByPath(from.directory, from.title);
+      if (idx < 0) continue;
+      const to = act.toPath
+        ? splitDocPath(act.toPath)
+        : {
+            directory: act.toDirectory !== undefined ? normalizeDirectoryPath(act.toDirectory) : from.directory,
+            title: act.toTitle?.trim() || from.title,
+          };
+      if (to.directory) ensureDir(to.directory);
+      docs[idx] = { ...docs[idx], group: to.directory, title: to.title, updatedAt: ts };
+      const fullPath = to.directory ? `${to.directory}/${to.title}` : to.title;
+      nextActiveDocId = docs[idx].id;
+      items.push({ kind: 'move_doc', label: `移动文档 →「${fullPath}」`, path: fullPath, docId: docs[idx].id });
+      continue;
+    }
+
+    if (act.type === 'rename_dir') {
+      const from = normalizeDirectoryPath(act.fromPath);
+      const to = normalizeDirectoryPath(act.toPath);
+      if (!from || from === to) continue;
+      const rewrite = (p: string): string => {
+        const n = normalizeDirectoryPath(p);
+        if (n === from) return to;
+        if (n.startsWith(`${from}/`)) {
+          const rest = n.slice(from.length + 1);
+          return to ? `${to}/${rest}` : rest;
+        }
+        return n;
+      };
+      docs = docs.map((d) => {
+        const nextG = rewrite(d.group);
+        return nextG !== d.group ? { ...d, group: nextG, updatedAt: ts } : d;
+      });
+      const nextDirs = new Set<string>();
+      for (const d of dirSet) {
+        const rw = rewrite(d);
+        if (rw) for (const anc of expandDirectoryAncestors(rw)) nextDirs.add(anc);
+      }
+      if (to) for (const anc of expandDirectoryAncestors(to)) nextDirs.add(anc);
+      dirSet = nextDirs;
+      items.push({ kind: 'rename_dir', label: `重命名目录「${from}」→「${to || '根目录'}」`, path: to });
+    }
+  }
+
+  if (!items.length) return null;
+
+  const directories = normalizeDirectories(Array.from(dirSet), docs);
+  const updated = updateProject(
+    projectId,
+    { docs, directories, activeDocId: nextActiveDocId },
+    storage,
+  );
+  if (!updated) return null;
+
+  const batch: ProjectChangeBatch = {
+    id: makeBatchId(),
+    createdAt: ts,
+    reverted: false,
+    items,
+    beforeDocs,
+    beforeDirectories,
+    beforeActiveDocId,
+  };
+  return { project: updated, batch };
+}
+
+export function revertProjectChangeBatch(
+  projectId: string,
+  batch: ProjectChangeBatch,
+  storage?: StorageLike,
+): ProjectRecord | null {
+  const existing = loadProjects(storage).find((p) => p.id === projectId);
+  if (!existing) return null;
+  return updateProject(
+    projectId,
+    {
+      docs: batch.beforeDocs,
+      directories: batch.beforeDirectories,
+      activeDocId: batch.beforeActiveDocId,
+    },
+    storage,
+  );
+}
+
+export function listProjectDocGroups(project: Pick<ProjectRecord, 'docs' | 'directories'>): string[] {
   const seen = new Set<string>();
   const groups: string[] = [];
   for (const doc of project.docs || []) {
-    const g = (doc.group || '').trim();
-    if (g && !seen.has(g)) {
-      seen.add(g);
-      groups.push(g);
+    for (const anc of expandDirectoryAncestors(doc.group || '')) {
+      if (!seen.has(anc)) {
+        seen.add(anc);
+        groups.push(anc);
+      }
+    }
+  }
+  for (const dir of project.directories || []) {
+    for (const anc of expandDirectoryAncestors(dir)) {
+      if (!seen.has(anc)) {
+        seen.add(anc);
+        groups.push(anc);
+      }
     }
   }
   return groups;

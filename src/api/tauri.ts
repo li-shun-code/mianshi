@@ -1,6 +1,73 @@
-import { invoke } from '@tauri-apps/api/core';
-import { listen, type UnlistenFn } from '@tauri-apps/api/event';
+import { invoke as tauriInvoke } from '@tauri-apps/api/core';
+import { listen as tauriListen, type UnlistenFn } from '@tauri-apps/api/event';
 import { open, save } from '@tauri-apps/plugin-dialog';
+
+export function isTauriRuntime(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    Boolean((window as unknown as Record<string, unknown>).__TAURI_INTERNALS__)
+  );
+}
+
+let sharedSse: EventSource | null = null;
+function getSharedEventSource(): EventSource | null {
+  if (typeof window === 'undefined' || typeof EventSource === 'undefined') return null;
+  if (!sharedSse || sharedSse.readyState === EventSource.CLOSED) {
+    sharedSse = new EventSource('/api/events');
+  }
+  return sharedSse;
+}
+
+async function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+  if (isTauriRuntime()) {
+    return tauriInvoke<T>(cmd, args);
+  }
+  const resp = await fetch(`/api/invoke/${encodeURIComponent(cmd)}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(args ?? {}),
+  });
+  const payload = (await resp.json()) as { ok?: boolean; data?: T; error?: string };
+  if (!resp.ok || payload.ok === false) {
+    throw new Error(payload.error || `HTTP ${resp.status}`);
+  }
+  return payload.data as T;
+}
+
+async function listen<T>(
+  event: string,
+  cb: (ev: { payload: T }) => void,
+): Promise<UnlistenFn> {
+  if (isTauriRuntime()) {
+    return tauriListen<T>(event, cb);
+  }
+  const es = getSharedEventSource();
+  if (!es) {
+    return () => {};
+  }
+  const handler = (msg: Event) => {
+    try {
+      const raw = (msg as MessageEvent).data;
+      const parsed = typeof raw === 'string' ? (JSON.parse(raw) as T) : (raw as T);
+      cb({ payload: parsed });
+    } catch {
+      // ignore malformed SSE frame
+    }
+  };
+  es.addEventListener(event, handler);
+  return () => {
+    es.removeEventListener(event, handler);
+  };
+}
+
+export interface WebServerStatus {
+  running: boolean;
+  host: string;
+  port: number;
+  allowLan: boolean;
+  localUrl: string;
+  lanUrl: string | null;
+}
 
 export interface LocalCliStatus {
   id: string;
@@ -457,6 +524,49 @@ export const tauriApi = {
   onResumeChatActivity: (cb: (payload: { delta: string }) => void): Promise<UnlistenFn> =>
     listen<{ delta: string }>('resume-chat-activity', (ev) => cb(ev.payload)),
 
+  projectChatWorkspace: (params: {
+    projectId: string;
+    projectName: string;
+    projectRole: string;
+    directoryTree: string;
+    activeDocPath: string;
+    activeDocContent: string;
+    docsSnapshot: Array<{ path: string; content: string }>;
+    contextSummary?: string | null;
+    history: SimpleChatTurn[];
+    userMessage: string;
+    projectPaths?: string[] | null;
+    attachments?: ChatAttachmentInput[] | null;
+  }) =>
+    invoke<string>('project_chat_workspace', {
+      projectId: params.projectId,
+      projectName: params.projectName,
+      projectRole: params.projectRole,
+      directoryTree: params.directoryTree,
+      activeDocPath: params.activeDocPath,
+      activeDocContent: params.activeDocContent,
+      docsSnapshot: params.docsSnapshot,
+      contextSummary: params.contextSummary ?? null,
+      history: params.history,
+      userMessage: params.userMessage,
+      projectPaths: params.projectPaths ?? null,
+      attachments: params.attachments ?? null,
+    }),
+  compactProjectChat: (params: {
+    projectName: string;
+    existingSummary?: string | null;
+    history: SimpleChatTurn[];
+  }) =>
+    invoke<string>('compact_project_chat', {
+      projectName: params.projectName,
+      existingSummary: params.existingSummary ?? null,
+      history: params.history,
+    }),
+  onProjectChatStream: (cb: (payload: { delta: string }) => void): Promise<UnlistenFn> =>
+    listen<{ delta: string }>('project-chat-stream', (ev) => cb(ev.payload)),
+  onProjectChatActivity: (cb: (payload: { delta: string }) => void): Promise<UnlistenFn> =>
+    listen<{ delta: string }>('project-chat-activity', (ev) => cb(ev.payload)),
+
   // Resume + Knowledge Base Quiz & Coaching
   generateQuizQuestions: (params: {
     resumeText: string;
@@ -549,7 +659,43 @@ export const tauriApi = {
       proxyMode: proxyMode ?? 'auto',
       customProxy: customProxy ?? null,
     }),
-  openExternalUrl: (url: string) => invoke<void>('open_external_url', { url }),
+  openExternalUrl: async (url: string) => {
+    if (isTauriRuntime()) {
+      return invoke<void>('open_external_url', { url });
+    }
+    if (typeof window !== 'undefined') {
+      window.open(url, '_blank', 'noopener,noreferrer');
+    }
+  },
   onUpdateDownloadProgress: (cb: (payload: UpdateDownloadProgress) => void): Promise<UnlistenFn> =>
     listen<UpdateDownloadProgress>('update-download-progress', (ev) => cb(ev.payload)),
+
+  // Local Web Access Server & Cross-Origin Workspace KV Sync
+  isTauriRuntime,
+  startWebServer: (port?: number, allowLan?: boolean) =>
+    invoke<WebServerStatus>('start_web_server', {
+      port: port ?? 19420,
+      allowLan: allowLan ?? false,
+    }),
+  stopWebServer: () => invoke<WebServerStatus>('stop_web_server'),
+  getWebServerStatus: () => invoke<WebServerStatus>('get_web_server_status'),
+  syncWebKvGet: async (): Promise<Record<string, string>> => {
+    if (isTauriRuntime()) {
+      return invoke<Record<string, string>>('sync_web_kv_get');
+    }
+    const resp = await fetch('/api/kv');
+    if (!resp.ok) return {};
+    return (await resp.json()) as Record<string, string>;
+  },
+  syncWebKvSet: async (entries: Record<string, string>): Promise<void> => {
+    if (isTauriRuntime()) {
+      await invoke<void>('sync_web_kv_set', { entries });
+      return;
+    }
+    await fetch('/api/kv', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(entries),
+    });
+  },
 };

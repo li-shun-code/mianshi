@@ -2,21 +2,29 @@
 import { computed, ref, watch } from 'vue';
 import { ElMessage } from 'element-plus';
 import {
+  CopyDocument,
   Cpu,
   Hide,
+  Link,
+  Monitor,
   Refresh,
   Setting,
   View,
 } from '@element-plus/icons-vue';
 import AiSettingsView from '../views/AiSettingsView.vue';
-import type { UpdateCheckResult } from '../api/tauri';
+import {
+  isTauriRuntime,
+  tauriApi,
+  type UpdateCheckResult,
+  type WebServerStatus,
+} from '../api/tauri';
 import {
   STEALTH_WORD_PAIRS,
   useStealthStore,
   type UpdateProxyMode,
 } from '../utils/stealthStore';
 
-export type SettingsTabKey = 'model' | 'stealth' | 'update';
+export type SettingsTabKey = 'model' | 'stealth' | 'web' | 'update';
 
 const props = withDefaults(
   defineProps<{
@@ -65,12 +73,118 @@ const {
 const localProxyMode = ref<UpdateProxyMode>(updateProxyMode.value);
 const localCustomProxy = ref<string>(updateCustomProxy.value);
 
+const WEB_ENABLED_KEY = 'devnote.web.enabled';
+const WEB_PORT_KEY = 'devnote.web.port';
+const WEB_LAN_KEY = 'devnote.web.allowLan';
+
+const inDesktop = isTauriRuntime();
+const webBusy = ref(false);
+const webStatus = ref<WebServerStatus>({
+  running: false,
+  host: '127.0.0.1',
+  port: Number(localStorage.getItem(WEB_PORT_KEY) || 19420) || 19420,
+  allowLan: localStorage.getItem(WEB_LAN_KEY) === '1',
+  localUrl: `http://127.0.0.1:${Number(localStorage.getItem(WEB_PORT_KEY) || 19420) || 19420}`,
+  lanUrl: null,
+});
+const webPort = ref<number>(webStatus.value.port);
+const webAllowLan = ref<boolean>(webStatus.value.allowLan);
+
+async function refreshWebStatus() {
+  try {
+    const st = await tauriApi.getWebServerStatus();
+    webStatus.value = st;
+    if (st.running) {
+      webPort.value = st.port;
+      webAllowLan.value = st.allowLan;
+    }
+  } catch {
+    // ignore
+  }
+}
+
+function collectWorkspaceKv(): Record<string, string> {
+  const out: Record<string, string> = {};
+  try {
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (k && (k.startsWith('mianshi.') || k.startsWith('devnote.'))) {
+        const v = localStorage.getItem(k);
+        if (v !== null) out[k] = v;
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return out;
+}
+
+async function toggleWebAccess(val: boolean | string | number) {
+  const enable = Boolean(val);
+  if (!inDesktop) return;
+  webBusy.value = true;
+  try {
+    if (enable) {
+      const port = Math.max(1024, Math.min(65535, Math.round(Number(webPort.value) || 19420)));
+      webPort.value = port;
+      await tauriApi.syncWebKvSet(collectWorkspaceKv());
+      const st = await tauriApi.startWebServer(port, webAllowLan.value);
+      webStatus.value = st;
+      localStorage.setItem(WEB_ENABLED_KEY, '1');
+      localStorage.setItem(WEB_PORT_KEY, String(port));
+      localStorage.setItem(WEB_LAN_KEY, webAllowLan.value ? '1' : '0');
+      ElMessage.success(`Web 访问已开启：${st.localUrl}`);
+    } else {
+      const st = await tauriApi.stopWebServer();
+      webStatus.value = st;
+      localStorage.setItem(WEB_ENABLED_KEY, '0');
+      ElMessage.info('已关闭本地 Web 访问服务');
+    }
+  } catch (e: unknown) {
+    ElMessage.error(String(e));
+  } finally {
+    webBusy.value = false;
+  }
+}
+
+async function applyWebConfigAndRestart() {
+  if (!inDesktop) return;
+  localStorage.setItem(WEB_PORT_KEY, String(webPort.value));
+  localStorage.setItem(WEB_LAN_KEY, webAllowLan.value ? '1' : '0');
+  if (webStatus.value.running) {
+    await toggleWebAccess(true);
+  } else {
+    ElMessage.success('Web 访问配置已保存，开启开关后生效');
+  }
+}
+
+async function copyWebUrl(url: string) {
+  try {
+    await navigator.clipboard.writeText(url);
+    ElMessage.success(`已复制地址：${url}`);
+  } catch {
+    ElMessage.warning('复制失败，请手动选中复制');
+  }
+}
+
+async function openWebInBrowser(url: string) {
+  try {
+    if (inDesktop) {
+      await tauriApi.syncWebKvSet(collectWorkspaceKv());
+    }
+    await tauriApi.openExternalUrl(url);
+  } catch (e: unknown) {
+    ElMessage.error(String(e));
+  }
+}
+
 watch(
   () => props.modelValue,
   (open) => {
     if (open) {
       localProxyMode.value = updateProxyMode.value;
       localCustomProxy.value = updateCustomProxy.value;
+      void refreshWebStatus();
     }
   },
 );
@@ -94,6 +208,7 @@ function saveProxySettings() {
 const navTabs: Array<{ key: SettingsTabKey; label: string; desc: string }> = [
   { key: 'model', label: '大模型设置', desc: 'API / 本地 CLI 引擎' },
   { key: 'stealth', label: '隐身模式', desc: '职场文案伪装与快捷键' },
+  { key: 'web', label: 'Web 访问', desc: '浏览器打开，效果一致' },
   { key: 'update', label: '版本与更新', desc: '在线更新与 TUN 网络兼容' },
 ];
 </script>
@@ -137,6 +252,7 @@ const navTabs: Array<{ key: SettingsTabKey; label: string; desc: string }> = [
           <el-icon :size="16" class="mt-0.5 shrink-0">
             <Cpu v-if="tab.key === 'model'" />
             <Hide v-else-if="tab.key === 'stealth'" />
+            <Monitor v-else-if="tab.key === 'web'" />
             <Refresh v-else />
           </el-icon>
           <div class="min-w-0">
@@ -205,7 +321,104 @@ const navTabs: Array<{ key: SettingsTabKey; label: string; desc: string }> = [
           </div>
         </div>
 
-        <!-- Tab 3: 版本与在线更新 -->
+        <!-- Tab 3: Web 访问 -->
+        <div v-else-if="activeTab === 'web'" class="space-y-4">
+          <div class="rounded-2xl border border-slate-200/80 bg-slate-50/60 p-5 flex items-center justify-between gap-4">
+            <div class="space-y-1">
+              <div class="flex items-center gap-2">
+                <el-icon :size="18" class="text-blue-600"><Monitor /></el-icon>
+                <span class="text-sm font-bold text-slate-900">开启本地 Web 访问服务</span>
+                <el-tag
+                  size="small"
+                  :type="webStatus.running ? 'success' : 'info'"
+                  effect="light"
+                  round
+                >
+                  {{ webStatus.running ? '运行中' : '已停止' }}
+                </el-tag>
+              </div>
+              <p class="text-xs text-slate-500 leading-relaxed">
+                开启后，桌面端会在本地启动轻量 HTTP + SSE 服务，你可以直接在 Chrome / Edge / Safari 浏览器中打开使用，界面与数据与桌面端完全一致（支持 AI 实时流式输出与文档同步）。
+              </p>
+            </div>
+            <el-switch
+              :model-value="webStatus.running"
+              :loading="webBusy"
+              :disabled="!inDesktop"
+              size="large"
+              @change="toggleWebAccess"
+            />
+          </div>
+
+          <div
+            v-if="!inDesktop"
+            class="rounded-xl border border-blue-200 bg-blue-50/60 px-4 py-3 text-xs text-blue-800"
+          >
+            当前正通过浏览器访问本地桌面服务，启停与端口修改请在桌面端「设置 → Web 访问」中操作。
+          </div>
+
+          <div v-if="webStatus.running" class="rounded-2xl border border-emerald-200/80 bg-emerald-50/40 p-4 space-y-3">
+            <div class="text-xs font-bold text-emerald-800">访问地址（点击直接打开）</div>
+            <div class="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-white border border-emerald-200/70 px-3.5 py-2.5">
+              <div class="flex items-center gap-2 min-w-0">
+                <el-icon class="text-emerald-600 shrink-0"><Link /></el-icon>
+                <span class="font-mono text-xs font-semibold text-slate-800 truncate">{{ webStatus.localUrl }}</span>
+              </div>
+              <div class="flex items-center gap-1.5 shrink-0">
+                <el-button size="small" plain :icon="CopyDocument" @click="copyWebUrl(webStatus.localUrl)">
+                  复制
+                </el-button>
+                <el-button size="small" type="primary" @click="openWebInBrowser(webStatus.localUrl)">
+                  在浏览器打开
+                </el-button>
+              </div>
+            </div>
+            <div
+              v-if="webStatus.lanUrl"
+              class="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-white border border-slate-200 px-3.5 py-2.5"
+            >
+              <div class="flex items-center gap-2 min-w-0">
+                <span class="text-[11px] text-slate-500 shrink-0">局域网：</span>
+                <span class="font-mono text-xs text-slate-700 truncate">{{ webStatus.lanUrl }}</span>
+              </div>
+              <el-button size="small" plain :icon="CopyDocument" @click="copyWebUrl(webStatus.lanUrl)">
+                复制局域网地址
+              </el-button>
+            </div>
+          </div>
+
+          <div class="rounded-2xl border border-slate-200/80 bg-white p-5 space-y-4">
+            <div class="text-sm font-bold text-slate-900">服务监听配置</div>
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-4 items-center">
+              <div class="space-y-1">
+                <div class="text-xs font-medium text-slate-700">监听端口</div>
+                <el-input-number
+                  v-model="webPort"
+                  :min="1024"
+                  :max="65535"
+                  :disabled="!inDesktop || webBusy"
+                  size="small"
+                />
+              </div>
+              <div class="space-y-1">
+                <div class="text-xs font-medium text-slate-700">允许局域网设备访问 (0.0.0.0)</div>
+                <div class="flex items-center gap-2">
+                  <el-switch v-model="webAllowLan" :disabled="!inDesktop || webBusy" />
+                  <span class="text-[11px] text-slate-400">
+                    {{ webAllowLan ? '同 Wi-Fi 下手机/其他电脑可访问' : '仅本机 127.0.0.1 可访问（更安全）' }}
+                  </span>
+                </div>
+              </div>
+            </div>
+            <div v-if="inDesktop" class="flex justify-end">
+              <el-button size="small" type="primary" plain :loading="webBusy" @click="applyWebConfigAndRestart">
+                保存并应用端口配置
+              </el-button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Tab 4: 版本与在线更新 -->
         <div v-else class="space-y-4">
           <div class="rounded-2xl border border-slate-200/80 bg-slate-50/60 p-5 flex flex-wrap items-center justify-between gap-4">
             <div>

@@ -5,6 +5,7 @@ mod db;
 mod project_scanner;
 mod rag;
 mod updater;
+mod web_server;
 
 use commands::{ActiveStreamsState, CryptoState};
 use crypto::CryptoService;
@@ -31,6 +32,7 @@ pub fn run() {
             app.manage(ActiveStreamsState::default());
             app.manage(DbPathState(data_dir.join("zhimian.db")));
             app.manage(DbState(Mutex::new(conn)));
+            app.manage(web_server::WebServerState::new(&data_dir));
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -79,12 +81,19 @@ pub fn run() {
             commands::check_github_update,
             commands::download_and_install_update,
             commands::open_external_url,
+            commands::start_web_server,
+            commands::stop_web_server,
+            commands::get_web_server_status,
+            commands::sync_web_kv_get,
+            commands::sync_web_kv_set,
             commands::scan_local_project,
             commands::ai_scan_project_directory,
             commands::ai_scan_project_item,
             commands::extract_resume_attachment_text,
             commands::analyze_project_architecture,
             commands::resume_chat_refine,
+            commands::project_chat_workspace,
+            commands::compact_project_chat,
             commands::generate_quiz_questions,
             commands::evaluate_quiz_answer,
             commands::explain_quiz_followup,

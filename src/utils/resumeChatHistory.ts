@@ -1,3 +1,5 @@
+import type { ProjectChangeBatch } from './projectStore';
+
 export interface ChatMessageRecord {
   role: 'user' | 'assistant';
   content: string;
@@ -8,6 +10,7 @@ export interface ChatMessageRecord {
   applied?: boolean;
   autoApplied?: boolean;
   cancelled?: boolean;
+  changeBatch?: ProjectChangeBatch;
 }
 
 export interface ChatSessionRecord {
@@ -16,6 +19,8 @@ export interface ChatSessionRecord {
   createdAt: string;
   updatedAt: string;
   messages: ChatMessageRecord[];
+  contextSummary?: string;
+  compactedCount?: number;
 }
 
 export interface ChatHistoryState {
@@ -62,6 +67,7 @@ function cloneMessage(m: ChatMessageRecord): ChatMessageRecord {
     ...(m.applied !== undefined ? { applied: Boolean(m.applied) } : {}),
     ...(m.autoApplied !== undefined ? { autoApplied: Boolean(m.autoApplied) } : {}),
     ...(m.cancelled !== undefined ? { cancelled: Boolean(m.cancelled) } : {}),
+    ...(m.changeBatch ? { changeBatch: m.changeBatch } : {}),
   };
 }
 
@@ -125,6 +131,8 @@ export function loadChatSessions(
               createdAt: typeof s.createdAt === 'string' ? s.createdAt : nowIso(),
               updatedAt: typeof s.updatedAt === 'string' ? s.updatedAt : nowIso(),
               messages: s.messages.length ? s.messages.map(cloneMessage) : [cloneMessage(greeting)],
+              ...(typeof s.contextSummary === 'string' && s.contextSummary ? { contextSummary: s.contextSummary } : {}),
+              ...(typeof s.compactedCount === 'number' && s.compactedCount > 0 ? { compactedCount: s.compactedCount } : {}),
             }));
           if (sanitized.length > 0) {
             const sorted = sortSessionsDesc(sanitized);
@@ -160,6 +168,32 @@ export function createChatSession(
   const next: ChatHistoryState = {
     activeSessionId: fresh.id,
     sessions: [fresh, ...current.sessions],
+  };
+  saveChatSessions(namespaceKey, next, storage);
+  return next;
+}
+
+export function updateSessionCompaction(
+  namespaceKey: string,
+  sessionId: string,
+  contextSummary: string,
+  compactedCount: number,
+  greeting: ChatMessageRecord,
+  storage?: StorageLike,
+): ChatHistoryState {
+  const current = loadChatSessions(namespaceKey, greeting, storage);
+  const next: ChatHistoryState = {
+    activeSessionId: current.activeSessionId,
+    sessions: current.sessions.map((s) =>
+      s.id === sessionId
+        ? {
+            ...s,
+            contextSummary,
+            compactedCount: Math.max(0, compactedCount),
+            updatedAt: nowIso(),
+          }
+        : s,
+    ),
   };
   saveChatSessions(namespaceKey, next, storage);
   return next;
