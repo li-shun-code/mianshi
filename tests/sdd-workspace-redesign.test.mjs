@@ -26,21 +26,19 @@ function createMemoryStorage() {
   };
 }
 
-// AC-1: 侧边栏精简为 6 大工作台 + 2 项设置，新增双聚合工作台
-test('AC-1: App.vue consolidates sidebar into 6 primary workspaces + 2 settings and mounts InterviewHubView & QuestionHubView', () => {
+// AC-1: 侧边栏精简为工作台 + 本地资料库，大模型设置统一收口至左下角设置弹窗
+test('AC-1: App.vue consolidates sidebar workspaces, mounts SettingsModal, InterviewHubView & QuestionHubView', () => {
   const app = readFile('src/App.vue');
   assert.ok(fs.existsSync(path.join(SRC, 'views/InterviewHubView.vue')), 'InterviewHubView.vue must exist');
   assert.ok(fs.existsSync(path.join(SRC, 'views/QuestionHubView.vue')), 'QuestionHubView.vue must exist');
+  assert.ok(fs.existsSync(path.join(SRC, 'components/SettingsModal.vue')), 'SettingsModal.vue must exist');
   assert.match(app, /InterviewHubView/);
   assert.match(app, /QuestionHubView/);
+  assert.match(app, /SettingsModal/);
 
-  const primaryBlock = app.match(/const primaryNavItems[\s\S]*?\];/)?.[0] || '';
+  const primaryBlock = app.match(/const primaryNavItems[\s\S]*?\)\);/)?.[0] || '';
   const primaryKeys = [...primaryBlock.matchAll(/key:\s*'([^']+)'/g)].map((m) => m[1]);
-  assert.deepEqual(primaryKeys, ['today', 'projects', 'resume', 'hall', 'library', 'jobs']);
-
-  const configBlock = app.match(/const configNavItems[\s\S]*?\];/)?.[0] || '';
-  const configKeys = [...configBlock.matchAll(/key:\s*'([^']+)'/g)].map((m) => m[1]);
-  assert.deepEqual(configKeys, ['knowledge', 'ai-settings']);
+  assert.deepEqual(primaryKeys, ['today', 'projects', 'resume', 'hall', 'library', 'jobs', 'knowledge']);
 });
 
 // AC-2: 项目文档大阅读区（最多两栏）+ AI 覆盖/追加自动快照与一键撤回

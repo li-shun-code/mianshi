@@ -12,7 +12,7 @@
   "app": {
     "windows": [
       {
-        "title": "智面 AI · 智能面试官与简历工坊",
+        "title": "DevNote Studio",
         "width": 1360,
         "height": 860,
         "minWidth": 1024,

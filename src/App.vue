@@ -1,18 +1,17 @@
 <script setup lang="ts">
-import { markRaw, onBeforeUnmount, onMounted, ref, type Component } from 'vue';
+import { computed, markRaw, onBeforeUnmount, onMounted, ref, type Component } from 'vue';
 import { ElMessage } from 'element-plus';
 import {
-  ArrowDown,
-  Cpu,
   Document,
   Expand,
   Fold,
   FolderOpened,
+  Hide,
   House,
   Microphone,
   Notebook,
   Reading,
-  Refresh,
+  Setting,
   Suitcase,
 } from '@element-plus/icons-vue';
 import type { UnlistenFn } from '@tauri-apps/api/event';
@@ -22,7 +21,9 @@ import {
   type UpdateDownloadProgress,
 } from './api/tauri';
 import { useAiProviderStore } from './utils/aiProviderStore';
+import { useStealthStore } from './utils/stealthStore';
 import { now } from './utils/training';
+import SettingsModal, { type SettingsTabKey } from './components/SettingsModal.vue';
 import TodayView from './views/TodayView.vue';
 import ProjectsView from './views/ProjectsView.vue';
 import ResumeView from './views/ResumeView.vue';
@@ -31,9 +32,8 @@ import QuestionHubView, { type QuestionSubTab } from './views/QuestionHubView.vu
 import JobsView from './views/JobsView.vue';
 import InterviewView from './views/InterviewView.vue';
 import KnowledgeView from './views/KnowledgeView.vue';
-import AiSettingsView from './views/AiSettingsView.vue';
 
-type TabKey = 'today' | 'projects' | 'resume' | 'hall' | 'library' | 'jobs' | 'interview' | 'knowledge' | 'ai-settings';
+type TabKey = 'today' | 'projects' | 'resume' | 'hall' | 'library' | 'jobs' | 'interview' | 'knowledge';
 
 const SIDEBAR_COLLAPSED_KEY = 'mianshi.sidebar.collapsed';
 
@@ -46,7 +46,28 @@ function readInitialSidebarCollapsed(): boolean {
 }
 
 const sidebarCollapsed = ref(readInitialSidebarCollapsed());
-const configGroupOpen = ref(false);
+const settingsVisible = ref(false);
+const settingsInitialTab = ref<SettingsTabKey>('model');
+const {
+  stealthMode,
+  toggleStealthMode,
+  t,
+  updateProxyMode,
+  updateCustomProxy,
+} = useStealthStore();
+
+function openSettings(tab: SettingsTabKey = 'model') {
+  settingsInitialTab.value = tab;
+  settingsVisible.value = true;
+}
+
+function handleGoTab(tab: string) {
+  if (tab === 'ai-settings') {
+    openSettings('model');
+    return;
+  }
+  activeTab.value = tab as TabKey;
+}
 
 function toggleSidebar() {
   sidebarCollapsed.value = !sidebarCollapsed.value;
@@ -114,21 +135,16 @@ const updateInfo = ref<UpdateCheckResult | null>(null);
 const downloadProgress = ref<UpdateDownloadProgress>({ downloaded: 0, total: 0, percent: 0 });
 let unlistenProgress: UnlistenFn | null = null;
 
-// 精简后的 6 大核心工作台
-const primaryNavItems: Array<{ key: TabKey; label: string; icon: Component }> = [
-  { key: 'today', label: '今日总览', icon: markRaw(House) },
-  { key: 'projects', label: '项目管理', icon: markRaw(Notebook) },
-  { key: 'resume', label: '简历中心', icon: markRaw(Document) },
-  { key: 'hall', label: '模拟面试', icon: markRaw(Microphone) },
-  { key: 'library', label: '题库与刷题', icon: markRaw(Reading) },
-  { key: 'jobs', label: '求职管理', icon: markRaw(Suitcase) },
-];
-
-// 精简后的 2 项底层资源与引擎配置
-const configNavItems: Array<{ key: TabKey; label: string; icon: Component }> = [
+// 精简后的 6 大核心工作台 + 本地资料库（大模型设置已统一收口至左下角设置弹窗）
+const primaryNavItems = computed<Array<{ key: TabKey; label: string; icon: Component }>>(() => [
+  { key: 'today', label: t('今日总览', '今日工作台'), icon: markRaw(House) },
+  { key: 'projects', label: t('项目管理', '项目文档'), icon: markRaw(Notebook) },
+  { key: 'resume', label: t('简历中心', '个人档案'), icon: markRaw(Document) },
+  { key: 'hall', label: t('模拟面试', '技术复盘'), icon: markRaw(Microphone) },
+  { key: 'library', label: t('题库与刷题', '知识巩固'), icon: markRaw(Reading) },
+  { key: 'jobs', label: t('求职管理', '事项追踪'), icon: markRaw(Suitcase) },
   { key: 'knowledge', label: '本地资料库', icon: markRaw(FolderOpened) },
-  { key: 'ai-settings', label: 'AI 引擎配置', icon: markRaw(Cpu) },
-];
+]);
 
 async function refreshActiveProvider() {
   try {
@@ -159,7 +175,10 @@ async function checkForUpdates(silent = false) {
   if (checkingUpdate.value) return;
   checkingUpdate.value = true;
   try {
-    const res = await tauriApi.checkGithubUpdate();
+    const res = await tauriApi.checkGithubUpdate(
+      updateProxyMode.value,
+      updateCustomProxy.value.trim() || undefined,
+    );
     updateInfo.value = res;
     if (res.hasUpdate) {
       updateDialogVisible.value = true;
@@ -186,7 +205,9 @@ async function startDownloadUpdate() {
   try {
     const savedPath = await tauriApi.downloadAndInstallUpdate(
       updateInfo.value.downloadUrl,
-      updateInfo.value.assetName || `ZhimianAI-${updateInfo.value.latestVersion}`,
+      updateInfo.value.assetName || `DevNoteStudio-${updateInfo.value.latestVersion}`,
+      updateProxyMode.value,
+      updateCustomProxy.value.trim() || undefined,
     );
     ElMessage.success(`安装包已下载并启动安装：${savedPath}`);
     updateDialogVisible.value = false;
@@ -234,8 +255,20 @@ function launchFromResume(payload: { candidateName: string; resumeText: string }
   activeTab.value = 'hall';
 }
 
+function handleGlobalKeydown(e: KeyboardEvent) {
+  if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'h') {
+    e.preventDefault();
+    const enabled = toggleStealthMode();
+    ElMessage.info({
+      message: enabled ? '已开启隐身模式' : '已关闭隐身模式',
+      duration: 1600,
+    });
+  }
+}
+
 let clockTimer: number;
 onMounted(async () => {
+  window.addEventListener('keydown', handleGlobalKeydown);
   clockTimer = window.setInterval(() => (now.value = Date.now()), 30000);
   await refreshActiveProvider();
   try {
@@ -252,6 +285,7 @@ onMounted(async () => {
 });
 
 onBeforeUnmount(() => {
+  window.removeEventListener('keydown', handleGlobalKeydown);
   clearInterval(clockTimer);
   if (unlistenProgress) {
     unlistenProgress();
@@ -275,11 +309,11 @@ onBeforeUnmount(() => {
       >
         <div class="flex items-center gap-2.5 min-w-0">
           <div class="w-8 h-8 rounded-xl bg-gradient-to-br from-blue-600 to-sky-500 text-white flex items-center justify-center font-bold text-sm shadow-sm shadow-blue-600/25 shrink-0">
-            智
+            D
           </div>
           <div v-if="!sidebarCollapsed" class="min-w-0">
-            <div class="font-bold text-slate-900 text-[14px] leading-tight tracking-tight truncate">智面 AI</div>
-            <div class="text-[11px] text-slate-500 mt-0.5 truncate">个人面试与项目教练</div>
+            <div class="font-bold text-slate-900 text-[14px] leading-tight tracking-tight truncate">DevNote Studio</div>
+            <div class="text-[11px] text-slate-500 mt-0.5 truncate">Workspace &amp; Docs</div>
           </div>
         </div>
 
@@ -304,7 +338,7 @@ onBeforeUnmount(() => {
             v-if="!sidebarCollapsed"
             class="px-3 pb-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400"
           >
-            备战工作台
+            {{ t('备战工作台', '研发工作台') }}
           </div>
           <el-tooltip
             v-for="item in primaryNavItems"
@@ -337,7 +371,7 @@ onBeforeUnmount(() => {
 
           <el-tooltip
             v-if="activeSessionId"
-            :content="`面试间 #${activeSessionId}`"
+            :content="`${t('面试间', '复盘室')} #${activeSessionId}`"
             placement="right"
             :disabled="!sidebarCollapsed"
           >
@@ -354,7 +388,7 @@ onBeforeUnmount(() => {
             >
               <span class="flex items-center gap-2.5 min-w-0">
                 <el-icon :size="16" class="text-blue-600 shrink-0"><Microphone /></el-icon>
-                <span v-if="!sidebarCollapsed" class="truncate">面试间 #{{ activeSessionId }}</span>
+                <span v-if="!sidebarCollapsed" class="truncate">{{ t('面试间', '复盘室') }} #{{ activeSessionId }}</span>
               </span>
               <span
                 class="w-2 h-2 rounded-full bg-emerald-500 animate-pulse shrink-0"
@@ -363,77 +397,21 @@ onBeforeUnmount(() => {
             </button>
           </el-tooltip>
         </div>
-
-        <div class="space-y-0.5 pt-2 border-t border-slate-100">
-          <button
-            v-if="!sidebarCollapsed"
-            type="button"
-            class="w-full flex items-center justify-between px-3 py-1.5 text-[11px] font-semibold uppercase tracking-wider text-slate-400 hover:text-slate-600 transition cursor-pointer"
-            @click="configGroupOpen = !configGroupOpen"
-          >
-            <span>资料与引擎</span>
-            <el-icon
-              :size="12"
-              class="transition-transform duration-200"
-              :class="configGroupOpen || configNavItems.some(item => item.key === activeTab) ? 'rotate-180' : ''"
-            >
-              <ArrowDown />
-            </el-icon>
-          </button>
-          <div
-            v-show="sidebarCollapsed || configGroupOpen || configNavItems.some(item => item.key === activeTab)"
-            class="space-y-0.5"
-          >
-            <el-tooltip
-              v-for="item in configNavItems"
-              :key="item.key"
-              :content="item.label"
-              placement="right"
-              :disabled="!sidebarCollapsed"
-            >
-              <button
-                type="button"
-                @click="activeTab = item.key"
-                class="relative w-full flex items-center rounded-xl text-[13.5px] transition-all cursor-pointer"
-                :class="[
-                  sidebarCollapsed ? 'justify-center px-0 py-2.5' : 'gap-2.5 px-3 py-2.5',
-                  activeTab === item.key
-                    ? 'bg-blue-50 text-blue-700 font-semibold shadow-2xs'
-                    : 'text-slate-600 font-medium hover:bg-slate-50 hover:text-slate-900',
-                ]"
-              >
-                <span
-                  v-if="activeTab === item.key"
-                  class="absolute left-0 top-2 bottom-2 w-[3px] rounded-r-full bg-blue-600"
-                />
-                <el-icon :size="16" :class="activeTab === item.key ? 'text-blue-600' : 'text-slate-400'">
-                  <component :is="item.icon" />
-                </el-icon>
-                <span v-if="!sidebarCollapsed" class="truncate">{{ item.label }}</span>
-              </button>
-            </el-tooltip>
-          </div>
-        </div>
       </nav>
 
-      <!-- 底部 AI 引擎状态卡 + 版本与更新检查 -->
-      <div class="p-2 border-t border-slate-100 space-y-2 shrink-0 bg-white">
+      <!-- 底部统一设置入口（含大模型状态指示、隐身标识与更新红点） -->
+      <div class="p-2 border-t border-slate-100 shrink-0 bg-white">
         <el-tooltip
           v-if="sidebarCollapsed"
-          :content="activeProvider ? `${providerTypeLabel(activeProvider.providerType)} · ${activeProvider.name}` : '未配置 AI 引擎（点击配置）'"
+          :content="`设置 · ${activeProvider ? `${providerTypeLabel(activeProvider.providerType)} (${activeProvider.name})` : '未配置模型'}${stealthMode ? ' · 隐身中' : ''}`"
           placement="right"
         >
           <button
             type="button"
-            @click="activeTab = 'ai-settings'"
-            class="relative w-full h-10 rounded-xl border flex items-center justify-center cursor-pointer transition-all"
-            :class="
-              activeProvider
-                ? 'bg-slate-50/90 border-slate-200/80 text-blue-600 hover:border-blue-300 hover:bg-blue-50/50'
-                : 'bg-amber-50/80 border-amber-200 text-amber-600 hover:bg-amber-50'
-            "
+            @click="openSettings('model')"
+            class="relative w-full h-10 rounded-xl border flex items-center justify-center cursor-pointer transition-all bg-slate-50/90 border-slate-200/80 text-slate-600 hover:border-blue-300 hover:bg-blue-50/60 hover:text-blue-600"
           >
-            <el-icon :size="16"><Cpu /></el-icon>
+            <el-icon :size="17"><Setting /></el-icon>
             <span
               class="absolute top-1.5 right-2 w-2 h-2 rounded-full"
               :class="activeProvider ? 'bg-emerald-500' : 'bg-amber-500'"
@@ -441,73 +419,43 @@ onBeforeUnmount(() => {
           </button>
         </el-tooltip>
 
-        <div
+        <button
           v-else
-          @click="activeTab = 'ai-settings'"
-          role="button"
-          tabindex="0"
-          @keydown.enter="activeTab = 'ai-settings'"
-          class="rounded-xl px-3 py-2.5 border cursor-pointer transition-all"
+          type="button"
+          @click="openSettings('model')"
+          class="w-full rounded-xl px-3 py-2.5 border cursor-pointer transition-all text-left flex items-center justify-between gap-2"
           :class="
             activeProvider
-              ? 'bg-slate-50/90 border-slate-200/80 hover:border-blue-300 hover:bg-blue-50/40'
+              ? 'bg-slate-50/90 border-slate-200/80 hover:border-blue-300 hover:bg-blue-50/50'
               : 'bg-amber-50/80 border-amber-200 hover:bg-amber-50'
           "
         >
-          <div class="flex items-center justify-between text-[11px] font-semibold">
-            <span class="flex items-center gap-1.5" :class="activeProvider ? 'text-blue-700' : 'text-amber-700'">
+          <div class="flex items-center gap-2.5 min-w-0">
+            <div class="relative shrink-0">
+              <el-icon :size="17" class="text-slate-600"><Setting /></el-icon>
               <span
-                class="w-1.5 h-1.5 rounded-full"
+                class="absolute -top-0.5 -right-0.5 w-2 h-2 rounded-full ring-2 ring-white"
                 :class="activeProvider ? 'bg-emerald-500' : 'bg-amber-500'"
               />
-              {{ activeProvider ? providerTypeLabel(activeProvider.providerType) : '未配置引擎' }}
-            </span>
-            <span class="text-[10px] text-slate-500">切换</span>
+            </div>
+            <div class="min-w-0">
+              <div class="text-xs font-semibold text-slate-800 flex items-center gap-1.5">
+                <span>设置</span>
+                <el-icon v-if="stealthMode" :size="12" class="text-blue-600" title="隐身模式已开启"><Hide /></el-icon>
+                <span
+                  v-if="updateInfo?.hasUpdate"
+                  class="px-1.5 py-0.2 rounded-full text-[9px] font-semibold bg-blue-600 text-white"
+                >
+                  NEW
+                </span>
+              </div>
+              <div class="text-[10px] text-slate-500 truncate mt-0.5">
+                {{ activeProvider ? activeProvider.name : '点击配置模型 / 隐身 / 更新' }}
+              </div>
+            </div>
           </div>
-          <div class="text-xs font-semibold text-slate-800 truncate mt-1">
-            {{ activeProvider ? activeProvider.name : '点击接入模型 / CLI' }}
-          </div>
-          <div v-if="activeProvider?.modelName" class="text-[10px] font-mono text-slate-500 truncate mt-0.5">
-            {{ activeProvider.modelName }}
-          </div>
-        </div>
-
-        <div v-if="sidebarCollapsed" class="flex justify-center">
-          <el-tooltip
-            :content="checkingUpdate ? '检查更新中...' : updateInfo?.hasUpdate ? `发现新版本 v${updateInfo.latestVersion}` : `v${appVersion} · 检查更新`"
-            placement="right"
-          >
-            <button
-              type="button"
-              :disabled="checkingUpdate"
-              @click="updateInfo?.hasUpdate ? (updateDialogVisible = true) : checkForUpdates(false)"
-              class="w-8 h-8 rounded-lg flex items-center justify-center text-slate-500 hover:text-blue-600 hover:bg-blue-50 cursor-pointer disabled:opacity-50"
-            >
-              <el-icon :size="14" :class="{ 'animate-spin': checkingUpdate }"><Refresh /></el-icon>
-            </button>
-          </el-tooltip>
-        </div>
-
-        <div v-else class="flex items-center justify-between px-1.5 pb-0.5 text-[11px] text-slate-500">
-          <span class="font-mono">v{{ appVersion }}</span>
-          <button
-            type="button"
-            :disabled="checkingUpdate"
-            @click="updateInfo?.hasUpdate ? (updateDialogVisible = true) : checkForUpdates(false)"
-            class="inline-flex items-center gap-1 text-blue-600 hover:text-blue-700 font-medium cursor-pointer disabled:opacity-50"
-          >
-            <el-icon :size="12" :class="{ 'animate-spin': checkingUpdate }"><Refresh /></el-icon>
-            <span>
-              {{
-                checkingUpdate
-                  ? '检查中'
-                  : updateInfo?.hasUpdate
-                    ? `更新 v${updateInfo.latestVersion}`
-                    : '检查更新'
-              }}
-            </span>
-          </button>
-        </div>
+          <span class="text-[10px] font-mono text-slate-400 shrink-0">v{{ appVersion }}</span>
+        </button>
       </div>
     </aside>
 
@@ -526,7 +474,7 @@ onBeforeUnmount(() => {
           :preset-resume-text="presetResumeText"
           :finished-id="finishedSessionId"
           @open-session="openSession"
-          @go-tab="(t) => (activeTab = t)"
+          @go-tab="handleGoTab"
           @opened="finishedSessionId = null"
           @collect="collectCard"
         />
@@ -541,7 +489,6 @@ onBeforeUnmount(() => {
         />
         <JobsView v-else-if="activeTab === 'jobs'" @practice="practiceFocus" @collect="collectCard" />
         <KnowledgeView v-else-if="activeTab === 'knowledge'" />
-        <AiSettingsView v-else-if="activeTab === 'ai-settings'" @updated="refreshActiveProvider" />
       </KeepAlive>
       <InterviewView
         v-if="activeTab === 'interview' && activeSessionId"
@@ -549,6 +496,18 @@ onBeforeUnmount(() => {
         @finished="showReport"
       />
     </main>
+
+    <!-- 统一设置弹窗卡片（大模型设置 / 隐身模式 / 检查更新） -->
+    <SettingsModal
+      v-model="settingsVisible"
+      :initial-tab="settingsInitialTab"
+      :app-version="appVersion"
+      :checking-update="checkingUpdate"
+      :update-info="updateInfo"
+      @ai-updated="refreshActiveProvider"
+      @check-update="checkForUpdates(false)"
+      @open-update-dialog="() => { settingsVisible = false; updateDialogVisible = true; }"
+    />
 
     <!-- GitHub 自动更新弹窗 -->
     <el-dialog

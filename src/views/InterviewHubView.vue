@@ -2,6 +2,7 @@
 import { ref, watch } from 'vue';
 import { DataAnalysis, Microphone, User } from '@element-plus/icons-vue';
 import type { AiProviderView } from '../api/tauri';
+import { useStealthStore } from '../utils/stealthStore';
 import HallView from './HallView.vue';
 import HistoryView from './HistoryView.vue';
 import InterviewersView from './InterviewersView.vue';
@@ -26,6 +27,7 @@ const emit = defineEmits<{
   (e: 'collect', question: string, answer: string): void;
 }>();
 
+const { t } = useStealthStore();
 const currentSubTab = ref<InterviewSubTab>(props.subTab);
 
 watch(
@@ -64,7 +66,7 @@ function handleHallGoTab(tab: 'interviewers' | 'knowledge' | 'resume' | 'quiz' |
             @click="switchSubTab('hall')"
           >
             <el-icon :size="14"><Microphone /></el-icon>
-            开始模拟
+            {{ t('开始模拟', '开始复盘') }}
           </button>
           <button
             type="button"
@@ -82,7 +84,7 @@ function handleHallGoTab(tab: 'interviewers' | 'knowledge' | 'resume' | 'quiz' |
             @click="switchSubTab('interviewers')"
           >
             <el-icon :size="14"><User /></el-icon>
-            面试官配置
+            {{ t('面试官配置', '评审角色配置') }}
           </button>
         </div>
       </div>

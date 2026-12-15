@@ -16,6 +16,9 @@ import { tauriApi, type HistoryItem } from '../api/tauri';
 import { cards, clock, current, pending, reviewed, target } from '../utils/training';
 import { loadProjects, type ProjectRecord } from '../utils/projectStore';
 import { findUpcomingInterviews, loadJobs, type JobRecord } from '../utils/jobStore';
+import { useStealthStore } from '../utils/stealthStore';
+
+const { t } = useStealthStore();
 
 const emit = defineEmits<{
   (e: 'go', tab: 'practice' | 'projects' | 'resume' | 'hall' | 'quiz' | 'history' | 'jobs' | 'library'): void;
@@ -76,7 +79,7 @@ onActivated(refreshDashboard);
     <header class="app-card px-6 py-5 flex flex-wrap items-center justify-between gap-4">
       <div class="space-y-1.5">
         <div class="flex items-center gap-2.5 flex-wrap">
-          <h1 class="text-2xl font-bold text-slate-900 tracking-tight">今日总览</h1>
+          <h1 class="text-2xl font-bold text-slate-900 tracking-tight">{{ t('今日总览', '今日工作台') }}</h1>
           <button
             type="button"
             class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-blue-50 border border-blue-200/80 text-blue-700 text-xs font-semibold hover:bg-blue-100/70 transition cursor-pointer"
@@ -101,7 +104,7 @@ onActivated(refreshDashboard);
         <el-button type="primary" :icon="Reading" @click="emit('go', 'practice')">
           {{ reviewed.length || current?.due ? '继续背题' : '开始今日背题' }}
         </el-button>
-        <el-button plain :icon="Microphone" @click="emit('go', 'hall')">模拟面试</el-button>
+        <el-button plain :icon="Microphone" @click="emit('go', 'hall')">{{ t('模拟面试', '技术复盘') }}</el-button>
       </div>
     </header>
 
@@ -158,7 +161,7 @@ onActivated(refreshDashboard);
         @click="emit('go', 'history')"
       >
         <div class="flex items-center justify-between text-xs text-slate-500">
-          <span>最近模拟面试</span>
+          <span>{{ t('最近模拟面试', '最近技术复盘') }}</span>
           <el-icon class="text-emerald-600" :size="16"><DataAnalysis /></el-icon>
         </div>
         <div class="text-2xl font-bold text-slate-900 tabular-nums">
@@ -202,7 +205,7 @@ onActivated(refreshDashboard);
           <h2 class="text-sm font-bold text-slate-900 mb-2">核心备战闭环</h2>
           <button type="button" class="step" @click="emit('go', 'projects')">
             <el-icon class="bg-sky-50 text-sky-600"><Notebook /></el-icon>
-            <span>梳理项目与流程图<small>沉淀多文档、业务流程图与 ER 表，支持一键同步简历和模拟面试</small></span>
+            <span>梳理项目与流程图<small>{{ t('沉淀多文档、业务流程图与 ER 表，支持一键同步简历和模拟面试', '沉淀多文档、业务流程图与 ER 表，支持一键同步档案与技术复盘') }}</small></span>
             <el-icon><ArrowRight /></el-icon>
           </button>
           <button type="button" class="step" @click="emit('go', 'resume')">
@@ -212,7 +215,7 @@ onActivated(refreshDashboard);
           </button>
           <button type="button" class="step" @click="emit('go', 'hall')">
             <el-icon class="bg-emerald-50 text-emerald-600"><Microphone /></el-icon>
-            <span>带上项目文档模拟面试<small>直接勾选项目文档与简历，演练高强度项目深挖与复盘</small></span>
+            <span>{{ t('带上项目文档模拟面试', '基于项目文档技术复盘') }}<small>{{ t('直接勾选项目文档与简历，演练高强度项目深挖与复盘', '勾选项目文档与档案，进行架构深挖与问题演练') }}</small></span>
             <el-icon><ArrowRight /></el-icon>
           </button>
           <button type="button" class="step" @click="emit('go', 'practice')">

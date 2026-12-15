@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import { nextTick, onMounted, ref, watch } from 'vue';
+import { computed, nextTick, onMounted, ref, watch } from 'vue';
 import { ElMessage } from 'element-plus';
-import { Download, FullScreen, ZoomIn, ZoomOut } from '@element-plus/icons-vue';
+import { Download, FullScreen, RefreshLeft, ZoomIn, ZoomOut } from '@element-plus/icons-vue';
 import { marked } from 'marked';
 import mermaid from 'mermaid';
 import { tauriApi } from '../api/tauri';
@@ -10,9 +10,11 @@ const props = withDefaults(
   defineProps<{
     content: string;
     compact?: boolean;
+    headingIdPrefix?: string;
   }>(),
   {
     compact: false,
+    headingIdPrefix: 'md-heading-',
   },
 );
 
@@ -54,10 +56,19 @@ function ensureMermaidInit() {
   });
 }
 
+function injectHeadingIds(html: string, counter: { value: number }, prefix: string): string {
+  return html.replace(/<h([1-6])(\b[^>]*)>/gi, (_m, level, attrs) => {
+    const id = `${prefix}${counter.value++}`;
+    const cleaned = String(attrs || '').replace(/\s+id="[^"]*"/gi, '');
+    return `<h${level}${cleaned} id="${id}" data-outline-index="${counter.value - 1}">`;
+  });
+}
+
 function parseSegments(src: string): BlockSegment[] {
   const text = src || '';
   const regex = /```mermaid[ \t]*\r?\n([\s\S]*?)```/gi;
   const out: BlockSegment[] = [];
+  const headingCounter = { value: 0 };
   let lastIndex = 0;
   let idx = 0;
   let match: RegExpExecArray | null;
@@ -66,10 +77,11 @@ function parseSegments(src: string): BlockSegment[] {
     if (match.index > lastIndex) {
       const mdPart = text.slice(lastIndex, match.index);
       if (mdPart.trim()) {
+        const rawHtml = marked.parse(mdPart, { breaks: true }) as string;
         out.push({
           type: 'markdown',
           raw: mdPart,
-          html: marked.parse(mdPart, { breaks: true }) as string,
+          html: injectHeadingIds(rawHtml, headingCounter, props.headingIdPrefix),
           key: `md_${idx++}`,
         });
       }
@@ -88,10 +100,11 @@ function parseSegments(src: string): BlockSegment[] {
   if (lastIndex < text.length) {
     const rest = text.slice(lastIndex);
     if (rest.trim()) {
+      const rawHtml = marked.parse(rest, { breaks: true }) as string;
       out.push({
         type: 'markdown',
         raw: rest,
-        html: marked.parse(rest, { breaks: true }) as string,
+        html: injectHeadingIds(rawHtml, headingCounter, props.headingIdPrefix),
         key: `md_${idx++}`,
       });
     }
@@ -102,12 +115,106 @@ function parseSegments(src: string): BlockSegment[] {
 const segments = ref<BlockSegment[]>([]);
 const diagramStates = ref<Record<string, MermaidState>>({});
 
-// 放大查看弹窗状态
+// 放大查看弹窗状态（矢量清晰缩放 + 拖拽平移 + 滚轮缩放）
 const zoomVisible = ref(false);
-const zoomSvg = ref('');
+const zoomSvgRaw = ref('');
 const zoomTitle = ref('图表预览');
 const zoomScale = ref(100);
-const zoomOptions = [75, 100, 125, 150];
+const zoomBaseWidth = ref(960);
+const zoomNaturalRatio = ref(0.6);
+const zoomViewportRef = ref<HTMLElement | null>(null);
+const isPanning = ref(false);
+const panStart = ref({ x: 0, y: 0, scrollLeft: 0, scrollTop: 0 });
+const zoomOptions = [75, 100, 150, 200, 300];
+
+function extractSvgDimensions(svg: string): { width: number; height: number } {
+  const vb = svg.match(/viewBox=["']\s*([-\d.]+)[\s,]+([-\d.]+)[\s,]+([-\d.]+)[\s,]+([-\d.]+)\s*["']/i);
+  if (vb) {
+    const w = parseFloat(vb[3]);
+    const h = parseFloat(vb[4]);
+    if (w > 0 && h > 0) return { width: w, height: h };
+  }
+  const wm = svg.match(/\bwidth=["']([\d.]+)(?:px)?["']/i);
+  const hm = svg.match(/\bheight=["']([\d.]+)(?:px)?["']/i);
+  const w = wm ? parseFloat(wm[1]) : 960;
+  const h = hm ? parseFloat(hm[1]) : 540;
+  return { width: w > 0 ? w : 960, height: h > 0 ? h : 540 };
+}
+
+function prepareZoomSvg(svg: string): string {
+  // 去掉 Mermaid 内联的 max-width 与 width="100%" 限制，让矢量 SVG 按外层容器精确放大且不糊
+  return svg.replace(/<svg\b([^>]*)>/i, (_full, attrs: string) => {
+    const cleaned = attrs
+      .replace(/\bstyle="[^"]*"/gi, '')
+      .replace(/\bstyle='[^']*'/gi, '')
+      .replace(/\bwidth="[^"]*"/gi, '')
+      .replace(/\bheight="[^"]*"/gi, '');
+    return `<svg${cleaned} width="100%" height="100%" style="display:block;width:100%;height:100%;max-width:none;">`;
+  });
+}
+
+const zoomSvgDisplay = computed(() => (zoomSvgRaw.value ? prepareZoomSvg(zoomSvgRaw.value) : ''));
+
+const zoomCanvasStyle = computed(() => {
+  const w = Math.round((zoomBaseWidth.value * zoomScale.value) / 100);
+  const h = Math.round(w * zoomNaturalRatio.value);
+  return {
+    width: `${w}px`,
+    height: `${h}px`,
+    minWidth: `${w}px`,
+    minHeight: `${h}px`,
+  };
+});
+
+function setZoomScale(next: number) {
+  zoomScale.value = Math.max(50, Math.min(400, Math.round(next)));
+}
+
+function fitZoomToViewport() {
+  const vp = zoomViewportRef.value;
+  if (!vp) {
+    zoomScale.value = 100;
+    return;
+  }
+  const availW = Math.max(360, vp.clientWidth - 48);
+  const availH = Math.max(260, vp.clientHeight - 48);
+  const scaleByW = (availW / zoomBaseWidth.value) * 100;
+  const scaleByH = (availH / (zoomBaseWidth.value * zoomNaturalRatio.value)) * 100;
+  const best = Math.min(scaleByW, scaleByH);
+  // 若按高度适配太小（极宽架构图），优先按宽度适配保证文字清晰可读
+  const chosen = best < 80 && scaleByW >= 90 ? scaleByW : best;
+  setZoomScale(Math.max(85, Math.min(220, chosen)));
+}
+
+function handleZoomWheel(e: WheelEvent) {
+  e.preventDefault();
+  const delta = e.deltaY < 0 ? 15 : -15;
+  setZoomScale(zoomScale.value + delta);
+}
+
+function startPan(e: MouseEvent) {
+  const vp = zoomViewportRef.value;
+  if (!vp) return;
+  isPanning.value = true;
+  panStart.value = {
+    x: e.clientX,
+    y: e.clientY,
+    scrollLeft: vp.scrollLeft,
+    scrollTop: vp.scrollTop,
+  };
+}
+
+function onPanMove(e: MouseEvent) {
+  if (!isPanning.value || !zoomViewportRef.value) return;
+  const dx = e.clientX - panStart.value.x;
+  const dy = e.clientY - panStart.value.y;
+  zoomViewportRef.value.scrollLeft = panStart.value.scrollLeft - dx;
+  zoomViewportRef.value.scrollTop = panStart.value.scrollTop - dy;
+}
+
+function stopPan() {
+  isPanning.value = false;
+}
 
 function detectDiagramTitle(code: string): string {
   const first = (code.trim().split('\n')[0] || '').trim().toLowerCase();
@@ -162,10 +269,17 @@ async function renderAllMermaid() {
 function openZoom(seg: BlockSegment) {
   const state = diagramStates.value[seg.key];
   if (!state?.svg) return;
-  zoomSvg.value = state.svg;
+  zoomSvgRaw.value = state.svg;
   zoomTitle.value = detectDiagramTitle(seg.raw);
+  const dim = extractSvgDimensions(state.svg);
+  // 至少以 1040px 为基准宽度，避免复杂流程图默认渲染偏小看不清
+  zoomBaseWidth.value = Math.max(dim.width, 1040);
+  zoomNaturalRatio.value = Math.max(0.15, Math.min(3.0, dim.height / dim.width));
   zoomScale.value = 100;
   zoomVisible.value = true;
+  void nextTick(() => {
+    window.setTimeout(() => fitZoomToViewport(), 40);
+  });
 }
 
 async function downloadSvg(svgContent: string, title = 'diagram') {
@@ -270,59 +384,82 @@ onMounted(() => {
       </div>
     </template>
 
-    <!-- 放大查看弹窗 -->
+    <!-- 放大查看弹窗（清晰矢量缩放 + 滚轮缩放 + 拖拽平移） -->
     <el-dialog
       v-model="zoomVisible"
       :title="zoomTitle"
-      width="86%"
-      top="5vh"
+      width="92%"
+      top="3vh"
       destroy-on-close
       append-to-body
     >
-      <div class="flex items-center justify-between gap-2 pb-3 mb-3 border-b border-slate-100">
-        <div class="flex items-center gap-1.5">
-          <el-button
-            size="small"
-            :disabled="zoomScale <= 75"
-            @click="zoomScale = Math.max(75, zoomScale - 25)"
-          >
-            <el-icon><ZoomOut /></el-icon>
-          </el-button>
+      <div class="flex flex-wrap items-center justify-between gap-2 pb-3 mb-3 border-b border-slate-100">
+        <div class="flex flex-wrap items-center gap-1.5">
+          <el-tooltip content="缩小 (-25%)" placement="top">
+            <el-button
+              size="small"
+              :disabled="zoomScale <= 50"
+              @click="setZoomScale(zoomScale - 25)"
+            >
+              <el-icon><ZoomOut /></el-icon>
+            </el-button>
+          </el-tooltip>
           <el-button
             v-for="s in zoomOptions"
             :key="s"
             size="small"
             :type="zoomScale === s ? 'primary' : 'default'"
             :plain="zoomScale !== s"
-            @click="zoomScale = s"
+            @click="setZoomScale(s)"
           >
             {{ s }}%
           </el-button>
+          <el-tooltip content="放大 (+25%)" placement="top">
+            <el-button
+              size="small"
+              :disabled="zoomScale >= 400"
+              @click="setZoomScale(zoomScale + 25)"
+            >
+              <el-icon><ZoomIn /></el-icon>
+            </el-button>
+          </el-tooltip>
+          <span class="text-xs font-mono text-slate-500 px-1.5">{{ zoomScale }}%</span>
+          <el-button size="small" plain @click="fitZoomToViewport">适应窗口</el-button>
+          <el-tooltip content="重置 100%" placement="top">
+            <el-button size="small" plain :icon="RefreshLeft" @click="setZoomScale(100)" />
+          </el-tooltip>
+        </div>
+        <div class="flex items-center gap-2">
+          <span class="hidden sm:inline text-[11px] text-slate-400">滚轮缩放 · 按住左键拖拽平移</span>
           <el-button
             size="small"
-            :disabled="zoomScale >= 150"
-            @click="zoomScale = Math.min(150, zoomScale + 25)"
+            type="primary"
+            plain
+            @click="downloadSvg(zoomSvgRaw, zoomTitle)"
           >
-            <el-icon><ZoomIn /></el-icon>
+            <el-icon class="mr-1"><Download /></el-icon>
+            下载 SVG
           </el-button>
         </div>
-        <el-button
-          size="small"
-          type="primary"
-          plain
-          @click="downloadSvg(zoomSvg, zoomTitle)"
-        >
-          <el-icon class="mr-1"><Download /></el-icon>
-          下载 SVG
-        </el-button>
       </div>
 
-      <div class="max-h-[72vh] overflow-auto rounded-xl border border-slate-200 bg-slate-50/40 p-6 flex justify-center items-start">
-        <div
-          class="mmd-zoom-canvas origin-top transition-transform duration-150"
-          :style="{ transform: `scale(${zoomScale / 100})` }"
-          v-html="zoomSvg"
-        />
+      <div
+        ref="zoomViewportRef"
+        class="h-[76vh] overflow-auto rounded-xl border border-slate-200 bg-white p-6 select-none"
+        :class="isPanning ? 'cursor-grabbing' : 'cursor-grab'"
+        @wheel="handleZoomWheel"
+        @mousedown="startPan"
+        @mousemove="onPanMove"
+        @mouseup="stopPan"
+        @mouseleave="stopPan"
+      >
+        <div class="min-w-full min-h-full flex items-start justify-center">
+          <div
+            class="mmd-zoom-canvas shrink-0"
+            :style="zoomCanvasStyle"
+            v-html="zoomSvgDisplay"
+          />
+        </div>
       </div>
     </el-dialog>
   </div>

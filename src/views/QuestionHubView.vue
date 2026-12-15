@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { ref, watch } from 'vue';
 import { EditPen, MagicStick, Reading } from '@element-plus/icons-vue';
+import { useStealthStore } from '../utils/stealthStore';
 import PracticeView from './PracticeView.vue';
 import QuizView from './QuizView.vue';
 import LibraryView from './LibraryView.vue';
@@ -21,6 +22,7 @@ const emit = defineEmits<{
   (e: 'open-history'): void;
 }>();
 
+const { t } = useStealthStore();
 const currentSubTab = ref<QuestionSubTab>(props.subTab);
 
 watch(
@@ -57,7 +59,7 @@ function handleLibraryGo(tab: 'practice' | 'quiz' | 'history') {
             @click="switchSubTab('practice')"
           >
             <el-icon :size="14"><EditPen /></el-icon>
-            记忆背题
+            {{ t('记忆背题', '知识闪卡') }}
           </button>
           <button
             type="button"
@@ -66,7 +68,7 @@ function handleLibraryGo(tab: 'practice' | 'quiz' | 'history') {
             @click="switchSubTab('quiz')"
           >
             <el-icon :size="14"><MagicStick /></el-icon>
-            AI 专项刷题
+            {{ t('AI 专项刷题', 'AI 专项演练') }}
           </button>
           <button
             type="button"
@@ -75,7 +77,7 @@ function handleLibraryGo(tab: 'practice' | 'quiz' | 'history') {
             @click="switchSubTab('library')"
           >
             <el-icon :size="14"><Reading /></el-icon>
-            题库与薄弱项
+            {{ t('题库与薄弱项', '知识点汇总') }}
           </button>
         </div>
       </div>

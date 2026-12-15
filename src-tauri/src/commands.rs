@@ -2217,8 +2217,11 @@ pub fn get_app_version() -> String {
 }
 
 #[tauri::command]
-pub async fn check_github_update() -> Result<UpdateCheckResult, String> {
-    updater::check_latest_release().await
+pub async fn check_github_update(
+    proxy_mode: Option<String>,
+    custom_proxy: Option<String>,
+) -> Result<UpdateCheckResult, String> {
+    updater::check_latest_release(proxy_mode, custom_proxy).await
 }
 
 #[tauri::command]
@@ -2226,8 +2229,10 @@ pub async fn download_and_install_update(
     app: AppHandle,
     download_url: String,
     asset_name: String,
+    proxy_mode: Option<String>,
+    custom_proxy: Option<String>,
 ) -> Result<String, String> {
-    updater::download_and_install(app, download_url, asset_name).await
+    updater::download_and_install(app, download_url, asset_name, proxy_mode, custom_proxy).await
 }
 
 #[tauri::command]

@@ -1,5 +1,7 @@
 <script setup lang="ts">
 import { target } from '../utils/training';
+import { useStealthStore } from '../utils/stealthStore';
+const { t } = useStealthStore();
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
 import {
@@ -1141,9 +1143,9 @@ onBeforeUnmount(() => {
     <template v-if="viewMode === 'list'">
       <div class="app-card px-5 py-4 flex flex-wrap items-center justify-between gap-3 shrink-0">
         <div>
-          <h1 class="text-2xl font-bold text-slate-900">简历中心</h1>
+          <h1 class="text-2xl font-bold text-slate-900">{{ t('简历中心', '个人档案') }}</h1>
           <p class="text-xs text-slate-500 mt-0.5">
-            共 {{ resumes.length }} 份简历 · 选择一份简历继续编辑，或带入模拟面试
+            {{ t(`共 ${resumes.length} 份简历 · 选择一份简历继续编辑，或带入模拟面试`, `共 ${resumes.length} 份档案 · 选择一份继续编辑与整理`) }}
           </p>
         </div>
 
@@ -1318,7 +1320,7 @@ onBeforeUnmount(() => {
 
           <el-button size="small" :icon="CollectionTag" @click="saveDraft(true)">存为新版本</el-button>
           <el-button size="small" type="success" plain :icon="Microphone" @click="launchInterviewFor()">
-            发起模拟面试
+            {{ t('发起模拟面试', '发起技术复盘') }}
           </el-button>
         </div>
       </div>

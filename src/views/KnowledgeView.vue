@@ -2,15 +2,19 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
 import {
+  CopyDocument,
   Delete,
   Document,
   Folder,
   FolderAdd,
   FolderOpened,
+  List,
   Search,
   Upload,
+  View,
 } from '@element-plus/icons-vue';
 import type { UnlistenFn } from '@tauri-apps/api/event';
+import MarkdownWithMermaid from '../components/MarkdownWithMermaid.vue';
 import {
   tauriApi,
   type DocItem,
@@ -42,9 +46,33 @@ const searching = ref(false);
 const searchHits = ref<RagHit[] | null>(null);
 const ragDrawerVisible = ref(false);
 
-const chunkDialogVisible = ref(false);
-const previewDocName = ref('');
+const previewDrawerVisible = ref(false);
+const previewLoading = ref(false);
+const previewMode = ref<'render' | 'chunks'>('render');
+const previewDoc = ref<DocItem | null>(null);
 const previewChunks = ref<Array<{ id: number; chunkIndex: number; headingPath: string; content: string }>>([]);
+
+const previewFullContent = computed(() =>
+  previewChunks.value.map((c) => c.content).join('\n\n'),
+);
+
+const previewIsMarkdown = computed(() => {
+  const ft = (previewDoc.value?.fileType || '').toLowerCase();
+  return ft === 'md' || ft === 'markdown';
+});
+
+const previewFormattedCode = computed(() => {
+  const raw = previewFullContent.value;
+  const ft = (previewDoc.value?.fileType || '').toLowerCase();
+  if (ft === 'json') {
+    try {
+      return JSON.stringify(JSON.parse(raw), null, 2);
+    } catch {
+      return raw;
+    }
+  }
+  return raw;
+});
 
 const visibleFolders = computed(() => {
   const kw = folderSearch.value.trim().toLowerCase();
@@ -218,10 +246,29 @@ async function removeDoc(doc: DocItem) {
   }
 }
 
-async function openChunks(doc: DocItem) {
-  previewDocName.value = doc.fileName;
-  previewChunks.value = await tauriApi.getDocChunks(doc.id);
-  chunkDialogVisible.value = true;
+async function openDocPreview(doc: DocItem, mode: 'render' | 'chunks' = 'render') {
+  previewDoc.value = doc;
+  previewMode.value = mode;
+  previewDrawerVisible.value = true;
+  previewLoading.value = true;
+  previewChunks.value = [];
+  try {
+    previewChunks.value = await tauriApi.getDocChunks(doc.id);
+  } catch (e: unknown) {
+    ElMessage.error(`加载文件内容失败：${String(e)}`);
+  } finally {
+    previewLoading.value = false;
+  }
+}
+
+async function copyPreviewContent() {
+  if (!previewFullContent.value) return;
+  try {
+    await navigator.clipboard.writeText(previewFullContent.value);
+    ElMessage.success('已复制文档全文');
+  } catch {
+    ElMessage.warning('复制失败，请手动选中复制');
+  }
 }
 
 async function runSearch() {
@@ -414,10 +461,16 @@ onBeforeUnmount(() => {
           <el-table v-else :data="docs" stripe style="width: 100%">
             <el-table-column prop="fileName" label="文件名" min-width="220" show-overflow-tooltip>
               <template #default="{ row }">
-                <div class="flex items-center gap-2 min-w-0">
+                <button
+                  type="button"
+                  class="flex items-center gap-2 min-w-0 max-w-full text-left group cursor-pointer"
+                  @click="openDocPreview(row, 'render')"
+                >
                   <el-icon class="text-blue-500 shrink-0"><Document /></el-icon>
-                  <span class="font-medium text-slate-800 truncate">{{ row.fileName }}</span>
-                </div>
+                  <span class="font-medium text-slate-800 group-hover:text-blue-600 truncate transition">
+                    {{ row.fileName }}
+                  </span>
+                </button>
               </template>
             </el-table-column>
             <el-table-column prop="fileType" label="类型" width="76">
@@ -433,8 +486,17 @@ onBeforeUnmount(() => {
             <el-table-column prop="chunkCount" label="切片" width="68" align="center" />
             <el-table-column label="操作" width="128" align="right">
               <template #default="{ row }">
-                <el-button size="small" type="primary" text @click="openChunks(row)">切片</el-button>
-                <el-button size="small" type="danger" text @click="removeDoc(row)">删除</el-button>
+                <div class="inline-flex items-center gap-1">
+                  <el-tooltip content="预览全文" placement="top">
+                    <el-button size="small" type="primary" text :icon="View" @click="openDocPreview(row, 'render')" />
+                  </el-tooltip>
+                  <el-tooltip content="查看 FTS5 切片" placement="top">
+                    <el-button size="small" text :icon="List" @click="openDocPreview(row, 'chunks')" />
+                  </el-tooltip>
+                  <el-tooltip content="删除文档" placement="top">
+                    <el-button size="small" type="danger" text :icon="Delete" @click="removeDoc(row)" />
+                  </el-tooltip>
+                </div>
               </template>
             </el-table-column>
           </el-table>
@@ -490,14 +552,84 @@ onBeforeUnmount(() => {
       </div>
     </el-drawer>
 
-    <!-- 切片预览弹窗 -->
-    <el-dialog v-model="chunkDialogVisible" :title="`切片预览：${previewDocName}`" width="720px">
-      <div class="max-h-[65vh] overflow-y-auto space-y-3">
-        <div v-for="c in previewChunks" :key="c.id" class="rounded-xl border border-blue-100 bg-blue-50/30 p-3.5 text-xs">
-          <div class="font-mono font-semibold text-blue-700 mb-1">Chunk #{{ c.chunkIndex }} · {{ c.headingPath }}</div>
-          <pre class="whitespace-pre-wrap font-sans text-slate-700 leading-relaxed">{{ c.content }}</pre>
+    <!-- 文件富文本预览 / 切片查看抽屉 -->
+    <el-drawer
+      v-model="previewDrawerVisible"
+      size="64%"
+      append-to-body
+      destroy-on-close
+    >
+      <template #header>
+        <div class="flex flex-wrap items-center justify-between gap-3 pr-4 w-full">
+          <div class="min-w-0">
+            <div class="flex items-center gap-2">
+              <el-icon class="text-blue-600 shrink-0"><Document /></el-icon>
+              <span class="font-bold text-slate-900 truncate">{{ previewDoc?.fileName || '文件预览' }}</span>
+              <el-tag v-if="previewDoc" size="small" effect="plain">{{ previewDoc.fileType.toUpperCase() }}</el-tag>
+              <span v-if="previewDoc" class="text-xs font-mono text-slate-400 shrink-0">
+                {{ formatSize(previewDoc.fileSize) }}
+              </span>
+            </div>
+            <div v-if="previewDoc?.relativePath" class="text-[11px] font-mono text-slate-400 truncate mt-0.5">
+              {{ previewDoc.relativePath }}
+            </div>
+          </div>
+
+          <div class="flex items-center gap-2 shrink-0">
+            <div class="flex items-center gap-0.5 bg-slate-100 p-0.5 rounded-lg">
+              <button
+                type="button"
+                class="px-2.5 py-1 rounded-md text-xs font-semibold transition cursor-pointer"
+                :class="previewMode === 'render' ? 'bg-white text-blue-700 shadow-2xs' : 'text-slate-600 hover:text-slate-900'"
+                @click="previewMode = 'render'"
+              >
+                原文预览
+              </button>
+              <button
+                type="button"
+                class="px-2.5 py-1 rounded-md text-xs font-semibold transition cursor-pointer"
+                :class="previewMode === 'chunks' ? 'bg-white text-blue-700 shadow-2xs' : 'text-slate-600 hover:text-slate-900'"
+                @click="previewMode = 'chunks'"
+              >
+                FTS5 切片 ({{ previewChunks.length }})
+              </button>
+            </div>
+            <el-tooltip content="复制全文" placement="bottom">
+              <el-button size="small" circle plain :icon="CopyDocument" @click="copyPreviewContent" />
+            </el-tooltip>
+          </div>
+        </div>
+      </template>
+
+      <div v-loading="previewLoading" class="min-h-[300px]">
+        <el-empty v-if="!previewLoading && previewChunks.length === 0" description="暂无可预览内容" :image-size="64" />
+
+        <template v-else-if="previewMode === 'render'">
+          <div
+            v-if="previewIsMarkdown"
+            class="rounded-2xl border border-slate-200/80 bg-white px-6 py-5"
+          >
+            <MarkdownWithMermaid :content="previewFullContent" heading-id-prefix="kb-heading-" />
+          </div>
+          <pre
+            v-else
+            class="rounded-2xl border border-slate-200/80 bg-slate-50/70 p-5 text-xs font-mono text-slate-800 whitespace-pre-wrap break-words leading-relaxed overflow-x-auto"
+          >{{ previewFormattedCode }}</pre>
+        </template>
+
+        <div v-else class="space-y-3">
+          <div
+            v-for="c in previewChunks"
+            :key="c.id"
+            class="rounded-xl border border-blue-100 bg-blue-50/30 p-3.5 text-xs"
+          >
+            <div class="font-mono font-semibold text-blue-700 mb-1">
+              Chunk #{{ c.chunkIndex }} · {{ c.headingPath }}
+            </div>
+            <pre class="whitespace-pre-wrap font-sans text-slate-700 leading-relaxed">{{ c.content }}</pre>
+          </div>
         </div>
       </div>
-    </el-dialog>
+    </el-drawer>
   </div>
 </template>

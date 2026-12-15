@@ -17,6 +17,7 @@ import {
 } from '../api/tauri';
 import { useAiProviderStore } from '../utils/aiProviderStore';
 
+const props = defineProps<{ embedded?: boolean }>();
 const emit = defineEmits<{ (e: 'updated'): void }>();
 
 const { refreshProviders: syncGlobalProviders } = useAiProviderStore();
@@ -304,7 +305,7 @@ onMounted(() => {
 </script>
 
 <template>
-  <div class="max-w-6xl mx-auto px-6 py-6 space-y-5">
+  <div :class="props.embedded ? 'space-y-4' : 'max-w-6xl mx-auto px-6 py-6 space-y-5'">
     <!-- 顶部标题 -->
     <div class="flex flex-wrap items-center justify-between gap-4">
       <div>

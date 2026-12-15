@@ -22,6 +22,7 @@ import {
   FolderOpened,
   Grid,
   Link,
+  List,
   Notebook,
   Paperclip,
   Plus,
@@ -72,6 +73,9 @@ import {
 import MarkdownWithMermaid from '../components/MarkdownWithMermaid.vue';
 import ModelSwitcher from '../components/ModelSwitcher.vue';
 import ToolActivityTimeline from '../components/ToolActivityTimeline.vue';
+import { useStealthStore } from '../utils/stealthStore';
+
+const { t } = useStealthStore();
 
 const supportedFileExts = ['txt', 'md', 'markdown', 'html', 'htm', 'docx', 'pdf'];
 
@@ -117,9 +121,158 @@ const activeProjectId = ref<string | null>(null);
 const leftTab = ref<'notes' | 'profile'>('notes');
 const editingDoc = ref(false);
 
-// 最多两栏布局控制：默认「目录 + 超宽正文」，AI 助手按需一键呼出（打开 AI 时自动收起目录）
+// 最多两栏布局控制：默认「目录/大纲 + 超宽正文」，AI 助手按需一键呼出（打开 AI 时自动收起目录）
 const docTreeOpen = ref(true);
+const sidebarMode = ref<'files' | 'outline'>('files');
 const aiPanelOpen = ref(false);
+const docScrollRef = ref<HTMLElement | null>(null);
+const activeOutlineIndex = ref<number>(0);
+const collapsedOutlineMap = ref<Record<number, boolean>>({});
+
+interface OutlineHeading {
+  index: number;
+  id: string;
+  level: number;
+  text: string;
+  hasChildren: boolean;
+  parentIndex: number;
+}
+
+const outlineHeadings = computed<OutlineHeading[]>(() => {
+  const src = activeDocContent.value || '';
+  const lines = src.split(/\r?\n/);
+  const raw: Array<{ level: number; text: string }> = [];
+  let inFence = false;
+  let fenceChar = '';
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    const fenceMatch = trimmed.match(/^(`{3,}|~{3,})/);
+    if (fenceMatch) {
+      const ch = fenceMatch[1][0];
+      if (!inFence) {
+        inFence = true;
+        fenceChar = ch;
+      } else if (ch === fenceChar) {
+        inFence = false;
+        fenceChar = '';
+      }
+      continue;
+    }
+    if (inFence) continue;
+    const hMatch = line.match(/^\s{0,3}(#{1,6})\s+(.+?)\s*#*\s*$/);
+    if (hMatch) {
+      const level = hMatch[1].length;
+      const cleanText = hMatch[2]
+        .replace(/`([^`]+)`/g, '$1')
+        .replace(/\*\*([^*]+)\*\*/g, '$1')
+        .replace(/\*([^*]+)\*/g, '$1')
+        .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+        .trim();
+      if (cleanText) {
+        raw.push({ level, text: cleanText });
+      }
+    }
+  }
+
+  const stack: Array<{ index: number; level: number }> = [];
+  const items: OutlineHeading[] = raw.map((h, index) => {
+    while (stack.length > 0 && stack[stack.length - 1].level >= h.level) {
+      stack.pop();
+    }
+    const parentIndex = stack.length > 0 ? stack[stack.length - 1].index : -1;
+    stack.push({ index, level: h.level });
+    return {
+      index,
+      id: `proj-heading-${index}`,
+      level: h.level,
+      text: h.text,
+      hasChildren: false,
+      parentIndex,
+    };
+  });
+
+  for (const item of items) {
+    if (item.parentIndex >= 0 && items[item.parentIndex]) {
+      items[item.parentIndex].hasChildren = true;
+    }
+  }
+  return items;
+});
+
+const minOutlineLevel = computed(() => {
+  if (!outlineHeadings.value.length) return 1;
+  return Math.min(...outlineHeadings.value.map((h) => h.level));
+});
+
+const visibleOutlineHeadings = computed(() => {
+  const all = outlineHeadings.value;
+  return all.filter((item) => {
+    let p = item.parentIndex;
+    while (p >= 0) {
+      if (collapsedOutlineMap.value[p]) return false;
+      p = all[p]?.parentIndex ?? -1;
+    }
+    return true;
+  });
+});
+
+const allOutlineCollapsed = computed(() => {
+  const parents = outlineHeadings.value.filter((h) => h.hasChildren);
+  if (!parents.length) return false;
+  return parents.every((h) => Boolean(collapsedOutlineMap.value[h.index]));
+});
+
+function toggleOutlineNode(index: number) {
+  collapsedOutlineMap.value = {
+    ...collapsedOutlineMap.value,
+    [index]: !collapsedOutlineMap.value[index],
+  };
+}
+
+function toggleAllOutlineNodes() {
+  const nextCollapsed = !allOutlineCollapsed.value;
+  const map: Record<number, boolean> = {};
+  if (nextCollapsed) {
+    for (const h of outlineHeadings.value) {
+      if (h.hasChildren) map[h.index] = true;
+    }
+  }
+  collapsedOutlineMap.value = map;
+}
+
+function scrollToOutlineHeading(item: OutlineHeading) {
+  activeOutlineIndex.value = item.index;
+  if (editingDoc.value) {
+    editingDoc.value = false;
+    void nextTick(() => {
+      window.setTimeout(() => {
+        const el = document.getElementById(item.id);
+        el?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }, 60);
+    });
+    return;
+  }
+  const el = document.getElementById(item.id);
+  el?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+}
+
+function handleDocScroll() {
+  const container = docScrollRef.value;
+  if (!container || !outlineHeadings.value.length) return;
+  const containerTop = container.getBoundingClientRect().top;
+  let current = 0;
+  for (const h of outlineHeadings.value) {
+    const el = document.getElementById(h.id);
+    if (!el) continue;
+    if (el.getBoundingClientRect().top - containerTop <= 72) {
+      current = h.index;
+    } else {
+      break;
+    }
+  }
+  activeOutlineIndex.value = current;
+}
 
 // 历史版本快照弹窗
 const snapshotDialogVisible = ref(false);
@@ -1140,9 +1293,9 @@ onBeforeUnmount(() => {
     <template v-if="viewMode === 'list'">
       <div class="app-card px-5 py-4 flex flex-wrap items-center justify-between gap-3 shrink-0">
         <div>
-          <h1 class="text-2xl font-bold text-slate-900">项目管理</h1>
+          <h1 class="text-2xl font-bold text-slate-900">{{ t('项目管理', '项目文档') }}</h1>
           <p class="text-xs text-slate-500 mt-1">
-            共 {{ projects.length }} 个项目 · 通过与 AI 对话沉淀多文档、流程图与业务表结构，并一键同步到简历或模拟面试
+            {{ t(`共 ${projects.length} 个项目 · 通过与 AI 对话沉淀多文档、流程图与业务表结构，并一键同步到简历或模拟面试`, `共 ${projects.length} 个项目 · 通过与 AI 对话沉淀多文档、流程图与业务表结构`) }}
           </p>
         </div>
 
@@ -1202,7 +1355,7 @@ onBeforeUnmount(() => {
                     v-if="p.linkedResumeIds.length"
                     class="px-2 py-0.5 rounded-full text-[11px] font-medium bg-blue-50 text-blue-700 border border-blue-200/80"
                   >
-                    已关联 {{ p.linkedResumeIds.length }} 份简历
+                    已关联 {{ p.linkedResumeIds.length }} 份{{ t('简历', '档案') }}
                   </span>
                 </div>
               </div>
@@ -1243,125 +1396,173 @@ onBeforeUnmount(() => {
       </div>
     </template>
 
-    <!-- ==================== 二级页面：「最多两栏」大阅读区工作台 ==================== -->
+    <!-- ==================== 二级页面：单行极简工具栏 + 左侧「目录/大纲」双 Tab ==================== -->
     <template v-else-if="activeProject">
-      <div class="app-card px-4 py-2.5 flex flex-wrap items-center justify-between gap-2.5 shrink-0">
-        <div class="flex items-center gap-2.5 min-w-0">
-          <el-button size="small" :icon="ArrowLeft" @click="backToList">返回项目列表</el-button>
-          <div class="h-4 w-px bg-slate-200" />
-          <div class="min-w-0 flex items-center gap-2 flex-wrap">
-            <span class="font-bold text-sm text-slate-900 truncate max-w-[260px]">{{ draft.name || '未命名项目' }}</span>
-            <span v-if="draft.role" class="text-xs text-blue-700 font-medium">{{ draft.role }}</span>
-            <span
-              v-for="rid in activeProject.linkedResumeIds"
-              :key="rid"
-              class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] bg-blue-50 text-blue-700 border border-blue-200/80"
+      <!-- 顶部单行极简工具栏（常用功能全部图标化 + Tooltip） -->
+      <div class="app-card px-3.5 py-2 flex items-center justify-between gap-2 shrink-0">
+        <div class="flex items-center gap-2 min-w-0">
+          <el-tooltip content="返回项目列表" placement="bottom">
+            <el-button size="small" circle plain :icon="ArrowLeft" @click="backToList" />
+          </el-tooltip>
+
+          <el-tooltip
+            v-if="leftTab === 'notes'"
+            :content="docTreeOpen ? '收起左侧目录/大纲' : '展开左侧目录/大纲'"
+            placement="bottom"
+          >
+            <el-button
+              size="small"
+              circle
+              :type="docTreeOpen ? 'primary' : 'default'"
+              plain
+              :icon="docTreeOpen ? Fold : Expand"
+              @click="toggleDocTree"
+            />
+          </el-tooltip>
+
+          <div class="h-4 w-px bg-slate-200 shrink-0" />
+
+          <span class="font-bold text-sm text-slate-900 truncate max-w-[200px]" :title="draft.name || '未命名项目'">
+            {{ draft.name || '未命名项目' }}
+          </span>
+
+          <!-- 文档 / 档案 紧凑切换 -->
+          <div class="flex items-center gap-0.5 bg-slate-100/90 p-0.5 rounded-lg shrink-0 ml-1">
+            <button
+              type="button"
+              class="px-2.5 py-1 rounded-md text-xs font-semibold transition cursor-pointer flex items-center gap-1"
+              :class="leftTab === 'notes' ? 'bg-white text-blue-700 shadow-2xs' : 'text-slate-600 hover:text-slate-900'"
+              @click="leftTab = 'notes'"
             >
-              <Document class="w-3 h-3" />
-              {{ resumeTitleMap.get(rid) || `简历 #${rid}` }}
-            </span>
+              <Notebook class="w-3.5 h-3.5" />
+              <span>文档</span>
+              <span class="text-[10px] font-mono opacity-75">({{ activeProject.docs.length }})</span>
+            </button>
+            <button
+              type="button"
+              class="px-2.5 py-1 rounded-md text-xs font-semibold transition cursor-pointer flex items-center gap-1"
+              :class="leftTab === 'profile' ? 'bg-white text-blue-700 shadow-2xs' : 'text-slate-600 hover:text-slate-900'"
+              @click="leftTab = 'profile'"
+            >
+              <EditPen class="w-3.5 h-3.5" />
+              <span>档案</span>
+            </button>
           </div>
         </div>
 
-        <div class="flex items-center gap-2 flex-wrap">
-          <el-button
-            v-if="leftTab === 'notes'"
-            size="small"
-            plain
-            :icon="docTreeOpen ? Fold : Expand"
-            @click="toggleDocTree"
+        <!-- 右侧纯图标工具组（带 Tooltip） -->
+        <div class="flex items-center gap-1.5 shrink-0">
+          <div
+            v-if="draft.projectDir"
+            class="hidden lg:flex items-center gap-1 px-2 py-1 rounded-lg bg-blue-50/70 border border-blue-200/70 text-[11px] text-blue-800 max-w-[180px]"
+            :title="`已关联代码目录：${draft.projectDir}`"
           >
-            {{ docTreeOpen ? '收起目录' : '展开目录' }}
-          </el-button>
-          <el-button
-            size="small"
-            :type="aiPanelOpen ? 'primary' : 'default'"
-            :plain="!aiPanelOpen"
-            :icon="ChatDotRound"
-            @click="toggleAiPanel"
-          >
-            {{ aiPanelOpen ? '收起 AI 助手' : '打开 AI 助手' }}
-          </el-button>
-          <el-button size="small" plain :icon="Download" @click="exportMarkdown">
-            导出 Markdown
-          </el-button>
-          <el-button size="small" type="primary" :icon="Link" @click="openSyncResumeDialog">
-            同步到简历
-          </el-button>
+            <FolderOpened class="w-3.5 h-3.5 text-blue-600 shrink-0" />
+            <span class="truncate font-mono">{{ basenameOfPath(draft.projectDir) }}</span>
+            <button
+              type="button"
+              class="text-slate-400 hover:text-rose-600 cursor-pointer shrink-0"
+              title="解绑目录"
+              @click="draft.projectDir = ''"
+            >
+              <Close class="w-3 h-3" />
+            </button>
+          </div>
+
+          <el-tooltip :content="draft.projectDir ? '更换本机代码目录' : '关联本机代码目录'" placement="bottom">
+            <el-button size="small" circle plain :icon="FolderOpened" @click="pickDirForDraft" />
+          </el-tooltip>
+
+          <el-tooltip content="导出 Markdown" placement="bottom">
+            <el-button size="small" circle plain :icon="Download" @click="exportMarkdown" />
+          </el-tooltip>
+
+          <el-tooltip :content="t('同步到简历', '同步到个人档案')" placement="bottom">
+            <el-button size="small" circle type="primary" plain :icon="Link" @click="openSyncResumeDialog" />
+          </el-tooltip>
+
+          <el-tooltip :content="aiPanelOpen ? '收起 AI 助手' : '打开 AI 助手'" placement="bottom">
+            <el-button
+              size="small"
+              circle
+              :type="aiPanelOpen ? 'primary' : 'default'"
+              :plain="!aiPanelOpen"
+              :icon="ChatDotRound"
+              @click="toggleAiPanel"
+            />
+          </el-tooltip>
         </div>
       </div>
 
-      <!-- 主体：默认「文档目录 + 超宽阅读正文」，呼出 AI 时自动收起目录，绝不挤压正文 -->
+      <!-- 主体：左侧「目录 / 大纲」可折叠栏 + 超宽阅读正文 + 可选右侧 AI 助手 -->
       <div class="flex gap-3.5 flex-1 min-h-0 overflow-hidden">
         <!-- 文档与档案主区 -->
-        <div class="flex-1 min-w-0 app-card p-4 flex flex-col gap-2.5 min-h-0 overflow-hidden">
-          <div class="flex items-center justify-between gap-2 pb-2 border-b border-slate-100 shrink-0">
-            <div class="flex items-center gap-1 bg-slate-100/85 p-1 rounded-xl">
-              <button
-                type="button"
-                class="px-3 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer flex items-center gap-1.5"
-                :class="leftTab === 'notes' ? 'bg-white text-blue-700 shadow-sm' : 'text-slate-600 hover:text-slate-900'"
-                @click="leftTab = 'notes'"
-              >
-                <Notebook class="w-3.5 h-3.5" />
-                项目文档 ({{ activeProject.docs.length }})
-              </button>
-              <button
-                type="button"
-                class="px-3 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer flex items-center gap-1.5"
-                :class="leftTab === 'profile' ? 'bg-white text-blue-700 shadow-sm' : 'text-slate-600 hover:text-slate-900'"
-                @click="leftTab = 'profile'"
-              >
-                <EditPen class="w-3.5 h-3.5" />
-                项目档案与亮点
-              </button>
-            </div>
-
-            <div class="flex items-center gap-2 min-w-0">
-              <div
-                v-if="draft.projectDir"
-                class="hidden xl:flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-blue-50/70 border border-blue-200/70 text-[11px] text-blue-800 max-w-[260px]"
-                :title="draft.projectDir"
-              >
-                <FolderOpened class="w-3.5 h-3.5 text-blue-600 shrink-0" />
-                <span class="truncate font-mono">{{ basenameOfPath(draft.projectDir) }}</span>
-                <button
-                  type="button"
-                  class="text-slate-400 hover:text-rose-600 cursor-pointer shrink-0"
-                  title="解绑目录"
-                  @click="draft.projectDir = ''"
-                >
-                  <Close class="w-3 h-3" />
-                </button>
-              </div>
-              <el-button size="small" plain :icon="FolderOpened" @click="pickDirForDraft">
-                {{ draft.projectDir ? '更换目录' : '关联本机目录' }}
-              </el-button>
-            </div>
-          </div>
-
-          <!-- Tab 1: 顶层「项目总览」+ 下方自定义业务分组 + 超宽阅读正文 -->
-          <div v-if="leftTab === 'notes'" class="flex-1 min-h-0 flex gap-4 overflow-hidden">
-            <!-- 左侧文档目录栏（可随时一键收起，打开 AI 时自动收起） -->
+        <div class="flex-1 min-w-0 app-card p-3.5 flex flex-col gap-2 min-h-0 overflow-hidden">
+          <!-- Tab 1: 左侧「目录 / 大纲」Tab 面板 + 右侧正文 -->
+          <div v-if="leftTab === 'notes'" class="flex-1 min-h-0 flex gap-3.5 overflow-hidden">
+            <!-- 左侧面板（Mojian 风格：顶部 Tab 切换「目录 / 大纲」，支持折叠） -->
             <div
               v-show="docTreeOpen"
-              class="w-52 xl:w-56 shrink-0 flex flex-col gap-2 border-r border-slate-100 pr-3 min-h-0"
+              class="w-56 xl:w-60 shrink-0 flex flex-col gap-2 border-r border-slate-100 pr-3 min-h-0"
             >
-              <div class="flex items-center gap-1.5 shrink-0">
-                <el-input
-                  v-model="docSearch"
-                  size="small"
-                  placeholder="搜索文档/分组..."
-                  :prefix-icon="Search"
-                  clearable
-                  class="flex-1"
-                />
-                <el-tooltip content="新建文档（顶层或自定义分组）" placement="top">
-                  <el-button size="small" type="primary" plain :icon="Plus" @click="openCreateDocModal('')" />
+              <!-- 左侧顶部 Tab 切换条 -->
+              <div class="flex items-center justify-between border-b border-slate-100 pb-1.5 shrink-0">
+                <div class="flex items-center gap-1">
+                  <button
+                    type="button"
+                    class="px-2.5 py-1 rounded-lg text-xs font-semibold transition cursor-pointer inline-flex items-center gap-1.5"
+                    :class="
+                      sidebarMode === 'files'
+                        ? 'text-blue-700 bg-blue-50/90'
+                        : 'text-slate-500 hover:text-slate-800 hover:bg-slate-50'
+                    "
+                    @click="sidebarMode = 'files'"
+                  >
+                    <Folder class="w-3.5 h-3.5" />
+                    <span>目录</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="px-2.5 py-1 rounded-lg text-xs font-semibold transition cursor-pointer inline-flex items-center gap-1.5"
+                    :class="
+                      sidebarMode === 'outline'
+                        ? 'text-blue-700 bg-blue-50/90'
+                        : 'text-slate-500 hover:text-slate-800 hover:bg-slate-50'
+                    "
+                    @click="sidebarMode = 'outline'"
+                  >
+                    <List class="w-3.5 h-3.5" />
+                    <span>大纲</span>
+                    <span v-if="outlineHeadings.length" class="text-[10px] font-mono opacity-70">
+                      {{ outlineHeadings.length }}
+                    </span>
+                  </button>
+                </div>
+
+                <el-tooltip v-if="sidebarMode === 'files'" content="新建文档" placement="top">
+                  <button
+                    type="button"
+                    class="w-6 h-6 rounded-md flex items-center justify-center text-blue-600 hover:bg-blue-50 transition cursor-pointer"
+                    @click="openCreateDocModal('')"
+                  >
+                    <Plus class="w-3.5 h-3.5" />
+                  </button>
                 </el-tooltip>
               </div>
 
-              <div class="flex-1 min-h-0 overflow-y-auto space-y-2 pr-0.5">
+              <!-- 左侧模式 A：文档目录树 -->
+              <template v-if="sidebarMode === 'files'">
+                <div class="shrink-0">
+                  <el-input
+                    v-model="docSearch"
+                    size="small"
+                    placeholder="搜索文档/分组..."
+                    :prefix-icon="Search"
+                    clearable
+                  />
+                </div>
+
+                <div class="flex-1 min-h-0 overflow-y-auto space-y-2 pr-0.5">
                 <!-- 顶层直出文档（默认即「项目总览」，无多余目录壳） -->
                 <div v-if="topLevelDocs.length" class="space-y-0.5">
                   <div
@@ -1492,11 +1693,70 @@ onBeforeUnmount(() => {
                   未找到匹配文档
                 </div>
               </div>
+              </template>
+
+              <!-- 左侧模式 B：文档大纲（H1-H6 折叠树 + 平滑跳转 + 当前章节高亮） -->
+              <template v-else>
+                <div
+                  v-if="outlineHeadings.length > 0"
+                  class="flex items-center justify-between px-1 shrink-0"
+                >
+                  <button
+                    type="button"
+                    class="text-[11px] text-slate-500 hover:text-blue-600 inline-flex items-center gap-1 cursor-pointer transition"
+                    @click="toggleAllOutlineNodes"
+                  >
+                    <el-icon :size="11">
+                      <ArrowRight v-if="allOutlineCollapsed" />
+                      <ArrowDown v-else />
+                    </el-icon>
+                    <span>{{ allOutlineCollapsed ? '展开全部' : '折叠全部' }}</span>
+                  </button>
+                  <span class="text-[10px] font-mono text-slate-400">H1–H6</span>
+                </div>
+
+                <div class="flex-1 min-h-0 overflow-y-auto space-y-0.5 pr-0.5">
+                  <div
+                    v-if="outlineHeadings.length === 0"
+                    class="text-[11px] text-slate-400 text-center py-8 leading-relaxed"
+                  >
+                    当前文档暂无 Markdown 标题<br />
+                    使用 <code class="px-1 py-0.5 rounded bg-slate-100 text-slate-600"># / ## / ###</code> 自动生成大纲
+                  </div>
+
+                  <div
+                    v-for="item in visibleOutlineHeadings"
+                    :key="item.id"
+                    class="flex items-center gap-1 rounded-lg py-1.5 pr-2 text-xs transition cursor-pointer"
+                    :class="
+                      activeOutlineIndex === item.index
+                        ? 'bg-blue-50 text-blue-700 font-semibold border border-blue-200/70'
+                        : 'text-slate-600 hover:bg-slate-50 hover:text-slate-900 border border-transparent'
+                    "
+                    :style="{ paddingLeft: `${8 + Math.max(0, item.level - minOutlineLevel) * 14}px` }"
+                    @click="scrollToOutlineHeading(item)"
+                  >
+                    <button
+                      v-if="item.hasChildren"
+                      type="button"
+                      class="w-4 h-4 rounded flex items-center justify-center text-slate-400 hover:text-blue-600 shrink-0 cursor-pointer"
+                      @click.stop="toggleOutlineNode(item.index)"
+                    >
+                      <el-icon :size="11">
+                        <ArrowRight v-if="collapsedOutlineMap[item.index]" />
+                        <ArrowDown v-else />
+                      </el-icon>
+                    </button>
+                    <span v-else class="w-4 shrink-0" />
+                    <span class="truncate" :title="item.text">{{ item.text }}</span>
+                  </div>
+                </div>
+              </template>
             </div>
 
             <!-- 右侧超宽文档正文阅读/编辑主区 -->
-            <div v-if="activeDoc" class="flex-1 min-w-0 flex flex-col gap-2.5 min-h-0 overflow-hidden">
-              <div class="flex flex-wrap items-center justify-between gap-2 pb-1.5 border-b border-slate-100 shrink-0">
+            <div v-if="activeDoc" class="flex-1 min-w-0 flex flex-col gap-2 min-h-0 overflow-hidden">
+              <div class="flex items-center justify-between gap-2 pb-1.5 border-b border-slate-100 shrink-0">
                 <div class="flex items-center gap-2 min-w-0">
                   <span
                     v-if="activeDoc.group"
@@ -1505,79 +1765,90 @@ onBeforeUnmount(() => {
                     {{ activeDoc.group }}
                   </span>
                   <span class="font-bold text-base text-slate-900 truncate">{{ activeDoc.title }}</span>
-                  <button
-                    type="button"
-                    class="p-1 rounded-md text-slate-400 hover:text-blue-600 hover:bg-blue-50 transition cursor-pointer"
-                    title="修改标题或所属分组"
-                    @click="openEditDocModal(activeDoc)"
-                  >
-                    <EditPen class="w-3.5 h-3.5" />
-                  </button>
+                  <el-tooltip content="修改标题或所属分组" placement="top">
+                    <button
+                      type="button"
+                      class="p-1 rounded-md text-slate-400 hover:text-blue-600 hover:bg-blue-50 transition cursor-pointer"
+                      @click="openEditDocModal(activeDoc)"
+                    >
+                      <EditPen class="w-3.5 h-3.5" />
+                    </button>
+                  </el-tooltip>
                 </div>
 
-                <div class="flex items-center gap-1.5 flex-wrap shrink-0">
-                  <el-button
+                <!-- 文档操作全部纯图标 + Tooltip -->
+                <div class="flex items-center gap-1.5 shrink-0">
+                  <el-tooltip v-if="activeDocSnapshots.length > 0" content="撤回上次写入" placement="bottom">
+                    <el-button
+                      size="small"
+                      circle
+                      type="warning"
+                      plain
+                      :icon="RefreshLeft"
+                      @click="handleUndoLastWrite()"
+                    />
+                  </el-tooltip>
+                  <el-tooltip
                     v-if="activeDocSnapshots.length > 0"
-                    size="small"
-                    type="warning"
-                    plain
-                    :icon="RefreshLeft"
-                    @click="handleUndoLastWrite()"
+                    :content="`历史版本 (${activeDocSnapshots.length})`"
+                    placement="bottom"
                   >
-                    撤回上次写入
-                  </el-button>
-                  <el-button
-                    v-if="activeDocSnapshots.length > 0"
-                    size="small"
-                    plain
-                    :icon="Clock"
-                    @click="snapshotDialogVisible = true"
-                  >
-                    历史版本 ({{ activeDocSnapshots.length }})
-                  </el-button>
-                  <el-button
-                    v-if="editingDoc"
-                    size="small"
-                    plain
-                    :icon="Share"
-                    @click="insertMermaidTemplate('flowchart')"
-                  >
-                    插入流程图模板
-                  </el-button>
-                  <el-button
-                    v-if="editingDoc"
-                    size="small"
-                    plain
-                    :icon="Grid"
-                    @click="insertMermaidTemplate('er')"
-                  >
-                    插入业务表 ER 图模板
-                  </el-button>
-                  <el-button
-                    size="small"
-                    :type="editingDoc ? 'primary' : 'default'"
-                    :plain="editingDoc"
-                    :icon="editingDoc ? Check : EditPen"
-                    @click="editingDoc = !editingDoc"
-                  >
-                    {{ editingDoc ? '完成预览' : '编辑文档' }}
-                  </el-button>
+                    <el-button
+                      size="small"
+                      circle
+                      plain
+                      :icon="Clock"
+                      @click="snapshotDialogVisible = true"
+                    />
+                  </el-tooltip>
+                  <el-tooltip v-if="editingDoc" content="插入流程图模板" placement="bottom">
+                    <el-button
+                      size="small"
+                      circle
+                      plain
+                      :icon="Share"
+                      @click="insertMermaidTemplate('flowchart')"
+                    />
+                  </el-tooltip>
+                  <el-tooltip v-if="editingDoc" content="插入业务表 ER 图模板" placement="bottom">
+                    <el-button
+                      size="small"
+                      circle
+                      plain
+                      :icon="Grid"
+                      @click="insertMermaidTemplate('er')"
+                    />
+                  </el-tooltip>
+                  <el-tooltip :content="editingDoc ? '完成预览' : '编辑文档'" placement="bottom">
+                    <el-button
+                      size="small"
+                      circle
+                      :type="editingDoc ? 'primary' : 'default'"
+                      :plain="!editingDoc"
+                      :icon="editingDoc ? Check : EditPen"
+                      @click="editingDoc = !editingDoc"
+                    />
+                  </el-tooltip>
                 </div>
               </div>
 
-              <div class="flex-1 min-h-0 overflow-y-auto pr-1">
+              <div
+                ref="docScrollRef"
+                class="flex-1 min-h-0 overflow-y-auto pr-1"
+                @scroll="handleDocScroll"
+              >
                 <el-input
                   v-if="editingDoc"
                   v-model="activeDocContent"
                   type="textarea"
                   :autosize="{ minRows: 20, maxRows: 50 }"
-                  placeholder="支持 Markdown 与 ```mermaid 流程图 / erDiagram 业务表关系图，点击上方「完成预览」查看渲染效果..."
+                  placeholder="支持 Markdown 与 ```mermaid 流程图 / erDiagram 业务表关系图，点击右上角勾选图标查看渲染效果..."
                 />
                 <div
                   v-else-if="activeDocContent.trim()"
                   class="rounded-2xl bg-white border border-slate-200/80 px-7 py-6 max-w-4xl mx-auto"
                 >
-                  <MarkdownWithMermaid :content="activeDocContent" />
+                  <MarkdownWithMermaid :content="activeDocContent" heading-id-prefix="proj-heading-" />
                 </div>
                 <div
                   v-else

@@ -23,6 +23,7 @@ import {
   type JobRecord,
 } from '../utils/jobStore';
 import { loadProjects, type ProjectRecord } from '../utils/projectStore';
+import { useStealthStore } from '../utils/stealthStore';
 import { resumeToPlainText, type ResumeContent } from '../utils/resumeTemplates';
 
 const emit = defineEmits<{
@@ -227,6 +228,7 @@ function practicePredicted(q: JobPredictedQuestion) {
   emit('practice', q.title);
 }
 
+const { t } = useStealthStore();
 onMounted(refreshAll);
 onActivated(refreshAll);
 </script>
@@ -235,9 +237,9 @@ onActivated(refreshAll);
   <div class="max-w-6xl mx-auto p-6 space-y-5">
     <header class="app-card px-5 py-4 flex flex-wrap justify-between items-center gap-3">
       <div>
-        <h1 class="text-2xl font-bold text-slate-900">求职管理</h1>
+        <h1 class="text-2xl font-bold text-slate-900">{{ t('求职管理', '事项追踪') }}</h1>
         <p class="text-xs text-slate-500 mt-1">
-          共 {{ jobs.length }} 个投递岗位 · 跟踪面试进度、关联简历与项目，并用 AI 按 JD 一键押题
+          {{ t(`共 ${jobs.length} 个投递岗位 · 跟踪面试进度、关联简历与项目，并用 AI 按 JD 一键押题`, `共 ${jobs.length} 条记录 · 跟踪进展、关联档案与项目文档`) }}
         </p>
       </div>
       <div class="flex items-center gap-2.5">
@@ -248,7 +250,7 @@ onActivated(refreshAll);
           clearable
           style="width: 220px"
         />
-        <el-button type="primary" :icon="Plus" @click="openEditor()">添加岗位</el-button>
+        <el-button type="primary" :icon="Plus" @click="openEditor()">{{ t('添加岗位', '新建事项') }}</el-button>
       </div>
     </header>
 

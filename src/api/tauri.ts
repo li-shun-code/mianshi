@@ -532,9 +532,23 @@ export const tauriApi = {
 
   // GitHub Releases Auto-Updater
   getAppVersion: () => invoke<string>('get_app_version'),
-  checkGithubUpdate: () => invoke<UpdateCheckResult>('check_github_update'),
-  downloadAndInstallUpdate: (downloadUrl: string, assetName: string) =>
-    invoke<string>('download_and_install_update', { downloadUrl, assetName }),
+  checkGithubUpdate: (proxyMode?: string, customProxy?: string) =>
+    invoke<UpdateCheckResult>('check_github_update', {
+      proxyMode: proxyMode ?? 'auto',
+      customProxy: customProxy ?? null,
+    }),
+  downloadAndInstallUpdate: (
+    downloadUrl: string,
+    assetName: string,
+    proxyMode?: string,
+    customProxy?: string,
+  ) =>
+    invoke<string>('download_and_install_update', {
+      downloadUrl,
+      assetName,
+      proxyMode: proxyMode ?? 'auto',
+      customProxy: customProxy ?? null,
+    }),
   openExternalUrl: (url: string) => invoke<void>('open_external_url', { url }),
   onUpdateDownloadProgress: (cb: (payload: UpdateDownloadProgress) => void): Promise<UnlistenFn> =>
     listen<UpdateDownloadProgress>('update-download-progress', (ev) => cb(ev.payload)),
