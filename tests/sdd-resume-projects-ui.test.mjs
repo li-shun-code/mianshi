@@ -242,19 +242,17 @@ test('AC-6: projectStore supports CRUD, note appending, and bidirectional resume
   assert.equal(mod.loadProjects(storage).length, 0);
 });
 
-// AC-7: App.vue 集成项目文件夹工作区与主对话舞台，ProjectsView 纯对话式 AI + 同步到简历，ResumeView 支持从项目库导入
-test('AC-7: App.vue mounts AssistantWorkspaceView & projects sidebar, ProjectsView provides conversational AI & resume sync, ResumeView imports from project library', () => {
+// AC-7: App.vue 集成项目文件夹工作区与主对话舞台，AssistantWorkspaceView 承接纯对话式 AI 文档操作，ResumeView 支持从项目库导入
+test('AC-7: App.vue mounts AssistantWorkspaceView & projects sidebar, AssistantWorkspaceView provides conversational AI doc actions, ResumeView imports from project library', () => {
   const app = readSrc('App.vue');
   assert.match(app, /新建项目/, 'App.vue should provide project folder management in sidebar');
   assert.match(app, /AssistantWorkspaceView/, 'App.vue should import and render AssistantWorkspaceView');
 
-  const projectsPath = path.join(SRC, 'views/ProjectsView.vue');
-  assert.ok(fs.existsSync(projectsPath), 'src/views/ProjectsView.vue must exist');
-  const projectsVue = fs.readFileSync(projectsPath, 'utf8');
-  assert.match(projectsVue, /applyProjectAiActions/, 'ProjectsView should auto-apply AI workspace document/directory actions');
-  assert.match(projectsVue, /同步到简历/, 'ProjectsView should support syncing project to resume');
-  assert.match(projectsVue, /<el-drawer[\s\S]*direction="ltr"/, 'ProjectsView should have left history drawer');
-  assert.doesNotMatch(projectsVue, /一键扫描/, 'ProjectsView must not include one-click scan button per DEC-005');
+  assert.equal(fs.existsSync(path.join(SRC, 'views/ProjectsView.vue')), false, 'Legacy unused ProjectsView.vue should remain deleted per DEC-002');
+  const wsVue = readSrc('views/AssistantWorkspaceView.vue');
+  assert.match(wsVue, /applyProjectAiActions/, 'AssistantWorkspaceView should apply AI workspace document/directory actions');
+  assert.match(wsVue, /confirmPendingActions/, 'AssistantWorkspaceView should support confirming pending AI doc actions');
+  assert.doesNotMatch(wsVue, /一键扫描/, 'AssistantWorkspaceView must not include one-click scan button');
 
   const resumeVue = readSrc('views/ResumeView.vue');
   assert.match(resumeVue, /从项目库导入/, 'ResumeView should support importing project from project library');

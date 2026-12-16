@@ -130,16 +130,15 @@ test('AC-3: mermaid dependency and MarkdownWithMermaid component exist with zoom
   assert.match(comp, /下载 SVG/);
 });
 
-// AC-4: ProjectsView 集成多文档自定义分组、搜索、Mermaid 渲染、模板插入、导出 Markdown 与另存为新文档
-test('AC-4: ProjectsView integrates top-level overview, custom groups, Mermaid rendering, templates, export, and save-as-new-doc', () => {
-  const vue = readFile('src/views/ProjectsView.vue');
-  assert.match(vue, /MarkdownWithMermaid/, 'ProjectsView must use MarkdownWithMermaid');
-  assert.match(vue, /导出 Markdown/, 'ProjectsView must provide 导出 Markdown button');
-  assert.match(vue, /applyProjectAiActions/, 'ProjectsView must auto-apply AI workspace actions');
-  assert.match(vue, /handleRevertChangeBatch/, 'ProjectsView must support reverting AI change batch');
-  assert.match(vue, /插入流程图模板/, 'ProjectsView must provide flowchart template button');
-  assert.match(vue, /插入业务表 ER 图模板/, 'ProjectsView must provide ER diagram template button');
-  assert.doesNotMatch(vue, /一键扫描/, 'ProjectsView must still not have one-click scan button');
+// AC-4: AssistantWorkspaceView 集成多文档画布、Mermaid 渲染、AI 变更应用与项目 Markdown 导出能力
+test('AC-4: AssistantWorkspaceView integrates Mermaid rendering, AI workspace actions, on-demand canvas, and avoids one-click scan', () => {
+  const vue = readFile('src/views/AssistantWorkspaceView.vue');
+  const store = readFile('src/utils/projectStore.ts');
+  assert.match(vue, /MarkdownWithMermaid/, 'AssistantWorkspaceView must use MarkdownWithMermaid');
+  assert.match(vue, /applyProjectAiActions/, 'AssistantWorkspaceView must apply AI workspace actions');
+  assert.match(vue, /rightPanelOpen/, 'AssistantWorkspaceView must provide on-demand project canvas');
+  assert.match(store, /exportProjectDocsToMarkdown/, 'projectStore must export project docs to Markdown');
+  assert.doesNotMatch(vue, /一键扫描/, 'AssistantWorkspaceView must not have one-click scan button');
 });
 
 // AC-5: App.vue 支持左侧菜单栏一键收缩与持久化

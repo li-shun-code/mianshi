@@ -85,7 +85,15 @@ const webStatus = ref<WebServerStatus>({
   allowLan: localStorage.getItem(WEB_LAN_KEY) === '1',
   localUrl: `http://127.0.0.1:${Number(localStorage.getItem(WEB_PORT_KEY) || 19420) || 19420}`,
   lanUrl: null,
+  accessToken: '',
 });
+
+function buildAuthorizedWebUrl(baseUrl: string): string {
+  const token = (webStatus.value.accessToken || '').trim();
+  if (!token) return baseUrl;
+  const encoded = encodeURIComponent(token);
+  return baseUrl.includes('?') ? `${baseUrl}&token=${encoded}` : `${baseUrl}?token=${encoded}`;
+}
 const webPort = ref<number>(webStatus.value.port);
 const webAllowLan = ref<boolean>(webStatus.value.allowLan);
 
@@ -158,20 +166,33 @@ async function applyWebConfigAndRestart() {
 }
 
 async function copyWebUrl(url: string) {
+  const target = buildAuthorizedWebUrl(url);
   try {
-    await navigator.clipboard.writeText(url);
-    ElMessage.success(`已复制地址：${url}`);
+    await navigator.clipboard.writeText(target);
+    ElMessage.success('已复制带鉴权令牌的访问地址');
+  } catch {
+    ElMessage.warning('复制失败，请手动选中复制');
+  }
+}
+
+async function copyAccessToken() {
+  const token = (webStatus.value.accessToken || '').trim();
+  if (!token) return;
+  try {
+    await navigator.clipboard.writeText(token);
+    ElMessage.success('已复制访问令牌（Token）');
   } catch {
     ElMessage.warning('复制失败，请手动选中复制');
   }
 }
 
 async function openWebInBrowser(url: string) {
+  const target = buildAuthorizedWebUrl(url);
   try {
     if (inDesktop) {
       await tauriApi.syncWebKvSet(collectWorkspaceKv());
     }
-    await tauriApi.openExternalUrl(url);
+    await tauriApi.openExternalUrl(target);
   } catch (e: unknown) {
     ElMessage.error(String(e));
   }
@@ -378,7 +399,7 @@ const navTabs: Array<{ key: SettingsTabKey; label: string; desc: string }> = [
           </div>
 
           <div v-if="webStatus.running" class="rounded-2xl border border-emerald-200/80 bg-emerald-50/40 p-4 space-y-3">
-            <div class="text-xs font-bold text-emerald-800">访问地址（点击直接打开）</div>
+            <div class="text-xs font-bold text-emerald-800">访问地址（已启用全局访问令牌保护）</div>
             <div class="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-white border border-emerald-200/70 px-3.5 py-2.5">
               <div class="flex items-center gap-2 min-w-0">
                 <el-icon class="text-emerald-600 shrink-0"><Link /></el-icon>
@@ -386,7 +407,7 @@ const navTabs: Array<{ key: SettingsTabKey; label: string; desc: string }> = [
               </div>
               <div class="flex items-center gap-1.5 shrink-0">
                 <el-button size="small" plain :icon="CopyDocument" @click="copyWebUrl(webStatus.localUrl)">
-                  复制
+                  复制安全链接
                 </el-button>
                 <el-button size="small" type="primary" @click="openWebInBrowser(webStatus.localUrl)">
                   在浏览器打开
@@ -402,7 +423,19 @@ const navTabs: Array<{ key: SettingsTabKey; label: string; desc: string }> = [
                 <span class="font-mono text-xs text-slate-700 truncate">{{ webStatus.lanUrl }}</span>
               </div>
               <el-button size="small" plain :icon="CopyDocument" @click="copyWebUrl(webStatus.lanUrl)">
-                复制局域网地址
+                复制局域网安全链接
+              </el-button>
+            </div>
+            <div
+              v-if="webStatus.accessToken"
+              class="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-white border border-slate-200 px-3.5 py-2"
+            >
+              <div class="flex items-center gap-2 min-w-0">
+                <span class="text-[11px] text-slate-500 shrink-0">访问令牌：</span>
+                <span class="font-mono text-[11px] text-slate-700 truncate">{{ webStatus.accessToken }}</span>
+              </div>
+              <el-button size="small" plain :icon="CopyDocument" @click="copyAccessToken">
+                复制令牌
               </el-button>
             </div>
           </div>

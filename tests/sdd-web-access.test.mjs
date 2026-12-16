@@ -31,7 +31,8 @@ test('Embedded Rust Web/SSE server serves bundled assets, /api/invoke, /api/even
 test('Frontend tauri.ts transparently bridges invoke/listen to HTTP/SSE in browser runtime', () => {
   const tauriTs = readFile('src/api/tauri.ts');
   assert.match(tauriTs, /export function isTauriRuntime/);
-  assert.match(tauriTs, /new EventSource\('\/api\/events'\)/);
+  assert.match(tauriTs, /new EventSource\(/);
+  assert.match(tauriTs, /\/api\/events/);
   assert.match(tauriTs, /\/api\/invoke\/\$\{encodeURIComponent\(cmd\)\}/);
   assert.match(tauriTs, /startWebServer/);
   assert.match(tauriTs, /syncWebKvGet/);

@@ -102,11 +102,11 @@ watch(
   <el-dialog
     v-model="visible"
     title="多引擎分工协同（参考 T3 Code 控制面）"
-    width="720px"
-    top="7vh"
+    width="min(720px, 92vw)"
+    top="4vh"
     destroy-on-close
   >
-    <div class="space-y-4">
+    <div class="space-y-4 max-h-[62vh] overflow-y-auto pr-1">
       <div class="rounded-xl bg-[#F7F8FA] border border-slate-200/80 p-3 text-xs text-slate-600 leading-relaxed">
         为不同职责阶段绑定不同引擎（如 <strong class="text-[#1F2937]">Claude Code 架构规划 → Codex 编码实现 → Pi/API 红队审查</strong>）。系统会自动按顺序无感热切换引擎、传递前序产出，完成后自动恢复你的原主引擎。
       </div>

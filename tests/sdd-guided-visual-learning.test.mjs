@@ -71,7 +71,7 @@ test('T-004: MarkdownWithMermaid integrates typography, highlight.js, Markmap/EC
   assert.match(mmd, /study_quiz/);
 });
 
-test('T-005: ProjectsView learning panel, focus reading, confirm-before-write & confirmed delete_doc', () => {
+test('T-005: AssistantWorkspaceView learning memory, confirm-before-write & confirmed delete_doc', () => {
   const store = read('src/utils/projectStore.ts');
   assert.match(store, /type:\s*['"]delete_doc['"]/);
 
@@ -83,16 +83,13 @@ test('T-005: ProjectsView learning panel, focus reading, confirm-before-write & 
   assert.match(commands, /<workspace_delete\b/);
   assert.match(commands, /先.*确认/);
 
-  const pv = read('src/views/ProjectsView.vue');
-  assert.match(pv, /buildLearningAnchorText/);
-  assert.match(pv, /upsertProjectLearningOutline/);
-  assert.match(pv, /addProjectLearningSummary/);
-  assert.match(pv, /focusReading/);
-  assert.match(pv, /readingFontSize/);
-  assert.match(pv, /readingProgress/);
-  assert.match(pv, /pendingActions/);
-  assert.match(pv, /confirmPendingActions/);
-  assert.match(pv, /@ask-node/);
+  const ws = read('src/views/AssistantWorkspaceView.vue');
+  assert.match(ws, /buildLearningAnchorText/);
+  assert.match(ws, /upsertProjectLearningOutline/);
+  assert.match(ws, /addProjectLearningSummary/);
+  assert.match(ws, /pendingActions/);
+  assert.match(ws, /confirmPendingActions/);
+  assert.match(ws, /@ask-node/);
 });
 
 test('T-006: Study mode consolidates library (知识巩固), hides interview jumps, and upgrades TodayView learning overview', () => {

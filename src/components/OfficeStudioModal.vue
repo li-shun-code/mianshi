@@ -2,12 +2,12 @@
   <el-dialog
     :model-value="modelValue"
     title="办公文档工坊（纯本地 PPT / Word / Excel）"
-    width="1020px"
+    width="min(1020px, 94vw)"
     top="4vh"
     :close-on-click-modal="false"
     @update:model-value="(val: boolean) => emit('update:modelValue', val)"
   >
-    <div class="office-studio text-[#0F172A]">
+    <div class="office-studio text-[#0F172A] max-h-[74vh] overflow-y-auto pr-1">
       <!-- 顶部模式切换 -->
       <div class="mb-4 flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 pb-3">
         <div class="flex items-center gap-2">

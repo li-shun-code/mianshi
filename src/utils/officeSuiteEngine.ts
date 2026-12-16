@@ -75,7 +75,9 @@ export interface ParsedOfficeSheet {
 export interface ParsedOfficeDocument {
   fileName: string;
   kind: OfficeDocKind;
+  format?: OfficeDocKind;
   plainText: string;
+  markdown?: string;
   summary: string;
   slides: ParsedOfficeSlide[];
   sheets: ParsedOfficeSheet[];
@@ -1206,6 +1208,47 @@ function colRefToIndex(ref: string): number {
   return Math.max(0, idx - 1);
 }
 
+function unescapePdfLiteralString(raw: string): string {
+  return raw
+    .replace(/\\([()\\])/g, '$1')
+    .replace(/\\n/g, '\n')
+    .replace(/\\r/g, '\r')
+    .replace(/\\t/g, '\t')
+    .replace(/\\([0-7]{1,3})/g, (_, oct) => String.fromCharCode(parseInt(oct, 8)));
+}
+
+function extractPdfTextInBrowser(bytes: Uint8Array): string[] {
+  let latin1 = '';
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    latin1 += String.fromCharCode(...bytes.subarray(i, Math.min(i + chunkSize, bytes.length)));
+  }
+
+  const extracted: string[] = [];
+  // 1) 提取 PDF 文本算子 (...) Tj 与 [...] TJ
+  const tjRe = /\(((?:\\.|[^\\()])*)\)\s*Tj\b/g;
+  let m: RegExpExecArray | null;
+  while ((m = tjRe.exec(latin1)) !== null) {
+    const text = unescapePdfLiteralString(m[1]).replace(/[\x00-\x08\x0B\x0C\x0E-\x1F]/g, '').trim();
+    if (text) extracted.push(text);
+  }
+
+  const tjArrayRe = /\[([\s\S]*?)\]\s*TJ\b/g;
+  while ((m = tjArrayRe.exec(latin1)) !== null) {
+    const inner = m[1];
+    const parts: string[] = [];
+    const litRe = /\(((?:\\.|[^\\()])*)\)/g;
+    let lm: RegExpExecArray | null;
+    while ((lm = litRe.exec(inner)) !== null) {
+      parts.push(unescapePdfLiteralString(lm[1]));
+    }
+    const joined = parts.join('').replace(/[\x00-\x08\x0B\x0C\x0E-\x1F]/g, '').trim();
+    if (joined) extracted.push(joined);
+  }
+
+  return extracted;
+}
+
 export async function parseOfficeBuffer(fileName: string, bytes: Uint8Array): Promise<ParsedOfficeDocument> {
   if (!bytes || bytes.length === 0) {
     throw new Error('文件内容为空，无法解析');
@@ -1225,14 +1268,50 @@ export async function parseOfficeBuffer(fileName: string, bytes: Uint8Array): Pr
       headers.length ? `| ${headers.map(() => '---').join(' | ')} |` : '',
       ...rows.slice(0, 200).map((r) => `| ${r.join(' | ')} |`),
     ].filter(Boolean);
+    const md = mdLines.join('\n');
     return {
       fileName,
       kind: 'csv',
-      plainText: mdLines.join('\n'),
+      format: 'csv',
+      plainText: md,
+      markdown: md,
       summary: `CSV 表格：${headers.length} 列 × ${rows.length} 行数据`,
       slides: [],
       sheets: [{ name: fileName.replace(/\.csv$/i, '') || 'Sheet1', headers, rows }],
       paragraphs: [],
+    };
+  }
+
+  if (lower.endsWith('.pdf')) {
+    const paragraphs = extractPdfTextInBrowser(bytes);
+    if (paragraphs.length > 0) {
+      const plainText = paragraphs.join('\n\n');
+      const markdown = `# ${fileName}\n\n${plainText}`;
+      return {
+        fileName,
+        kind: 'pdf',
+        format: 'pdf',
+        plainText,
+        markdown,
+        summary: `PDF 文档（浏览器轻量解析）：共提取 ${paragraphs.length} 段可读文本`,
+        slides: [],
+        sheets: [],
+        paragraphs,
+      };
+    }
+    const fallbackText =
+      `未能从《${fileName}》直接提取明文文本（可能是扫描件、加密或压缩字体流 PDF）。` +
+      '建议在 DevNote Studio 桌面端（Tauri 本地 PDF 解析引擎）中打开此文件，或先导出为纯文本/Markdown 后再导入。';
+    return {
+      fileName,
+      kind: 'pdf',
+      format: 'pdf',
+      plainText: fallbackText,
+      markdown: `# ${fileName}\n\n> ${fallbackText}`,
+      summary: 'PDF 文档（未检测到明文文本流，建议使用桌面端解析）',
+      slides: [],
+      sheets: [],
+      paragraphs: [fallbackText],
     };
   }
 

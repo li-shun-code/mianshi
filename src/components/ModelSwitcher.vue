@@ -220,7 +220,7 @@ async function toggleProviderModels(p: AiProviderView, force = false) {
 }
 
 onMounted(() => {
-  void ensureProvidersLoaded();
+  void ensureProvidersLoaded().catch(() => {});
   window.addEventListener('devnote:model-capabilities-updated', bumpCapTick);
 });
 

@@ -1,3 +1,4 @@
+use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -38,13 +39,115 @@ pub struct WebServerStatus {
     pub allow_lan: bool,
     pub local_url: String,
     pub lan_url: Option<String>,
+    pub access_token: String,
 }
 
 struct RunningServer {
     host: String,
     port: u16,
     allow_lan: bool,
+    access_token: String,
     shutdown_tx: oneshot::Sender<()>,
+}
+
+fn generate_access_token() -> String {
+    let mut buf = [0u8; 24];
+    rand::thread_rng().fill_bytes(&mut buf);
+    let mut hex = String::with_capacity(48);
+    for b in buf {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{:02x}", b);
+    }
+    hex
+}
+
+fn extract_request_token(path: &str, headers: &HashMap<String, String>) -> Option<String> {
+    if let Some(tok) = headers.get("x-devnote-token") {
+        let trimmed = tok.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    if let Some(auth) = headers.get("authorization") {
+        let trimmed = auth.trim();
+        if trimmed.len() > 7 && trimmed[..7].eq_ignore_ascii_case("bearer ") {
+            let tok = trimmed[7..].trim();
+            if !tok.is_empty() {
+                return Some(tok.to_string());
+            }
+        }
+    }
+    if let Some(query) = path.split('?').nth(1) {
+        for pair in query.split('&') {
+            if let Some((k, v)) = pair.split_once('=') {
+                if k == "token" {
+                    let trimmed = v.trim();
+                    if !trimmed.is_empty() {
+                        return Some(trimmed.to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn is_token_authorized(expected: &str, provided: Option<&str>) -> bool {
+    if expected.is_empty() {
+        return false;
+    }
+    let Some(cand) = provided else {
+        return false;
+    };
+    let a = expected.as_bytes();
+    let b = cand.as_bytes();
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff: u8 = 0;
+    for i in 0..a.len() {
+        diff |= a[i] ^ b[i];
+    }
+    diff == 0
+}
+
+fn is_private_lan_ipv4(ip: Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    octets[0] == 10
+        || (octets[0] == 172 && (16..=31).contains(&octets[1]))
+        || (octets[0] == 192 && octets[1] == 168)
+}
+
+fn resolve_allowed_cors_origin(origin: Option<&str>, allow_lan: bool) -> Option<String> {
+    let raw = origin?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let (scheme, rest) = raw.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return None;
+    }
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.is_empty() {
+        return None;
+    }
+    let host = if authority.starts_with('[') {
+        authority.split(']').next().map(|h| format!("{h}]")).unwrap_or_default()
+    } else {
+        authority.split(':').next().unwrap_or("").to_ascii_lowercase()
+    };
+    let is_loopback = host == "127.0.0.1" || host == "localhost" || host == "[::1]" || host == "tauri.localhost";
+    if is_loopback {
+        return Some(raw.to_string());
+    }
+    if allow_lan {
+        if let Ok(ip) = host.parse::<Ipv4Addr>() {
+            if is_private_lan_ipv4(ip) {
+                return Some(raw.to_string());
+            }
+        }
+    }
+    None
 }
 
 pub struct WebServerState {
@@ -106,6 +209,18 @@ impl WebServerState {
         std::fs::write(&self.kv_path, body).map_err(|e| e.to_string())
     }
 
+    pub fn active_auth_context(&self) -> (String, bool) {
+        let guard = match self.inner.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some(ref srv) = *guard {
+            (srv.access_token.clone(), srv.allow_lan)
+        } else {
+            (String::new(), false)
+        }
+    }
+
     pub fn status(&self) -> WebServerStatus {
         let guard = self.inner.lock().unwrap();
         if let Some(ref srv) = *guard {
@@ -121,6 +236,7 @@ impl WebServerState {
                 allow_lan: srv.allow_lan,
                 local_url: format!("http://127.0.0.1:{}", srv.port),
                 lan_url,
+                access_token: srv.access_token.clone(),
             }
         } else {
             WebServerStatus {
@@ -130,6 +246,7 @@ impl WebServerState {
                 allow_lan: false,
                 local_url: "http://127.0.0.1:19420".to_string(),
                 lan_url: None,
+                access_token: String::new(),
             }
         }
     }
@@ -164,6 +281,7 @@ pub async fn start_server(
         .await
         .map_err(|e| format!("无法监听端口 {port}（可能已被占用）: {e}"))?;
 
+    let access_token = generate_access_token();
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
     {
         let mut guard = state.inner.lock().unwrap();
@@ -171,6 +289,7 @@ pub async fn start_server(
             host: host.to_string(),
             port,
             allow_lan,
+            access_token,
             shutdown_tx,
         });
     }
@@ -209,7 +328,9 @@ pub fn stop_server(app: &AppHandle) -> WebServerStatus {
     state.status()
 }
 
-async fn read_http_request(stream: &mut TcpStream) -> Result<(String, String, Vec<u8>), String> {
+async fn read_http_request(
+    stream: &mut TcpStream,
+) -> Result<(String, String, HashMap<String, String>, Vec<u8>), String> {
     let mut buf = Vec::with_capacity(4096);
     let mut tmp = [0u8; 4096];
     let header_end;
@@ -235,12 +356,16 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<(String, String, Ve
     let method = parts.next().unwrap_or("GET").to_string();
     let path = parts.next().unwrap_or("/").to_string();
 
+    let mut headers = HashMap::new();
     let mut content_len: usize = 0;
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("content-length") {
-                content_len = v.trim().parse::<usize>().unwrap_or(0);
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim().to_string();
+            if key == "content-length" {
+                content_len = val.parse::<usize>().unwrap_or(0);
             }
+            headers.insert(key, val);
         }
     }
 
@@ -254,7 +379,7 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<(String, String, Ve
     }
     body.truncate(content_len.min(body.len()));
 
-    Ok((method, path, body))
+    Ok((method, path, headers, body))
 }
 
 async fn write_response(
@@ -263,14 +388,19 @@ async fn write_response(
     status_text: &str,
     content_type: &str,
     body: &[u8],
+    allowed_origin: Option<&str>,
 ) -> Result<(), String> {
+    let cors_line = match allowed_origin {
+        Some(origin) => format!("Access-Control-Allow-Origin: {origin}\r\nVary: Origin\r\n"),
+        None => String::new(),
+    };
     let header = format!(
         "HTTP/1.1 {status} {status_text}\r\n\
          Content-Type: {content_type}\r\n\
          Content-Length: {}\r\n\
-         Access-Control-Allow-Origin: *\r\n\
+         {cors_line}\
          Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
-         Access-Control-Allow-Headers: Content-Type\r\n\
+         Access-Control-Allow-Headers: Content-Type, Authorization, X-DevNote-Token\r\n\
          Cache-Control: no-cache\r\n\
          Connection: close\r\n\r\n",
         body.len()
@@ -340,13 +470,23 @@ fn load_static_asset(app: &AppHandle, req_path: &str) -> Option<(Vec<u8>, &'stat
     None
 }
 
-async fn handle_sse(mut stream: TcpStream, app: Arc<AppHandle>) -> Result<(), String> {
-    let header = "HTTP/1.1 200 OK\r\n\
+async fn handle_sse(
+    mut stream: TcpStream,
+    app: Arc<AppHandle>,
+    allowed_origin: Option<&str>,
+) -> Result<(), String> {
+    let cors_line = match allowed_origin {
+        Some(origin) => format!("Access-Control-Allow-Origin: {origin}\r\nVary: Origin\r\n"),
+        None => String::new(),
+    };
+    let header = format!(
+        "HTTP/1.1 200 OK\r\n\
         Content-Type: text/event-stream; charset=utf-8\r\n\
         Cache-Control: no-cache\r\n\
-        Access-Control-Allow-Origin: *\r\n\
+        {cors_line}\
         Connection: keep-alive\r\n\r\n\
-        : connected\n\n";
+        : connected\n\n"
+    );
     stream.write_all(header.as_bytes()).await.map_err(|e| e.to_string())?;
     let _ = stream.flush().await;
 
@@ -378,30 +518,56 @@ async fn handle_sse(mut stream: TcpStream, app: Arc<AppHandle>) -> Result<(), St
 }
 
 async fn handle_connection(mut stream: TcpStream, app: Arc<AppHandle>) -> Result<(), String> {
-    let (method, path, body) = read_http_request(&mut stream).await?;
+    let (method, path, headers, body) = read_http_request(&mut stream).await?;
+    let (expected_token, allow_lan) = app.state::<WebServerState>().active_auth_context();
+    let allowed_origin = resolve_allowed_cors_origin(
+        headers.get("origin").map(|s| s.as_str()),
+        allow_lan,
+    );
+    let cors_ref = allowed_origin.as_deref();
 
     if method == "OPTIONS" {
-        return write_response(&mut stream, 204, "No Content", "text/plain", b"").await;
+        return write_response(&mut stream, 204, "No Content", "text/plain", b"", cors_ref).await;
     }
 
-    if method == "GET" && path.starts_with("/api/events") {
-        return handle_sse(stream, app).await;
+    let clean_path = path.split('?').next().unwrap_or("/");
+    let requires_auth = clean_path == "/api/kv"
+        || clean_path.starts_with("/api/invoke/")
+        || clean_path.starts_with("/api/events");
+    if requires_auth {
+        let provided = extract_request_token(&path, &headers);
+        if !is_token_authorized(&expected_token, provided.as_deref()) {
+            let body = b"{\"ok\":false,\"error\":\"Unauthorized: missing or invalid access token\"}";
+            return write_response(
+                &mut stream,
+                401,
+                "Unauthorized",
+                "application/json; charset=utf-8",
+                body,
+                cors_ref,
+            )
+            .await;
+        }
     }
 
-    if path == "/api/kv" {
+    if method == "GET" && clean_path.starts_with("/api/events") {
+        return handle_sse(stream, app, cors_ref).await;
+    }
+
+    if clean_path == "/api/kv" {
         let ws = app.state::<WebServerState>();
         if method == "GET" {
             let map = ws.read_kv_map();
             let bytes = serde_json::to_vec(&map).unwrap_or_else(|_| b"{}".to_vec());
-            return write_response(&mut stream, 200, "OK", "application/json; charset=utf-8", &bytes).await;
+            return write_response(&mut stream, 200, "OK", "application/json; charset=utf-8", &bytes, cors_ref).await;
         }
         if method == "POST" {
             let incoming: HashMap<String, String> = serde_json::from_slice(&body).unwrap_or_default();
             match ws.merge_kv_map(incoming) {
-                Ok(_) => return write_response(&mut stream, 200, "OK", "application/json; charset=utf-8", b"{\"ok\":true}").await,
+                Ok(_) => return write_response(&mut stream, 200, "OK", "application/json; charset=utf-8", b"{\"ok\":true}", cors_ref).await,
                 Err(e) => {
                     let err_json = serde_json::to_vec(&json!({ "error": e })).unwrap_or_default();
-                    return write_response(&mut stream, 500, "Internal Server Error", "application/json; charset=utf-8", &err_json).await;
+                    return write_response(&mut stream, 500, "Internal Server Error", "application/json; charset=utf-8", &err_json, cors_ref).await;
                 }
             }
         }
@@ -419,12 +585,12 @@ async fn handle_connection(mut stream: TcpStream, app: Arc<AppHandle>) -> Result
             for pair in query.split('&') {
                 if let Some((k, v)) = pair.split_once('=') {
                     if k == "echostr" {
-                        return write_response(&mut stream, 200, "OK", "text/plain; charset=utf-8", v.as_bytes()).await;
+                        return write_response(&mut stream, 200, "OK", "text/plain; charset=utf-8", v.as_bytes(), cors_ref).await;
                     }
                 }
             }
             let ok_body = serde_json::to_vec(&json!({ "ok": true, "channel": channel, "status": "ready" })).unwrap_or_default();
-            return write_response(&mut stream, 200, "OK", "application/json; charset=utf-8", &ok_body).await;
+            return write_response(&mut stream, 200, "OK", "application/json; charset=utf-8", &ok_body, cors_ref).await;
         }
         if method == "POST" {
             let payload: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
@@ -803,7 +969,7 @@ async fn handle_connection(mut stream: TcpStream, app: Arc<AppHandle>) -> Result
                 "dispatched": dispatched
             }))
             .unwrap_or_else(|_| b"{\"ok\":true}".to_vec());
-            return write_response(&mut stream, 200, "OK", "application/json; charset=utf-8", &ack).await;
+            return write_response(&mut stream, 200, "OK", "application/json; charset=utf-8", &ack, cors_ref).await;
         }
     }
 
@@ -818,23 +984,23 @@ async fn handle_connection(mut stream: TcpStream, app: Arc<AppHandle>) -> Result
             Ok(val) => {
                 let bytes = serde_json::to_vec(&json!({ "ok": true, "data": val }))
                     .unwrap_or_else(|_| b"{\"ok\":true,\"data\":null}".to_vec());
-                return write_response(&mut stream, 200, "OK", "application/json; charset=utf-8", &bytes).await;
+                return write_response(&mut stream, 200, "OK", "application/json; charset=utf-8", &bytes, cors_ref).await;
             }
             Err(err) => {
                 let bytes = serde_json::to_vec(&json!({ "ok": false, "error": err }))
                     .unwrap_or_else(|_| b"{\"ok\":false,\"error\":\"internal error\"}".to_vec());
-                return write_response(&mut stream, 400, "Bad Request", "application/json; charset=utf-8", &bytes).await;
+                return write_response(&mut stream, 400, "Bad Request", "application/json; charset=utf-8", &bytes, cors_ref).await;
             }
         }
     }
 
     if method == "GET" {
         if let Some((bytes, mime)) = load_static_asset(&app, &path) {
-            return write_response(&mut stream, 200, "OK", mime, &bytes).await;
+            return write_response(&mut stream, 200, "OK", mime, &bytes, cors_ref).await;
         }
     }
 
-    write_response(&mut stream, 404, "Not Found", "text/plain; charset=utf-8", b"Not Found").await
+    write_response(&mut stream, 404, "Not Found", "text/plain; charset=utf-8", b"Not Found", cors_ref).await
 }
 
 fn arg_str(args: &Value, key: &str) -> String {
@@ -1288,5 +1454,55 @@ async fn dispatch_command(app: &AppHandle, cmd: &str, args: Value) -> Result<Val
             to_val(commands::sync_web_kv_set(app.state::<WebServerState>(), entries))
         }
         _ => Err(format!("Web 模式暂未开放该桌面命令：{cmd}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_origin(scheme: &str, host: &str, port: u16) -> String {
+        format!("{scheme}://{host}:{port}")
+    }
+
+    #[test]
+    fn test_generate_and_verify_access_token() {
+        let tok = generate_access_token();
+        assert_eq!(tok.len(), 48);
+        assert!(is_token_authorized(&tok, Some(&tok)));
+        assert!(!is_token_authorized(&tok, Some("wrong-token")));
+        assert!(!is_token_authorized(&tok, None));
+        assert!(!is_token_authorized("", Some("")));
+    }
+
+    #[test]
+    fn test_extract_request_token_sources() {
+        let mut headers = HashMap::new();
+        headers.insert("x-devnote-token".to_string(), "abc123".to_string());
+        assert_eq!(extract_request_token("/api/kv", &headers).as_deref(), Some("abc123"));
+
+        headers.clear();
+        headers.insert("authorization".to_string(), "Bearer bearer_tok".to_string());
+        assert_eq!(extract_request_token("/api/invoke/test", &headers).as_deref(), Some("bearer_tok"));
+
+        headers.clear();
+        assert_eq!(
+            extract_request_token("/api/events?foo=1&token=sse_tok", &headers).as_deref(),
+            Some("sse_tok")
+        );
+    }
+
+    #[test]
+    fn test_resolve_allowed_cors_origin() {
+        let loop_ip = mk_origin("http", "127.0.0.1", 19420);
+        let loop_host = mk_origin("http", "localhost", 1420);
+        let lan_ip = mk_origin("http", "192.168.1.25", 19420);
+        let untrusted = mk_origin("https", "untrusted.invalid", 443);
+
+        assert_eq!(resolve_allowed_cors_origin(Some(&loop_ip), false).as_deref(), Some(loop_ip.as_str()));
+        assert_eq!(resolve_allowed_cors_origin(Some(&loop_host), false).as_deref(), Some(loop_host.as_str()));
+        assert_eq!(resolve_allowed_cors_origin(Some(&untrusted), true), None);
+        assert_eq!(resolve_allowed_cors_origin(Some(&lan_ip), false), None);
+        assert_eq!(resolve_allowed_cors_origin(Some(&lan_ip), true).as_deref(), Some(lan_ip.as_str()));
     }
 }

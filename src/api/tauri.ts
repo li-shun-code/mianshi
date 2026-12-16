@@ -9,11 +9,50 @@ export function isTauriRuntime(): boolean {
   );
 }
 
+const WEB_ACCESS_TOKEN_STORAGE_KEY = 'devnote.web.accessToken';
+
+export function captureWebAccessTokenFromLocation(): string {
+  if (typeof window === 'undefined') return '';
+  try {
+    const url = new URL(window.location.href);
+    const tokenFromUrl = (url.searchParams.get('token') || '').trim();
+    if (tokenFromUrl) {
+      localStorage.setItem(WEB_ACCESS_TOKEN_STORAGE_KEY, tokenFromUrl);
+      url.searchParams.delete('token');
+      window.history.replaceState({}, '', url.pathname + url.search + url.hash);
+      return tokenFromUrl;
+    }
+    return (localStorage.getItem(WEB_ACCESS_TOKEN_STORAGE_KEY) || '').trim();
+  } catch {
+    return '';
+  }
+}
+
+export function getWebAccessToken(): string {
+  return captureWebAccessTokenFromLocation();
+}
+
+function buildWebAuthHeaders(extra?: Record<string, string>): Record<string, string> {
+  const headers: Record<string, string> = { ...(extra || {}) };
+  const token = getWebAccessToken();
+  if (token) {
+    headers['X-DevNote-Token'] = token;
+    headers['Authorization'] = `Bearer ${token}`;
+  }
+  return headers;
+}
+
+if (typeof window !== 'undefined' && !isTauriRuntime()) {
+  captureWebAccessTokenFromLocation();
+}
+
 let sharedSse: EventSource | null = null;
 function getSharedEventSource(): EventSource | null {
   if (typeof window === 'undefined' || typeof EventSource === 'undefined') return null;
   if (!sharedSse || sharedSse.readyState === EventSource.CLOSED) {
-    sharedSse = new EventSource('/api/events');
+    const token = getWebAccessToken();
+    const sseUrl = token ? `/api/events?token=${encodeURIComponent(token)}` : '/api/events?token=';
+    sharedSse = new EventSource(sseUrl);
   }
   return sharedSse;
 }
@@ -24,7 +63,7 @@ async function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T
   }
   const resp = await fetch(`/api/invoke/${encodeURIComponent(cmd)}`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: buildWebAuthHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify(args ?? {}),
   });
   const payload = (await resp.json()) as { ok?: boolean; data?: T; error?: string };
@@ -67,6 +106,7 @@ export interface WebServerStatus {
   allowLan: boolean;
   localUrl: string;
   lanUrl: string | null;
+  accessToken?: string;
 }
 
 export interface LocalCliStatus {
@@ -803,7 +843,9 @@ export const tauriApi = {
     if (isTauriRuntime()) {
       return invoke<Record<string, string>>('sync_web_kv_get');
     }
-    const resp = await fetch('/api/kv');
+    const resp = await fetch('/api/kv', {
+      headers: buildWebAuthHeaders(),
+    });
     if (!resp.ok) return {};
     return (await resp.json()) as Record<string, string>;
   },
@@ -814,7 +856,7 @@ export const tauriApi = {
     }
     await fetch('/api/kv', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: buildWebAuthHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify(entries),
     });
   },

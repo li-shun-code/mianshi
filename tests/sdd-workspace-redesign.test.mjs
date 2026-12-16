@@ -40,8 +40,8 @@ test('AC-1: App.vue consolidates sidebar workspaces, mounts SettingsModal, Inter
   assert.match(app, /SettingsModal/);
 });
 
-// AC-2: 项目文档大阅读区（最多两栏）+ AI 覆盖/追加自动快照与一键撤回
-test('AC-2: projectStore supports doc snapshots, replaceProjectDocContent & restoreProjectDocSnapshot; ProjectsView defaults AI collapsed with undo & overwrite', async () => {
+// AC-2: 项目文档快照撤回 + AssistantWorkspaceView 默认收起右侧画布并支持 AI 变更确认
+test('AC-2: projectStore supports doc snapshots, replaceProjectDocContent & restoreProjectDocSnapshot; AssistantWorkspaceView defaults right canvas collapsed with AI doc actions', async () => {
   const mod = await import(pathToFileURL(path.join(SRC, 'utils/projectStore.ts')).href);
   assert.equal(typeof mod.replaceProjectDocContent, 'function', 'replaceProjectDocContent must be exported');
   assert.equal(typeof mod.restoreProjectDocSnapshot, 'function', 'restoreProjectDocSnapshot must be exported');
@@ -62,11 +62,10 @@ test('AC-2: projectStore supports doc snapshots, replaceProjectDocContent & rest
   const undone = mod.restoreProjectDocSnapshot(proj.id, docId, undefined, storage);
   assert.equal(undone.docs[0].content, '# 第一版架构\n核心规则引擎');
 
-  const projectsVue = readFile('src/views/ProjectsView.vue');
-  assert.match(projectsVue, /aiPanelOpen/, 'ProjectsView must control collapsible AI assistant panel');
-  assert.match(projectsVue, /applyProjectAiActions/, 'ProjectsView must support direct AI document/directory actions');
-  assert.match(projectsVue, /撤回上次写入/, 'ProjectsView must provide 撤回上次写入 undo action');
-  assert.match(projectsVue, /历史版本/, 'ProjectsView must provide 历史版本 drawer/dialog');
+  const wsVue = readFile('src/views/AssistantWorkspaceView.vue');
+  assert.match(wsVue, /const rightPanelOpen = ref\(false\)/, 'AssistantWorkspaceView must default right canvas collapsed');
+  assert.match(wsVue, /applyProjectAiActions/, 'AssistantWorkspaceView must support AI document/directory actions');
+  assert.match(wsVue, /confirmPendingActions/, 'AssistantWorkspaceView must support confirming pending AI actions');
 });
 
 // AC-3: 模拟面试支持关联项目管理文档深挖

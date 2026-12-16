@@ -24,7 +24,11 @@ export async function refreshProviders(): Promise<AiProviderView[]> {
 
 export async function ensureProvidersLoaded(): Promise<AiProviderView[]> {
   if (!initialized && !loadingProviders.value) {
-    return refreshProviders();
+    try {
+      return await refreshProviders();
+    } catch {
+      return providers.value;
+    }
   }
   return providers.value;
 }

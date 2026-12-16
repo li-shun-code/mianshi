@@ -52,7 +52,7 @@ test('T-004: MarkdownWithMermaid.vue collapses tall code blocks, Mermaid diagram
   assert.match(vue, /收起/);
 });
 
-test('T-005: CollapsibleAiMessage.vue collapses long completed AI replies in ProjectsView and ResumeView', () => {
+test('T-005: CollapsibleAiMessage.vue collapses long completed AI replies in AssistantWorkspaceView and ResumeView', () => {
   const comp = read('src/components/CollapsibleAiMessage.vue');
   assert.match(comp, /480/);
   assert.match(comp, /460/);
@@ -60,14 +60,14 @@ test('T-005: CollapsibleAiMessage.vue collapses long completed AI replies in Pro
   assert.match(comp, /展开完整回复/);
   assert.match(comp, /收起/);
 
-  const proj = read('src/views/ProjectsView.vue');
-  assert.match(proj, /CollapsibleAiMessage/);
+  const workspace = read('src/views/AssistantWorkspaceView.vue');
+  assert.match(workspace, /CollapsibleAiMessage/);
 
   const resume = read('src/views/ResumeView.vue');
   assert.match(resume, /CollapsibleAiMessage/);
 });
 
-test('T-006: Study/Interview dual mode hides interview menus and de-interviews ProjectsView & TodayView', () => {
+test('T-006: Study/Interview dual mode hides interview menus and de-interviews PracticeView & TodayView', () => {
   const store = read('src/utils/stealthStore.ts');
   assert.match(store, /'study'\s*\|\s*'interview'/);
   assert.match(store, /devnote\.app\.mode/);
@@ -83,8 +83,8 @@ test('T-006: Study/Interview dual mode hides interview menus and de-interviews P
   assert.match(settings, /学习模式/);
   assert.match(settings, /面试模式/);
 
-  const proj = read('src/views/ProjectsView.vue');
-  assert.match(proj, /isStudyMode/);
+  const practice = read('src/views/PracticeView.vue');
+  assert.match(practice, /isStudyMode/);
 
   const today = read('src/views/TodayView.vue');
   assert.match(today, /isStudyMode/);

@@ -1,12 +1,14 @@
 {
-  "active_feature": "real-business-closure-and-behavioral-tests",
+  "active_feature": "e2e-crash-security-and-ui-hardening",
   "phase": "DONE",
   "current_task": null,
+  "current_tasks": [],
   "spec_approved": true,
   "plan_approved": true,
   "red_verified": true,
   "green_verified": true,
-  "updated_at": "2026-12-16T04:10:00Z",
+  "verify_passed": true,
+  "updated_at": "2026-12-16T04:36:00Z",
   "history": [
     {
       "feature": "coding-workflow-git-diff-at-mentions-context",
@@ -21,6 +23,11 @@
     {
       "feature": "real-business-closure-and-behavioral-tests",
       "completed_at": "2026-12-16T04:10:00Z",
+      "status": "DONE"
+    },
+    {
+      "feature": "e2e-crash-security-and-ui-hardening",
+      "completed_at": "2026-12-16T04:36:00Z",
       "status": "DONE"
     }
   ]

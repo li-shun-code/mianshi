@@ -37,16 +37,13 @@ test('Req 2 & 3: Bottom-left Settings button opens SettingsModal with AI, Stealt
   assert.match(stealthStore, /个人档案/);
 });
 
-test('Req 3b & 6: ProjectsView has single-row icon toolbar and Mojian-style Directory/Outline dual-tab sidebar', () => {
-  const projectsVue = readFile('src/views/ProjectsView.vue');
+test('Req 3b & 6: AssistantWorkspaceView replaces legacy ProjectsView with compact toolbar and on-demand project canvas', () => {
+  const wsVue = readFile('src/views/AssistantWorkspaceView.vue');
 
-  assert.match(projectsVue, /sidebarMode\s*=\s*ref<'files'\s*\|\s*'outline'(?:\s*\|\s*'learning')?>\('files'\)/);
-  assert.match(projectsVue, /outlineHeadings/);
-  assert.match(projectsVue, /toggleAllOutlineNodes/);
-  assert.match(projectsVue, /scrollToOutlineHeading/);
-  assert.match(projectsVue, /heading-id-prefix="proj-heading-"/);
-  assert.match(projectsVue, /circle\s+plain\s+:icon="Download"/);
-  assert.match(projectsVue, /circle\s+type="primary"\s+plain\s+:icon="Link"/);
+  assert.match(wsVue, /工作台工具/);
+  assert.match(wsVue, /rightPanelOpen/);
+  assert.match(wsVue, /项目画布/);
+  assert.match(wsVue, /MarkdownWithMermaid/);
 });
 
 test('Req 4: MarkdownWithMermaid zoom modal supports crisp vector scaling up to 400%, wheel zoom, fit, and drag pan', () => {

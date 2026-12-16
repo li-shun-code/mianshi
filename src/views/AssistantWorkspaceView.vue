@@ -150,10 +150,12 @@ const props = withDefaults(
     projectId: string | null;
     sessionId: string;
     enabledPluginIds: PluginId[];
+    pendingBrowserRequest?: { nonce: number; url?: string } | null;
   }>(),
   {
     projectId: null,
     enabledPluginIds: () => [],
+    pendingBrowserRequest: null,
   },
 );
 
@@ -172,9 +174,15 @@ const emit = defineEmits<{
   (e: 'switch-project', projectId: string | null): void;
   (e: 'switch-session', sessionId: string): void;
   (e: 'new-session', title?: string): void;
+  (e: 'browser-request-handled', nonce: number): void;
 }>();
 
 const { activeProvider, switchProviderOrModel } = useAiProviderStore();
+
+// 核心面板与内置浏览器状态统一在所有 immediate watch 之前声明，彻底杜绝 TDZ 初始化崩溃
+const rightPanelOpen = ref(false);
+const browserDrawerVisible = ref(false);
+const browserInitialUrl = ref('');
 
 // ---- 模型能力联动（上下文窗口上限、图片视觉上传、思考等级选择器） ----
 const modelCapTick = ref(0);
@@ -194,7 +202,7 @@ watch(
       ? (cap.thinkingLevel === 'off' ? 'medium' : cap.thinkingLevel)
       : 'off';
   },
-  { immediate: true },
+  { immediate: true }
 );
 const selectedThinkingLabel = computed(
   () => THINKING_LEVEL_OPTIONS.find((o) => o.value === selectedThinkingLevel.value)?.label || '关闭',
@@ -325,9 +333,21 @@ const memoryHubVisible = ref(false);
 const memoryHubTab = ref<'memory' | 'skills' | 'mcp' | 'agents'>('memory');
 const teamModalVisible = ref(false);
 const gitDrawerVisible = ref(false);
-const browserDrawerVisible = ref(false);
-const browserInitialUrl = ref('');
 const toolsPopoverVisible = ref(false);
+
+// 消费来自 App.vue 的跨视图内置浏览器打开请求（组件首次挂载时也能立即生效）
+watch(
+  () => props.pendingBrowserRequest,
+  (req) => {
+    if (!req) return;
+    if (req.url) {
+      browserInitialUrl.value = req.url;
+    }
+    browserDrawerVisible.value = true;
+    emit('browser-request-handled', req.nonce);
+  },
+  { immediate: true }
+);
 const skillDraftDialogVisible = ref(false);
 const skillDraftForm = ref({ slug: '', name: '', description: '', instructions: '' });
 const loadedSkills = ref<HermesSkillItem[]>(loadSkills());
@@ -544,7 +564,7 @@ watch(
       rightPanelOpen.value = false;
     }
   },
-  { immediate: true },
+  { immediate: true }
 );
 
 // ---- 聊天流式状态与附件 ----
@@ -928,8 +948,7 @@ async function runProjectSessionCommand(rawInput: string): Promise<boolean> {
   return true;
 }
 
-// ---- 右侧按需画布（默认隐藏） ----
-const rightPanelOpen = ref(false);
+// ---- 右侧按需画布（默认隐藏；rightPanelOpen 已在上方 immediate watch 前声明） ----
 const rightTab = ref<'docs' | 'outline'>('docs');
 const editingDocId = ref<string | null>(null);
 const editingDocContent = ref('');

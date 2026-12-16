@@ -1,0 +1,5 @@
+# Decisions: e2e-crash-security-and-ui-hardening
+
+- **DEC-001 (Web Access Token Auth Scope)**: Global Token authentication enabled whenever Web Access is running. `web_server.rs` generates a high-entropy random `access_token`, exposes it in `WebServerStatus` (including one-click `?token=` URLs for desktop Settings UI), enforces `Authorization: Bearer <token>` / `X-DevNote-Token: <token>` (or `?token=` for SSE `/api/events`) on `/api/invoke/*`, `/api/kv`, and `/api/events`, and restricts CORS to trusted origins rather than `*`. Frontend `tauri.ts` automatically captures `?token=` from URL into `localStorage` and attaches it to all Web API requests. (Confirmed by user: 2026-12-16)
+- **DEC-002 (Dead Code Cleanup)**: Delete unused `src/views/ProjectsView.vue` after verifying zero remaining references across `src/`. (Confirmed by user: "没有用的代码就删除", 2026-12-16)
+- **DEC-003 (Plan Approval)**: Approved `plan.md` & `tasks.md` (Wave 1: T-001/T-002/T-003 parallel disjoint; Wave 2: T-004 real browser homepage smoke test + full gate). (Confirmed by user: 2026-12-16)

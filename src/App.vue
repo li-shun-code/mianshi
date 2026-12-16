@@ -110,6 +110,7 @@ const sshModalInitialTab = ref<'hosts' | 'deploy' | 'exec' | 'files'>('hosts');
 const themeModalVisible = ref(false);
 const imModalVisible = ref(false);
 const petVisible = ref(loadPetConfig().enabled);
+const pendingBrowserRequest = ref<{ nonce: number; url?: string } | null>(null);
 
 function handleGlobalKeydown(e: KeyboardEvent) {
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
@@ -128,8 +129,14 @@ function handleOpenIm() {
 }
 
 function handleOpenBuiltinBrowser(url?: string) {
+  pendingBrowserRequest.value = { nonce: Date.now() + Math.random(), url: url || '' };
   activeView.value = 'assistant';
-  window.dispatchEvent(new CustomEvent('devnote:open-browser', { detail: { url: url || '' } }));
+}
+
+function handleBrowserRequestHandled(nonce: number) {
+  if (pendingBrowserRequest.value?.nonce === nonce) {
+    pendingBrowserRequest.value = null;
+  }
 }
 
 function handleOpenTheme() {
@@ -1299,6 +1306,8 @@ onBeforeUnmount(() => {
           :project-id="activeProjectId"
           :session-id="activeChatSessionId"
           :enabled-plugin-ids="enabledPluginIds"
+          :pending-browser-request="pendingBrowserRequest"
+          @browser-request-handled="handleBrowserRequestHandled"
           @sessions-updated="refreshSidebarData"
           @projects-updated="refreshSidebarData"
           @open-plugin="openPluginView"
