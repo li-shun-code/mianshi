@@ -4,6 +4,8 @@ import { ElMessage } from 'element-plus';
 import { Download, FullScreen, RefreshLeft, ZoomIn, ZoomOut } from '@element-plus/icons-vue';
 import { marked } from 'marked';
 import mermaid from 'mermaid';
+import DOMPurify from 'dompurify';
+import { closedVisualFence, isReplyVisualKind, validateVisual, visualBudget, type ReplyVisualIntent, type ReplyVisualKind } from '../utils/replyVisualPolicy';
 import hljs from 'highlight.js';
 import 'highlight.js/styles/github.css';
 import { tauriApi } from '../api/tauri';
@@ -17,11 +19,15 @@ const props = withDefaults(
     compact?: boolean;
     headingIdPrefix?: string;
     fontSize?: 'normal' | 'large';
+    visualIntent?: ReplyVisualIntent;
+    streaming?: boolean;
   }>(),
   {
     compact: false,
     headingIdPrefix: 'md-heading-',
     fontSize: 'normal',
+    visualIntent: 'explicit',
+    streaming: false,
   },
 );
 
@@ -29,10 +35,10 @@ const emit = defineEmits<{
   (e: 'ask-node', prompt: string): void;
 }>();
 
-type VisualBlockType = 'mermaid' | 'markmap' | 'echarts' | 'study_steps' | 'study_quiz';
+type VisualBlockType = ReplyVisualKind;
 
 interface BlockSegment {
-  type: 'markdown' | VisualBlockType;
+  type: 'markdown' | 'source' | VisualBlockType;
   raw: string;
   html?: string;
   key: string;
@@ -52,7 +58,10 @@ function ensureMermaidInit() {
   mermaidInitialized = true;
   mermaid.initialize({
     startOnLoad: false,
-    securityLevel: 'loose',
+    securityLevel: 'strict',
+    htmlLabels: false,
+    maxTextSize: 10000,
+    maxEdges: 80,
     theme: 'base',
     themeVariables: {
       primaryColor: '#F1F5F9',
@@ -77,52 +86,82 @@ function injectHeadingIds(html: string, counter: { value: number }, prefix: stri
   });
 }
 
+function sanitizeMarkdown(markdown: string): string {
+  return DOMPurify.sanitize(marked.parse(markdown, { breaks: true }) as string, {
+    ALLOWED_TAGS: ['p','br','strong','em','del','s','blockquote','pre','code','hr','ul','ol','li','a','table','thead','tbody','tr','th','td','h1','h2','h3','h4','h5','h6'],
+    ALLOWED_ATTR: ['href','title','start','class','align'],
+    ALLOWED_URI_REGEXP: /^(?:https?:\/\/|mailto:|#)/i,
+    ALLOW_DATA_ATTR: false,
+  });
+}
+
+function sanitizeSvg(raw: string): string {
+  const safe = DOMPurify.sanitize(raw, {
+    USE_PROFILES: { svg: true },
+    FORBID_TAGS: ['script','style','foreignObject','image','use','a','animate','animateTransform','set','feImage'],
+    FORBID_ATTR: ['style','href','xlink:href','src','srcset'],
+    ALLOW_DATA_ATTR: false,
+    RETURN_DOM_FRAGMENT: true,
+  });
+  const svg = safe?.querySelector('svg');
+  if (!svg) return '';
+  for (const el of [svg, ...svg.querySelectorAll('*')]) {
+    for (const attr of [...el.attributes]) {
+      const value = attr.value.trim();
+      const ns = attr.name === 'xmlns' || attr.name === 'xmlns:xlink';
+      if (!ns && (/^(?:on|xml:base)/i.test(attr.name) ||
+          /(?:https?:|javascript:|vbscript:|data:|file:|^\/\/)/i.test(value) ||
+          (/url\s*\(/i.test(value) && !/^url\(#[\w:.-]+\)$/i.test(value)))) el.removeAttribute(attr.name);
+    }
+  }
+  // Since all SVG CSS from the renderer has been stripped, provide local inert styles.
+  const sheet = document.createElementNS('http://www.w3.org/2000/svg', 'style');
+  sheet.textContent = '.node rect,.node circle,.node polygon,.node path,.actor,.labelBox,.cluster rect{fill:#f1f5f9;stroke:#52647a}.flowchart-link,.messageLine0,.messageLine1,.actor-line,.transition,.relationshipLine,.edge-thickness-normal,.edge-thickness-thick{fill:none;stroke:#52647a}.arrowMarkerPath,.marker,.arrowheadPath{fill:#52647a;stroke:#52647a} text{fill:#172638;font-family:system-ui,sans-serif;font-size:14px}';
+  svg.prepend(sheet);
+  return new XMLSerializer().serializeToString(svg);
+}
+
 function parseSegments(src: string): BlockSegment[] {
-  const text = src || '';
-  const regex = /```(mermaid|markmap|echarts|study_steps|study_quiz)[ \t]*\r?\n([\s\S]*?)```/gi;
   const out: BlockSegment[] = [];
   const headingCounter = { value: 0 };
-  let lastIndex = 0;
-  let idx = 0;
-  let match: RegExpExecArray | null;
+  const suppressed: string[] = [];
+  let pending = '';
+  let shown = 0;
+  const budget = visualBudget(props.visualIntent);
+  const flushMarkdown = () => {
+    if (!pending.trim()) { pending = ''; return; }
+    out.push({ type: 'markdown', raw: pending,
+      html: injectHeadingIds(sanitizeMarkdown(pending), headingCounter, props.headingIdPrefix),
+      key: 'md_' + out.length });
+    pending = '';
+  };
 
-  while ((match = regex.exec(text)) !== null) {
-    if (match.index > lastIndex) {
-      const mdPart = text.slice(lastIndex, match.index);
-      if (mdPart.trim()) {
-        const rawHtml = marked.parse(mdPart, { breaks: true }) as string;
-        out.push({
-          type: 'markdown',
-          raw: mdPart,
-          html: injectHeadingIds(rawHtml, headingCounter, props.headingIdPrefix),
-          key: `md_${idx++}`,
-        });
-      }
+  // Only top-level Markdown code tokens are candidates. A nested example or a larger
+  // outer code fence containing Mermaid must remain normal, copyable source.
+  for (const token of marked.lexer(src)) {
+    const kind = token.type === 'code' ? (token.lang || '').trim().toLowerCase() : '';
+    if (token.type === 'code' && kind === 'visual_source') {
+      suppressed.push(token.text);
+      pending += '\n\n';
+      continue;
     }
-    const blockType = (match[1] || '').toLowerCase() as VisualBlockType;
-    const code = (match[2] || '').trim();
-    if (code) {
-      out.push({
-        type: blockType,
-        raw: code,
-        key: `${blockType}_${idx++}`,
-      });
+    if (token.type !== 'code' || !isReplyVisualKind(kind) || props.visualIntent === 'source') {
+      pending += token.raw;
+      continue;
     }
-    lastIndex = regex.lastIndex;
+    const closed = closedVisualFence(token.raw, kind);
+    if (!closed && props.streaming) continue;
+    if (!closed || shown >= budget || !validateVisual(kind, token.text.trim())) {
+      suppressed.push(token.raw.trimEnd());
+      pending += '\n\n';
+      continue;
+    }
+    flushMarkdown();
+    out.push({ type: kind, raw: token.text.trim(), key: kind + '_' + out.length });
+    shown++;
   }
-
-  if (lastIndex < text.length) {
-    const rest = text.slice(lastIndex);
-    if (rest.trim()) {
-      const rawHtml = marked.parse(rest, { breaks: true }) as string;
-      out.push({
-        type: 'markdown',
-        raw: rest,
-        html: injectHeadingIds(rawHtml, headingCounter, props.headingIdPrefix),
-        key: `md_${idx++}`,
-      });
-    }
-  }
+  flushMarkdown();
+  if (suppressed.length) out.push({type: 'source', raw: suppressed.join('\n\n'), key: 'visual_source'});
   return out;
 }
 
@@ -172,8 +211,10 @@ function prepareZoomSvg(svg: string): string {
       .replace(/\bstyle="[^"]*"/gi, '')
       .replace(/\bstyle='[^']*'/gi, '')
       .replace(/\bwidth="[^"]*"/gi, '')
-      .replace(/\bheight="[^"]*"/gi, '');
-    return `<svg${cleaned} width="100%" height="100%" style="display:block;width:100%;height:100%;max-width:none;">`;
+      .replace(/\bheight="[^"]*"/gi, '')
+      .replace(/\bpreserveAspectRatio="[^"]*"/gi, '')
+      .replace(/\bpreserveAspectRatio='[^']*'/gi, '');
+    return `<svg${cleaned} preserveAspectRatio="xMidYMid meet" width="100%" height="100%" style="display:block;width:100%;height:100%;max-width:none;">`;
   });
 }
 
@@ -210,6 +251,7 @@ function fitZoomToViewport() {
 }
 
 function handleZoomWheel(e: WheelEvent) {
+  if (!e.ctrlKey && !e.metaKey) return;
   e.preventDefault();
   const delta = e.deltaY < 0 ? 15 : -15;
   setZoomScale(zoomScale.value + delta);
@@ -402,7 +444,9 @@ function decorateOverflowBlocks() {
   tallMermaidKeys.value = nextTall;
 }
 
+let renderGeneration = 0;
 async function renderAllMermaid() {
+  const generation = ++renderGeneration;
   const parsed = parseSegments(props.content);
   segments.value = parsed;
   const nextStates: Record<string, MermaidState> = {};
@@ -423,9 +467,13 @@ async function renderAllMermaid() {
   await nextTick();
 
   for (const seg of mermaidSegments) {
+    if (generation !== renderGeneration) return;
     const id = `mmd_svg_${Date.now().toString(36)}_${++renderSeq}`;
     try {
-      const { svg } = await mermaid.render(id, seg.raw);
+      const diagram = await mermaid.render(id, seg.raw);
+      if (generation !== renderGeneration) return;
+      const svg = sanitizeSvg(diagram.svg);
+      if (!svg) throw new Error('未生成有效 SVG');
       diagramStates.value = {
         ...diagramStates.value,
         [seg.key]: { svg, error: '', loading: false },
@@ -433,6 +481,7 @@ async function renderAllMermaid() {
     } catch (err) {
       const orphan = document.getElementById(`d${id}`);
       if (orphan) orphan.remove();
+      if (generation !== renderGeneration) return;
       diagramStates.value = {
         ...diagramStates.value,
         [seg.key]: {
@@ -490,7 +539,7 @@ async function downloadSvg(svgContent: string, title = 'diagram') {
   }
 }
 
-watch(() => props.content, () => {
+watch(() => [props.content, props.visualIntent, props.streaming], () => {
   void renderAllMermaid();
 });
 
@@ -508,6 +557,11 @@ onMounted(() => {
         :class="proseSizeClass"
         v-html="seg.html"
       />
+
+      <details v-else-if="seg.type === 'source'" class="text-xs text-slate-500" data-visual-source>
+        <summary class="cursor-pointer">图表未预览 · 查看源码</summary>
+        <pre class="mt-2 whitespace-pre-wrap break-words select-text">{{ seg.raw }}</pre>
+      </details>
 
       <MarkmapBlock
         v-else-if="seg.type === 'markmap'"
@@ -686,7 +740,7 @@ onMounted(() => {
           </el-tooltip>
         </div>
         <div class="flex items-center gap-2">
-          <span class="hidden sm:inline text-[11px] text-slate-400">滚轮缩放 · 按住左键拖拽平移</span>
+          <span class="hidden sm:inline text-[11px] text-slate-400">滚轮滚动 · Ctrl/⌘+滚轮缩放 · 按住左键拖拽平移</span>
           <el-button
             size="small"
             type="primary"
@@ -701,7 +755,7 @@ onMounted(() => {
 
       <div
         ref="zoomViewportRef"
-        class="h-[76vh] overflow-auto rounded-xl border border-slate-200 bg-white p-6 select-none"
+        class="h-[72vh] min-h-[360px] max-h-[calc(100vh-190px)] overflow-auto rounded-xl border border-slate-200 bg-white p-6 select-none"
         :class="isPanning ? 'cursor-grabbing' : 'cursor-grab'"
         @wheel="handleZoomWheel"
         @mousedown="startPan"
@@ -709,9 +763,9 @@ onMounted(() => {
         @mouseup="stopPan"
         @mouseleave="stopPan"
       >
-        <div class="min-w-full min-h-full flex items-start justify-center">
+        <div class="w-max min-w-full min-h-full flex items-start">
           <div
-            class="mmd-zoom-canvas shrink-0"
+            class="mmd-zoom-canvas shrink-0 mx-auto"
             :style="zoomCanvasStyle"
             v-html="zoomSvgDisplay"
           />

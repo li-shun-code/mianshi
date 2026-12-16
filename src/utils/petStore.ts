@@ -126,7 +126,7 @@ export const PET_PERSONAS: PetPersonaMeta[] = [
 ];
 
 export const DEFAULT_PET_CONFIG: PetConfig = {
-  enabled: true,
+  enabled: false,
   minimized: false,
   personaId: 'shiba',
   petName: '旺财',
@@ -165,7 +165,7 @@ export function loadPetConfig(storage?: StorageLike): PetConfig {
         ? { x: parsed.position.x, y: parsed.position.y }
         : null;
     return {
-      enabled: parsed.enabled !== false,
+      enabled: parsed.enabled ?? DEFAULT_PET_CONFIG.enabled,
       minimized: Boolean(parsed.minimized),
       personaId,
       petName: String(parsed.petName || getPetPersona(personaId).name).trim().slice(0, 16) || getPetPersona(personaId).name,

@@ -121,7 +121,7 @@
           </div>
         </el-tab-pane>
 
-        <!-- Tab 2: Checkpoint 无损快照与回滚 -->
+        <!-- Tab 2: Checkpoint 已跟踪文件快照 -->
         <el-tab-pane label="Checkpoint 快照" name="checkpoints">
           <div class="space-y-3">
             <div class="flex gap-2">
@@ -141,7 +141,7 @@
               </button>
             </div>
             <p class="text-[11px] text-slate-500">
-              基于 Git 非破坏性引用（refs/devnote/checkpoints/*）保存当前工作区状态，不污染主提交历史，随时一键回滚。
+              快照仅保存已跟踪文件，不含未跟踪或被忽略的文件。为避免覆盖本地内容，不支持直接恢复源码。
             </p>
             <div v-if="checkpoints.length === 0" class="rounded-xl border border-dashed border-slate-200 py-8 text-center text-xs text-slate-500">
               暂无本地快照，建议在执行大范围 AI 改码前先创建一个 Checkpoint
@@ -161,13 +161,6 @@
                   </div>
                 </div>
                 <div class="flex shrink-0 items-center gap-1.5">
-                  <button
-                    class="rounded-lg border border-[#336699]/30 bg-[#336699]/5 px-2.5 py-1 text-[11px] font-medium text-[#336699] hover:bg-[#336699]/10"
-                    :disabled="cpBusy"
-                    @click="handleRestoreCheckpoint(cp)"
-                  >
-                    回滚到此
-                  </button>
                   <button
                     class="rounded-lg border border-slate-200 px-2 py-1 text-[11px] text-slate-500 hover:bg-slate-100"
                     @click="handleDeleteCheckpointRecord(cp.id)"
@@ -391,29 +384,6 @@ async function handleCreateCheckpoint() {
     });
     checkpointLabel.value = '';
     ElMessage.success(`已创建快照：${cp.label}`);
-  } catch (err) {
-    ElMessage.error(String(err));
-  } finally {
-    cpBusy.value = false;
-  }
-}
-
-async function handleRestoreCheckpoint(cp: GitCheckpointRecord) {
-  if (!status.value?.repoRoot) return;
-  try {
-    await ElMessageBox.confirm(
-      `确认将工作区回滚到快照「${cp.label}」(${cp.commitHash.slice(0, 7)}) 吗？当前未保存改动将被覆盖。`,
-      '回滚 Checkpoint 确认',
-      { confirmButtonText: '确认回滚', cancelButtonText: '取消', type: 'warning' },
-    );
-  } catch {
-    return;
-  }
-  cpBusy.value = true;
-  try {
-    const msg = await tauriApi.gitRestoreCheckpoint(status.value.repoRoot, cp.refName);
-    ElMessage.success(msg);
-    await refreshAll();
   } catch (err) {
     ElMessage.error(String(err));
   } finally {

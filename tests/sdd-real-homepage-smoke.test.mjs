@@ -30,7 +30,7 @@ import mimetypes
 import os
 import sys
 from urllib.parse import urlparse
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import sync_playwright, expect
 
 dist_dir = os.path.abspath(sys.argv[1])
 origin = "http://devnote.local"
@@ -84,14 +84,62 @@ def run_viewport_check(browser, width, height):
     page.goto(origin + "/", wait_until="domcontentloaded", timeout=30000)
     page.wait_for_selector("textarea", timeout=15000)
     page.wait_for_timeout(600)
-    composer_visible = page.locator("textarea").first.is_visible()
-    workbench_btn_visible = page.get_by_text("工作台工具").first.is_visible()
+    composer = page.locator("textarea").first
+    composer_visible = composer.is_visible() & composer.evaluate("(e) => { const b=e.getBoundingClientRect(); return b.top>=0 && b.bottom<=innerHeight && b.right<=innerWidth; }")
+    empty_heading = page.get_by_role("heading", name="有什么我可以帮你的？")
+    heading_on_screen = empty_heading.count() == 1 and empty_heading.evaluate("(e) => { const b=e.getBoundingClientRect(); return b.top>=48 && b.bottom<=innerHeight; }")
+    kit_removed = not page.get_by_text("技术方案对比", exact=True).count()
+    pet_hidden = not page.locator("[title*='点击摸头']:visible").count()
+    menu = page.get_by_role("button", name="添加或设置")
+    page.keyboard.press("Tab")
+    keyboard_stays_onscreen = page.evaluate("() => { const b=document.activeElement.getBoundingClientRect(); return b.left>=0 && b.right<=innerWidth; }")
+    menu.focus()
+    page.keyboard.press("Enter")
+    item = page.get_by_role("button", name="添加文件")
+    item.wait_for(state="visible", timeout=3000)
+    page.wait_for_function("document.activeElement?.textContent?.trim() === '添加文件'")
+    page.keyboard.press("Escape")
+    item.wait_for(state="hidden", timeout=3000)
+    attach_in_menu = menu.evaluate("(button) => document.activeElement === button")
+    no_main_tool_grid = not page.get_by_role("button", name="工作台工具").count() and not page.get_by_role("button", name="工具箱与扩展").count()
+    # Use the production app in an isolated context. The fixture deliberately rejects
+    # the model call: a failure after accepting the first message must not unlock it.
+    header = page.locator(".workspace-header-bar")
+    mode = header.get_by_test_id("workspace-mode")
+    locked = header.get_by_test_id("workspace-mode-locked")
+    expect(mode).to_contain_text("聊天")
+    assert not page.locator(".codex-composer [data-testid^='workspace-mode']").count()
+    mode.click()
+    page.get_by_role("menuitem", name="学习", exact=True).click()
+    expect(mode).to_contain_text("学习")
+    before = mode.bounding_box()
+    assert before["x"] - header.bounding_box()["x"] < 72
+    composer.fill("/quiz")
+    composer.press("Enter")
+    expect(locked).to_contain_text("学习")
+    expect(page.get_by_text("本轮未完成：", exact=False).first).to_be_visible()
+    assert not mode.count() and locked.evaluate("e => e.tagName === 'SPAN' && e.tabIndex < 0")
+    assert abs(locked.bounding_box()["x"] - before["x"]) < 2
+    composer.fill("/work")
+    composer.press("Enter")
+    expect(composer).to_have_value("")
+    expect(locked).to_contain_text("学习")
+    page.reload()
+    expect(locked).to_contain_text("学习")
+    composer.fill("/new")
+    composer.press("Enter")
+    expect(mode).to_contain_text("聊天")
     context.close()
     return {
         "pageErrors": page_errors,
         "consoleErrors": console_errors,
         "composerVisible": composer_visible,
-        "workbenchBtnVisible": workbench_btn_visible,
+        "headingOnScreen": heading_on_screen,
+        "kitRemoved": kit_removed,
+        "petHidden": pet_hidden,
+        "attachInMenu": attach_in_menu,
+        "keyboardStaysOnscreen": keyboard_stays_onscreen,
+        "noMainToolGrid": no_main_tool_grid,
     }
 
 result = {
@@ -121,6 +169,32 @@ with sync_playwright() as p:
         # 1. Dual-viewport homepage mount & zero crash check
         result["viewports"]["1360x860"] = run_viewport_check(browser, 1360, 860)
         result["viewports"]["1024x680"] = run_viewport_check(browser, 1024, 680)
+        result["viewports"]["390x844"] = run_viewport_check(browser, 390, 844)
+
+        # Narrow project creation must return to the workspace with one initial thread.
+        phone = browser.new_context(viewport={"width": 390, "height": 844})
+        attach_dist_route(phone)
+        pp = phone.new_page()
+        pp.goto(origin + "/", wait_until="domcontentloaded", timeout=30000)
+        pp.get_by_title("展开导航侧边栏").click()
+        more = pp.get_by_role("button", name="更多", exact=True)
+        more.click()
+        extension = pp.get_by_role("menuitem", name="管理扩展", exact=True)
+        extension.wait_for(state="visible", timeout=3000)
+        fit = extension.evaluate("(e) => { const b=e.getBoundingClientRect(); return b.left>=0 && b.right<=innerWidth; }")
+        more.click()
+        pp.get_by_role("button", name="新建项目", exact=True).click()
+        pp.get_by_placeholder("例如：订单微服务、Python LLM 学习").fill("Phone Project")
+        pp.get_by_role("button", name="创建并进入对话").click()
+        aside = pp.locator("aside").first
+        aside.wait_for(state="hidden", timeout=3000)
+        pp.get_by_title("展开导航侧边栏").click()
+        result["mobileProject"] = {"oneSession": pp.get_by_test_id("project-sessions").get_by_text("新对话", exact=True).count() == 1, "toolboxFits": fit}
+        pp.get_by_role("button", name="更多", exact=True).click()
+        pp.get_by_role("menuitem", name="资料库", exact=True).click()
+        pp.get_by_role("button", name="返回对话", exact=True).click()
+        pp.get_by_role("heading", name="今天想改什么？").wait_for(state="visible", timeout=3000)
+        phone.close()
 
         # 2. Cross-view Builtin Browser open check (Knowledge -> Toolbox -> Builtin Browser)
         ctx1 = browser.new_context(viewport={"width": 1360, "height": 860})
@@ -132,12 +206,12 @@ with sync_playwright() as p:
         page.wait_for_selector("textarea", timeout=15000)
         page.wait_for_timeout(400)
 
-        page.locator("button", has_text="资料库").first.click()
-        page.wait_for_timeout(450)
-        page.locator("button", has_text="工具箱与扩展").first.click()
-        page.wait_for_timeout(300)
-        page.locator("button", has_text="内置浏览器").first.click()
-        page.wait_for_timeout(650)
+        page.get_by_role("button", name="更多", exact=True).click()
+        page.get_by_role("menuitem", name="资料库", exact=True).click()
+        page.get_by_role("button", name="搜索项目与对话").click()
+        search = page.get_by_placeholder("搜索项目、对话或命令…")
+        search.fill("浏览器")
+        search.press("Enter")
 
         drawer_title = page.get_by_text("内置浏览器 · 实时预览与真实自动化测试")
         result["crossViewBrowser"] = {
@@ -157,19 +231,18 @@ with sync_playwright() as p:
         page2.wait_for_selector("textarea", timeout=15000)
         page2.wait_for_timeout(400)
 
-        page2.get_by_text("工作台工具").first.click()
-        page2.wait_for_timeout(250)
-        page2.get_by_text("多引擎协同", exact=True).first.click()
-        page2.wait_for_timeout(450)
+        editor = page2.get_by_role("textbox", name="消息")
+        editor.fill("/team")
+        editor.press("Enter")
+        page2.get_by_role("dialog").wait_for()
         multi_dialog = page2.locator(".el-dialog:visible").first
         multi_box = multi_dialog.bounding_box() if multi_dialog.count() > 0 else None
         page2.locator(".el-dialog__headerbtn:visible").first.click()
         page2.wait_for_timeout(300)
 
-        page2.get_by_text("工作台工具").first.click()
-        page2.wait_for_timeout(250)
-        page2.get_by_text("办公文档工坊", exact=True).first.click()
-        page2.wait_for_timeout(450)
+        editor.fill("/office")
+        editor.press("Enter")
+        page2.get_by_role("dialog").wait_for()
         office_dialog = page2.locator(".el-dialog:visible").first
         office_box = office_dialog.bounding_box() if office_dialog.count() > 0 else None
         ctx2.close()
@@ -202,11 +275,13 @@ test('T-004 / AC-1, AC-2, AC-5, AC-6: Real Chromium smoke test on built dist/ (z
     assert.deepEqual(vpRes.pageErrors, [], `${vp} should have 0 pageerror crashes`);
     assert.deepEqual(vpRes.consoleErrors, [], `${vp} should have 0 ReferenceError/Vue unhandled warnings`);
     assert.equal(vpRes.composerVisible, true, `${vp} homepage textarea composer must be visible`);
-    assert.equal(vpRes.workbenchBtnVisible, true, `${vp} homepage 工作台工具 button must be visible`);
+    for (const key of ['headingOnScreen', 'kitRemoved', 'petHidden', 'attachInMenu', 'keyboardStaysOnscreen']) assert.equal(vpRes[key], true, `${vp}: ${key}`);
+    assert.equal(vpRes.noMainToolGrid, true, `${vp} should not expose either legacy tool grid`);
   }
 
   // AC-2: Cross-view Builtin Browser opens cleanly from 资料库
   assert.deepEqual(report.crossViewBrowser.pageErrors, [], 'Cross-view browser switch should have 0 pageerror');
+  assert.deepEqual(report.mobileProject, {oneSession:true, toolboxFits:true});
   assert.equal(report.crossViewBrowser.composerRestored, true, 'Switching to Builtin Browser must restore AssistantWorkspaceView');
   assert.equal(report.crossViewBrowser.drawerVisible, true, 'BuiltinBrowserDrawer must open visibly after cross-view click');
 

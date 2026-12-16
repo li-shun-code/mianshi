@@ -74,8 +74,13 @@ function parseStep(raw: string): ParsedStep {
       return { action: '自动续写', target: tail, kind: 'continue' };
     }
     if (head === 'exec' || head === 'bash') {
-      return { action: '执行只读检查', target: tail, kind: 'cmd' };
+      return { action: '执行命令', target: tail, kind: 'cmd' };
     }
+    if (head === 'console') {
+      return { action: '命令结果', target: tail, kind: tail.includes('status: succeeded') ? 'cmd' : 'error' };
+    }
+    if (head === 'edit') return { action: '写入结果', target: tail, kind: 'cmd' };
+    if (head === 'approval') return { action: '审批', target: tail, kind: 'info' };
     if (head === 'think') {
       return { action: '思考', target: tail, kind: 'info' };
     }
@@ -105,15 +110,15 @@ const subagentCount = computed(
 const headerText = computed(() => {
   if (props.running) {
     if (latestStep.value) {
-      const t = latestStep.value.target ? ` ${latestStep.value.target}` : '';
+      const t = latestStep.value.target ? ` ${latestStep.value.target.split('\n')[0].slice(0, 100)}` : '';
       return `${latestStep.value.action}${t}`;
     }
     return '正在探索本地项目源码...';
   }
   if (subagentCount.value > 0) {
-    return `已完成 ${steps.value.length} 步源码查阅（含 ${subagentCount.value} 个子 Agent 委派）`;
+    return `${steps.value.length} 条工具记录（含 ${subagentCount.value} 个子 Agent 委派）`;
   }
-  return `已完成 ${steps.value.length} 步项目源码查阅`;
+  return `${steps.value.length} 条工具记录`;
 });
 </script>
 
@@ -224,8 +229,12 @@ const headerText = computed(() => {
                   : 'text-slate-600'
             "
           >{{ st.action }}</span>
+          <pre
+            v-if="st.action === '命令结果'"
+            class="m-0 max-h-40 flex-1 overflow-auto whitespace-pre-wrap break-all rounded bg-slate-900 p-2 font-mono text-xs text-slate-100"
+          >{{ st.target }}</pre>
           <span
-            v-if="st.target"
+            v-else-if="st.target"
             class="font-mono text-[10px] text-slate-500 bg-slate-100/90 px-1.5 py-0.2 rounded truncate max-w-[240px]"
             :title="st.target"
           >

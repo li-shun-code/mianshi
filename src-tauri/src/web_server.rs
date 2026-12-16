@@ -10,12 +10,14 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, oneshot};
 
+use crate::ai_core::approval::ToolApprovalState;
 use crate::commands::{self, ActiveStreamsState, CryptoState};
 use crate::db::{DbPathState, DbState};
 
 const STREAM_EVENTS: &[&str] = &[
     "project-chat-stream",
     "project-chat-activity",
+    "tool-approval-request",
     "resume-chat-stream",
     "resume-chat-activity",
     "project-analysis-stream",
@@ -1028,11 +1030,26 @@ async fn dispatch_command(app: &AppHandle, cmd: &str, args: Value) -> Result<Val
     let db_path = app.state::<DbPathState>();
     let crypto = app.state::<CryptoState>();
     let streams = app.state::<ActiveStreamsState>();
+    let approvals = app.state::<ToolApprovalState>();
 
     match cmd {
         "get_app_version" => Ok(json!(commands::get_app_version())),
         "get_web_server_status" => Ok(serde_json::to_value(app.state::<WebServerState>().status()).unwrap_or(Value::Null)),
-        "cancel_ai_stream" => to_val(commands::cancel_ai_stream(streams, arg_str(&args, "streamKey"))),
+        "run_project_check" | "get_workspace_task_receipt" => Err("本地项目检查仅可从桌面应用发起".into()),
+        "cancel_ai_stream" => {
+            let key = arg_str(&args, "streamKey");
+            if key.starts_with("local-check:") {
+                Err("项目任务仅可从桌面应用停止".into())
+            } else {
+                to_val(commands::cancel_ai_stream(streams, key))
+            }
+        },
+        "respond_tool_approval" => to_val(commands::respond_tool_approval(
+            approvals,
+            arg_str(&args, "approvalId"),
+            arg_str(&args, "sessionId"),
+            arg_str(&args, "decision"),
+        )),
         "detect_local_ai_clis" => to_val(commands::detect_local_ai_clis().await),
         "list_ai_providers" => to_val(commands::list_ai_providers(db)),
         "save_ai_provider" => {
@@ -1185,13 +1202,24 @@ async fn dispatch_command(app: &AppHandle, cmd: &str, args: Value) -> Result<Val
             let thinking_level = arg_opt_str(&args, "thinkingLevel");
             let max_output_tokens = args.get("maxOutputTokens").and_then(|v| v.as_u64()).map(|n| n as u32);
             let images = serde_json::from_value(args.get("images").cloned().unwrap_or(Value::Null)).ok();
+            let assistant_mode = arg_opt_str(&args, "assistantMode");
+            let permission_mode = arg_opt_str(&args, "permissionMode");
+            let enabled_rule_files = serde_json::from_value(
+                args.get("enabledRuleFiles").cloned().unwrap_or(Value::Null),
+            )
+            .ok();
+            let post_edit_hook = arg_opt_str(&args, "postEditHook");
+            let active_plan_context = arg_opt_str(&args, "activePlanContext");
+            let sdd_phase_hint = arg_opt_str(&args, "sddPhaseHint");
             to_val(
-                commands::project_chat_workspace(
+                commands::workspace_chat::project_chat_workspace_inner(
                     app.clone(),
                     db,
                     crypto,
                     streams,
+                    approvals,
                     arg_str(&args, "projectId"),
+                    arg_opt_str(&args, "sessionId"),
                     arg_str(&args, "projectName"),
                     arg_str(&args, "projectRole"),
                     arg_str(&args, "directoryTree"),
@@ -1207,10 +1235,30 @@ async fn dispatch_command(app: &AppHandle, cmd: &str, args: Value) -> Result<Val
                     thinking_level,
                     max_output_tokens,
                     images,
+                    assistant_mode,
+                    arg_opt_str(&args, "responseVisualIntent"),
+                    permission_mode,
+                    enabled_rule_files,
+                    post_edit_hook,
+                    active_plan_context,
+                    sdd_phase_hint,
+                    false, // raw HTTP does not gain a desktop local-task authority
                 )
                 .await,
             )
         }
+        "read_project_rule_files" => to_val(commands::read_project_rule_files(arg_str(
+            &args,
+            "projectDir",
+        ))),
+        "read_project_sdd_state" => to_val(commands::read_project_sdd_state(arg_str(
+            &args,
+            "projectDir",
+        ))),
+        "init_project_sdd_constitution" => to_val(commands::init_project_sdd_constitution(
+            arg_str(&args, "projectDir"),
+            arg_str(&args, "content"),
+        )),
         "compact_project_chat" => {
             let history = serde_json::from_value(args.get("history").cloned().unwrap_or(json!([])))
                 .map_err(|e| e.to_string())?;
@@ -1308,6 +1356,12 @@ async fn dispatch_command(app: &AppHandle, cmd: &str, args: Value) -> Result<Val
         }
         "im_send_message" => to_val(commands::im_send_message(arg_str(&args, "channel"), arg_str(&args, "webhookUrl"), arg_opt_str(&args, "targetId"), arg_str(&args, "text"), arg_opt_str(&args, "accessToken")).await),
         "im_test_connection" => to_val(commands::im_test_connection(arg_str(&args, "channel"), arg_str(&args, "webhookUrl"), arg_opt_str(&args, "targetId"), arg_opt_str(&args, "accessToken")).await),
+        "list_runtime_skills" => to_val(commands::list_runtime_skills(arg_opt_str(&args, "projectDir"))),
+        "load_runtime_skill" => to_val(commands::load_runtime_skill(arg_opt_str(&args, "projectDir"), arg_str(&args, "slug"), arg_opt_str(&args, "resourcePath"))),
+        "read_project_memory" => to_val(commands::read_project_memory(arg_str(&args, "projectDir"), arg_opt_str(&args, "topic"))),
+        "write_project_memory" => to_val(commands::write_project_memory(arg_str(&args, "projectDir"), arg_str(&args, "topic"), arg_str(&args, "content"), arg_opt_str(&args, "summary"))),
+        "read_project_settings_and_hooks" => to_val(commands::read_project_settings_and_hooks(arg_str(&args, "projectDir"))),
+        "save_project_settings_and_hooks" => to_val(commands::save_project_settings_and_hooks(arg_str(&args, "projectDir"), arg_str(&args, "settingsJson"), arg_str(&args, "hooksJson"))),
         "parse_office_document" => to_val(commands::parse_office_document(arg_str(&args, "path")).await),
         "save_binary_file" => to_val(commands::save_binary_file(arg_str(&args, "path"), arg_str(&args, "base64Data")).await),
         "import_knowledge_files" => {

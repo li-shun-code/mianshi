@@ -1,3 +1,4 @@
+import { readSourceWithSubmodules as __readMod } from './_moduleReader.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -215,10 +216,10 @@ test('Module E: imBridgeStore parses project and session switching commands', ()
 });
 
 test('Backend & Constitution Contract: all 20 Rust commands, webhook route, and zero forbidden UI tokens', () => {
-  const commandsRs = fs.readFileSync(path.join(ROOT, 'src-tauri/src/commands.rs'), 'utf8');
-  const libRs = fs.readFileSync(path.join(ROOT, 'src-tauri/src/lib.rs'), 'utf8');
-  const webRs = fs.readFileSync(path.join(ROOT, 'src-tauri/src/web_server.rs'), 'utf8');
-  const tauriTs = fs.readFileSync(path.join(ROOT, 'src/api/tauri.ts'), 'utf8');
+  const commandsRs = __readMod(ROOT, 'src-tauri/src/commands.rs');
+  const libRs = __readMod(ROOT, 'src-tauri/src/lib.rs');
+  const webRs = __readMod(ROOT, 'src-tauri/src/web_server.rs');
+  const tauriTs = __readMod(ROOT, 'src/api/tauri.ts');
 
   const expectedRustCommands = [
     'git_workspace_status',
@@ -267,7 +268,7 @@ test('Backend & Constitution Contract: all 20 Rust commands, webhook route, and 
     'src/App.vue',
   ];
   for (const rel of uiFiles) {
-    const content = fs.readFileSync(path.join(ROOT, rel), 'utf8');
+    const content = __readMod(ROOT, rel);
     assert.equal(/\b(indigo|purple|violet)-/.test(content), false, `Forbidden purple class in ${rel}`);
     assert.equal(content.includes('text-blue-700'), false, `Forbidden text-blue-700 in ${rel}`);
     assert.equal(/\bwindow\.(alert|confirm|prompt)\s*\(/.test(content), false, `Forbidden native popup in ${rel}`);

@@ -13,7 +13,17 @@ export function projectChatNamespace(projectId: string): string {
   return `proj:${projectId}`;
 }
 
-export type AssistantMode = 'chat' | 'study' | 'code';
+export type AssistantMode = 'chat' | 'work' | 'study';
+
+export function normalizeAssistantMode(raw?: string | null): AssistantMode {
+  if (raw === 'work' || raw === 'code') return 'work';
+  if (raw === 'study') return 'study';
+  return 'chat';
+}
+
+export function getDefaultAssistantMode(hasProject: boolean): AssistantMode {
+  return hasProject ? 'work' : 'chat';
+}
 
 export type PermissionMode = 'plan' | 'ask' | 'accept_edits' | 'bypass';
 
@@ -58,6 +68,11 @@ export interface SlashCommandItem {
     | 'open_mcp'
     | 'open_agents'
     | 'open_team'
+    | 'show_canvas'
+    | 'show_context'
+    | 'show_rules'
+    | 'show_harness'
+    | 'open_office'
     | 'open_ssh'
     | 'deploy_project'
     | 'open_theme'
@@ -66,7 +81,9 @@ export interface SlashCommandItem {
     | 'open_browser'
     | 'open_im'
     | 'switch_project_cmd'
-    | 'switch_session_cmd';
+    | 'switch_session_cmd'
+    | 'sdd_workflow'
+    | 'bugfix_workflow';
   promptTemplate?: string;
 }
 
@@ -75,7 +92,7 @@ export const ASSISTANT_MODES: AssistantModeOption[] = [
     id: 'chat',
     label: '聊天模式',
     shortLabel: '聊天',
-    description: '日常技术问答、方案对比、架构讨论与可视化图解回答',
+    description: '轻量日常技术问答、方案对比与灵感讨论（纯对话，不改代码）',
     placeholder: '问点什么… 输入 / 调用命令或技能，Enter 发送，Shift+Enter 换行',
     starters: [
       {
@@ -84,14 +101,14 @@ export const ASSISTANT_MODES: AssistantModeOption[] = [
         prompt: '请对比 Redis Cluster 与 Redis Sentinel 在高可用、扩容和运维复杂度上的核心差异，并用表格总结选型建议。',
       },
       {
-        title: '绘制架构流程图',
-        desc: '用 Mermaid / Markmap 可视化讲解',
-        prompt: '请用 Mermaid 时序图拆解 OAuth2 Authorization Code + PKCE 的完整认证流程与安全防护点。',
+        title: '拆解认证流程',
+        desc: '清晰讲透 OAuth2 / JWT 关键安全边界',
+        prompt: '请用简洁清晰的步骤拆解 OAuth2 Authorization Code + PKCE 的完整认证流程与安全防护点。',
       },
       {
-        title: '分析当前项目',
-        desc: '自动梳理模块结构并沉淀至资料库',
-        prompt: '/analyze',
+        title: '架构权衡讨论',
+        desc: '快速评估并发、一致性与运维成本',
+        prompt: '在中小规模业务中，消息队列削峰与本地事务表各自适合什么场景？核心权衡点有哪些？',
       },
       {
         title: '沉淀知识笔记',
@@ -101,60 +118,60 @@ export const ASSISTANT_MODES: AssistantModeOption[] = [
     ],
   },
   {
+    id: 'work',
+    label: '工作模式',
+    shortLabel: '工作',
+    description: 'Codex 工程代理：读写本地源码、运行测试、查看 Diff 与实时审批',
+    placeholder: '输入开发任务、Bug 排查或代码修改需求（@ 引用文件，/ 快捷命令）…',
+    starters: [
+      {
+        title: '深度剖析当前项目',
+        desc: '扫描本地目录梳理模块边界与技术债',
+        prompt: '/analyze',
+      },
+      {
+        title: '定位并修复代码 Bug',
+        desc: '结合源码定位根因并实施最小修复',
+        prompt: '请帮我排查当前项目的核心异常，先定位根因再给出可验证的最小修复方案。',
+      },
+      {
+        title: '绘制系统架构流程图',
+        desc: '用 Mermaid 输出可缩放交互式调用链路图',
+        prompt: '请帮我用 Mermaid 绘制当前系统的核心模块交互与数据流转架构图。',
+      },
+      {
+        title: '代码评审与重构建议',
+        desc: '检查可维护性、性能瓶颈与边界条件',
+        prompt: '请对当前项目做一次结构化代码评审，按优先级列出可落地的重构建议。',
+      },
+    ],
+  },
+  {
     id: 'study',
     label: '学习模式',
     shortLabel: '学习',
-    description: '渐进式引导教学、可视化思维导图、分步拆解与随堂自测',
-    placeholder: '输入你想攻克的知识点或项目模块… 输入 / 使用 /outline /mindmap /quiz',
+    description: '源码只读伴学：渐进拆解原理、交互式思维导图、分步卡与随堂自测',
+    placeholder: '输入你想攻克的源码模块或技术原理… 输入 /outline /mindmap /quiz',
     starters: [
       {
-        title: '制定学习大纲',
+        title: '制定项目学习大纲',
         desc: '按由浅入深拆解阶段目标与里程碑',
         prompt: '我想系统掌握当前项目的核心架构与关键设计，请先帮我拆解一份 5 步渐进式学习大纲。',
       },
       {
-        title: '可视化思维导图',
-        desc: '输出可缩放 Markmap 知识全景',
-        prompt: '请用 markmap 思维导图梳理 Spring Boot 自动装配与 Bean 生命周期的核心脉络。',
+        title: '生成知识思维导图',
+        desc: '输出可缩放 Markmap 知识全景图',
+        prompt: '请用 markmap 思维导图梳理当前模块或 Spring Boot 自动装配的核心脉络。',
       },
       {
-        title: '分步交互拆解',
+        title: '分步原理拆解',
         desc: '把复杂链路拆成可点击步骤卡',
         prompt: '请用 study_steps 分步拆解 MySQL InnoDB 一次 UPDATE 语句经历 Buffer Pool、redo log、undo log 与 binlog 的完整过程。',
       },
       {
         title: '随堂交互自测',
-        desc: '检验理解并定位知识盲区',
-        prompt: '请围绕 JVM 垃圾回收（G1 / ZGC）给我出一道高质量的 study_quiz 随堂自测题。',
-      },
-    ],
-  },
-  {
-    id: 'code',
-    label: '编码模式',
-    shortLabel: '编码',
-    description: '面向源码阅读、代码审查、重构方案与最小实现设计',
-    placeholder: '描述你想排查的 Bug、重构目标或源码问题… 输入 / 使用 /analyze /code',
-    starters: [
-      {
-        title: '源码架构扫描',
-        desc: '深度扫描本地项目目录并生成架构文档',
-        prompt: '/analyze',
-      },
-      {
-        title: '代码审查与重构',
-        desc: '定位潜在并发、边界与可维护性问题',
-        prompt: '请帮我审查一段核心业务代码的异常处理、幂等性保障与性能优化空间，并给出最小改动方案。',
-      },
-      {
-        title: '接口与数据建模',
-        desc: '输出清晰的 TypeScript / SQL / UML 设计',
-        prompt: '请为一个多租户权限审批模块设计核心表结构（ER 图）与状态机流转方案。',
-      },
-      {
-        title: '疑难 Bug 根因定位',
-        desc: '按根因排查清单逐步缩小范围',
-        prompt: '生产环境出现偶发接口超时与连接池耗尽，请给出系统性的排查步骤与指标验证命令。',
+        desc: '当场检验理解并定位知识盲区',
+        prompt: '请围绕当前学习主题或 JVM 垃圾回收机制给我出一道高质量的 study_quiz 随堂自测题。',
       },
     ],
   },
@@ -172,21 +189,21 @@ export const PERMISSION_MODES: PermissionModeOption[] = [
     id: 'ask',
     label: '逐项审批 (Ask)',
     shortLabel: '逐项审批',
-    description: '默认模式：所有文档写入、修改、删除操作先展示预览卡片，确认后生效',
+    description: '默认模式：源码写入、命令、外部访问逐次确认',
     tone: 'steel',
   },
   {
     id: 'accept_edits',
     label: '自动同意编辑 (Accept Edits)',
     shortLabel: '自动编辑',
-    description: '自动应用新增与编辑文档动作；删除操作与敏感文件仍强制弹窗确认',
+    description: '本会话自动编辑项目源码及文档；终端命令和外部访问仍需逐次确认',
     tone: 'amber',
   },
   {
     id: 'bypass',
-    label: '全自动放行 (Bypass)',
-    shortLabel: '全自动',
-    description: '高信任模式：自动执行常规工作区写操作；敏感文件与删除操作仍受保护',
+    label: '自动编辑（兼容旧设置）',
+    shortLabel: '自动编辑',
+    description: '旧版设置兼容为自动编辑，不自动运行命令',
     tone: 'rose',
   },
 ];
@@ -205,8 +222,7 @@ function resolveStorage(storage?: StorageLike): StorageLike | null {
 export function loadAssistantMode(storage?: StorageLike): AssistantMode {
   const store = resolveStorage(storage);
   const raw = store?.getItem(MODE_STORAGE_KEY);
-  if (raw === 'chat' || raw === 'study' || raw === 'code') return raw;
-  return 'chat';
+  return normalizeAssistantMode(raw);
 }
 
 export function saveAssistantMode(mode: AssistantMode, storage?: StorageLike): void {
@@ -239,25 +255,27 @@ export function shouldAutoApplyActions(
   return permission === 'accept_edits' || permission === 'bypass';
 }
 
-export function getModePromptPrefix(mode: AssistantMode, permission: PermissionMode): string {
-  const modeHint =
-    mode === 'study'
-      ? '【当前模式：学习模式】请用循序渐进、通俗清晰的方式教学，在合适时主动使用 markmap、mermaid、echarts、study_steps 或 study_quiz 可视化块，并在项目学习中按需更新学习大纲。'
-      : mode === 'code'
-        ? '【当前模式：编码模式】请聚焦工程实现、源码路径、边界条件、性能与可维护性，给出结构化代码方案或精确改造步骤。'
-        : '【当前模式：聊天模式】请直接、清晰、有条理地回答问题，复杂结构可辅以表格或可视化图表。';
-
-  const permHint =
-    permission === 'plan'
-      ? '【权限模式：只读规划 (plan)】严禁输出 <workspace_doc>、<workspace_delete> 等写入/删除操作标签，仅输出分析与计划。'
-      : permission === 'ask'
-        ? '【权限模式：逐项审批 (ask)】如需修改或新增项目文档，请先在回复中说明变更内容，由用户确认后生效。'
-        : '【权限模式：允许编辑】可按需沉淀清晰的项目文档，但涉及删除操作必须明确提示并等待用户确认。';
-
-  return `${modeHint}\n${permHint}`;
+// Used for the context budget estimate only, not sent as model instructions.
+export function getReplyBudgetHint(mode: AssistantMode): string {
+  return mode === 'work' ? '工程上下文、工具说明、批准的计划和验证' :
+    mode === 'study' ? '学习进度、只读工程上下文和分步练习' : '普通对话和只读上下文';
 }
 
 const BUILTIN_SLASH_COMMANDS: SlashCommandItem[] = [
+  {
+    command: '/sdd',
+    label: 'SDD+TDD 工程工作流',
+    description: '按 Spec -> Plan -> TDD Red -> TDD Green -> Verify 门禁推进需求开发',
+    category: 'action',
+    actionType: 'sdd_workflow',
+  },
+  {
+    command: '/bugfix',
+    label: 'SDD 根因修 Bug',
+    description: '按 复现 -> 根因定位 -> 回归红测 -> 最小修复 -> 复盘 流程修复缺陷',
+    category: 'action',
+    actionType: 'bugfix_workflow',
+  },
   {
     command: '/analyze',
     label: '分析项目源码',
@@ -280,18 +298,25 @@ const BUILTIN_SLASH_COMMANDS: SlashCommandItem[] = [
     actionType: 'new',
   },
   {
-    command: '/code',
-    label: '切换编码模式',
-    description: '切至编码模式，聚焦源码分析、架构设计与代码审查',
+    command: '/work',
+    label: '切换工作模式',
+    description: '切至工作模式（仅限首轮消息前），开启完整源码读写与工程代理',
     category: 'skill',
-    modeSwitch: 'code',
+    modeSwitch: 'work',
   },
   {
     command: '/learn',
     label: '切换学习模式',
-    description: '切至学习模式，开启渐进式引导教学与可视化知识卡片',
+    description: '切至学习模式（仅限首轮消息前），开启源码只读伴学与交互自测',
     category: 'skill',
     modeSwitch: 'study',
+  },
+  {
+    command: '/chat',
+    label: '切换聊天模式',
+    description: '切至聊天模式（仅限首轮消息前），开启清爽纯对话问答',
+    category: 'skill',
+    modeSwitch: 'chat',
   },
   {
     command: '/outline',
@@ -341,6 +366,41 @@ const BUILTIN_SLASH_COMMANDS: SlashCommandItem[] = [
     description: '管理专家 Agent 角色与本地 Claude / Codex / Pi CLI 引擎',
     category: 'action',
     actionType: 'open_agents',
+  },
+  {
+    command: '/canvas',
+    label: '项目画布',
+    description: '打开当前项目的文档和学习大纲',
+    category: 'action',
+    actionType: 'show_canvas',
+  },
+  {
+    command: '/context',
+    label: '会话上下文',
+    description: '按需查看当前会话的用量和组成',
+    category: 'action',
+    actionType: 'show_context',
+  },
+  {
+    command: '/rules',
+    label: '项目规范',
+    description: '管理对话使用的规范 · 项目规则文件',
+    category: 'action',
+    actionType: 'show_rules',
+  },
+  {
+    command: '/harness',
+    label: '项目记忆与技能',
+    description: '打开当前项目的 Hermes 设置和记忆',
+    category: 'plugin',
+    actionType: 'show_harness',
+  },
+  {
+    command: '/office',
+    label: '办公文档工坊',
+    description: '打开独立的文档、表格与幻灯片工具',
+    category: 'plugin',
+    actionType: 'open_office',
   },
   {
     command: '/team',

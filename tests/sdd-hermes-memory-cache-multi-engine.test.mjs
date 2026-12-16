@@ -1,3 +1,4 @@
+import { readSourceWithSubmodules as __readMod } from './_moduleReader.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -5,7 +6,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 const ROOT = process.cwd();
-const read = (rel) => fs.readFileSync(path.join(ROOT, rel), 'utf8');
+const read = (rel) => __readMod(ROOT, rel);
 
 function createMemoryStorage() {
   const map = new Map();
@@ -366,10 +367,10 @@ test('T-004: deep integration in assistantStore (/memory /skills /mcp /agents /t
   assert.doesNotMatch(workspace, /\b(indigo|purple|violet)-/i);
   assert.doesNotMatch(workspace, /text-blue-700/);
 
-  // 3. App.vue sidebar integrates Memory · Skills · MCP hub
+  // 3. The existing command palette provides optional Memory · Skills · MCP.
   const appVue = read('src/App.vue');
   assert.match(appVue, /MemorySkillsModal/);
-  assert.match(appVue, /记忆 · 技能 · MCP/);
+  assert.match(read('src/components/CommandPaletteModal.vue'), /记忆 · 技能 · MCP/);
   assert.doesNotMatch(appVue, /\b(indigo|purple|violet)-/i);
   assert.doesNotMatch(appVue, /text-blue-700/);
 });
@@ -483,11 +484,12 @@ test('T-005: built-in SSH host management (CRUD, ~/.ssh/config auto-scan, deploy
 
   const appVue = read('src/App.vue');
   assert.match(appVue, /SshManagerModal/);
-  assert.match(appVue, /SSH 主机部署/);
+  assert.doesNotMatch(appVue, /SSH 主机部署/);
+  assert.match(read('src/components/CommandPaletteModal.vue'), /SSH 主机部署/);
   assert.match(appVue, /@open-ssh/);
 
   const workspace = read('src/views/AssistantWorkspaceView.vue');
-  assert.match(workspace, /buildSshCatalogPrompt/);
+  assert.doesNotMatch(workspace, /buildSshCatalogPrompt/);
 });
 
 test('T-006: constitution, security, and polish audit across all M2/M3/SSH modules', () => {
@@ -587,12 +589,13 @@ test('T-007: desktop pet + custom theme & switching + Windows cross-platform com
   // 2. Pet store: 3 personas, config persistence, task reducer state machine, cute quotes
   assert.equal(petMod.PET_PERSONAS.length, 3);
   const cfg1 = petMod.loadPetConfig(storage);
-  assert.equal(cfg1.enabled, true);
+  assert.equal(cfg1.enabled, false); // opt-in: keep a fresh workspace clear
   assert.equal(cfg1.personaId, 'shiba');
 
-  const cfg2 = petMod.savePetConfig({ personaId: 'tabby', petName: '橘座', desktopNotifications: true }, storage);
+  const cfg2 = petMod.savePetConfig({ enabled: true, personaId: 'tabby', petName: '橘座', desktopNotifications: true }, storage);
   assert.equal(cfg2.personaId, 'tabby');
   assert.equal(petMod.loadPetConfig(storage).personaId, 'tabby');
+  assert.equal(petMod.loadPetConfig(storage).enabled, true);
 
   const s1 = petMod.reducePetTaskState([], { type: 'start', taskId: 't1', title: '源码分析' });
   assert.equal(s1.mood, 'working');
@@ -635,8 +638,9 @@ test('T-007: desktop pet + custom theme & switching + Windows cross-platform com
   const appVue = read('src/App.vue');
   assert.match(appVue, /ThemeCustomizerModal/);
   assert.match(appVue, /DesktopPet/);
-  assert.match(appVue, /主题与外观/);
-  assert.match(appVue, /桌面宠物/);
+  const palette = read('src/components/CommandPaletteModal.vue');
+  assert.match(palette, /主题与外观/);
+  assert.match(palette, /桌面宠物/);
 
   const workspace = read('src/views/AssistantWorkspaceView.vue');
   assert.match(workspace, /emitPetTaskEvent/);

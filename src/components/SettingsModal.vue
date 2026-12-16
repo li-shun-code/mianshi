@@ -4,12 +4,10 @@ import { ElMessage } from 'element-plus';
 import {
   CopyDocument,
   Cpu,
-  Hide,
   Link,
   Monitor,
   Refresh,
   Setting,
-  View,
 } from '@element-plus/icons-vue';
 import AiSettingsView from '../views/AiSettingsView.vue';
 import {
@@ -23,7 +21,7 @@ import {
   type UpdateProxyMode,
 } from '../utils/stealthStore';
 
-export type SettingsTabKey = 'model' | 'stealth' | 'web' | 'update';
+export type SettingsTabKey = 'model' | 'web' | 'update';
 
 const props = withDefaults(
   defineProps<{
@@ -62,8 +60,6 @@ watch(
 );
 
 const {
-  appMode,
-  setAppMode,
   updateProxyMode,
   updateCustomProxy,
   setUpdateProxyConfig,
@@ -209,15 +205,6 @@ watch(
   },
 );
 
-function handleAppModeChange(mode: 'study' | 'interview') {
-  setAppMode(mode);
-  ElMessage.success(
-    mode === 'study'
-      ? '已切换为「学习模式」，已自动隐藏面试与简历相关菜单'
-      : '已切换为「面试模式」，已恢复完整备战功能',
-  );
-}
-
 function saveProxySettings() {
   const trimmed = localCustomProxy.value.trim();
   if (localProxyMode.value === 'custom' && !trimmed) {
@@ -230,7 +217,6 @@ function saveProxySettings() {
 
 const navTabs: Array<{ key: SettingsTabKey; label: string; desc: string }> = [
   { key: 'model', label: '大模型设置', desc: 'API / 本地 CLI 引擎' },
-  { key: 'stealth', label: '使用模式', desc: '学习模式 / 面试模式切换' },
   { key: 'web', label: 'Web 访问', desc: '浏览器打开，效果一致' },
   { key: 'update', label: '版本与更新', desc: '在线更新与 TUN 网络兼容' },
 ];
@@ -252,7 +238,7 @@ const navTabs: Array<{ key: SettingsTabKey; label: string; desc: string }> = [
         </div>
         <div>
           <div class="text-base font-bold text-slate-900 leading-tight">应用设置</div>
-          <div class="text-[11px] text-slate-500 mt-0.5">DevNote Studio · 大模型引擎、隐身伪装与在线更新</div>
+          <div class="text-[11px] text-slate-500 mt-0.5">DevNote Studio · 大模型引擎、本地 Web 访问与在线更新</div>
         </div>
       </div>
     </template>
@@ -274,7 +260,6 @@ const navTabs: Array<{ key: SettingsTabKey; label: string; desc: string }> = [
         >
           <el-icon :size="16" class="mt-0.5 shrink-0">
             <Cpu v-if="tab.key === 'model'" />
-            <Hide v-else-if="tab.key === 'stealth'" />
             <Monitor v-else-if="tab.key === 'web'" />
             <Refresh v-else />
           </el-icon>
@@ -294,75 +279,7 @@ const navTabs: Array<{ key: SettingsTabKey; label: string; desc: string }> = [
           <AiSettingsView embedded @updated="emit('ai-updated')" />
         </div>
 
-        <!-- Tab 2: 使用模式（学习模式 / 面试模式） -->
-        <div v-else-if="activeTab === 'stealth'" class="space-y-4">
-          <div class="rounded-2xl border border-slate-200/80 bg-slate-50/60 p-5 space-y-4">
-            <div class="flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <div class="flex items-center gap-2">
-                  <el-icon :size="18" class="text-blue-600">
-                    <Hide v-if="appMode === 'study'" />
-                    <View v-else />
-                  </el-icon>
-                  <span class="text-sm font-bold text-slate-900">选择使用模式</span>
-                </div>
-                <p class="text-xs text-slate-500 mt-1">
-                  根据当前使用场景自由切换「学习模式」或「面试模式」，界面菜单与功能入口将实时同步调整。
-                </p>
-              </div>
-              <div class="text-[11px] text-blue-700 bg-blue-50/80 border border-blue-100 rounded-lg px-2.5 py-1 inline-flex items-center gap-1.5">
-                <span>快捷秒切：</span>
-                <kbd class="px-1.5 py-0.5 rounded bg-white border border-blue-200 font-mono text-[10px] text-slate-700">Ctrl</kbd>
-                <span>+</span>
-                <kbd class="px-1.5 py-0.5 rounded bg-white border border-blue-200 font-mono text-[10px] text-slate-700">Shift</kbd>
-                <span>+</span>
-                <kbd class="px-1.5 py-0.5 rounded bg-white border border-blue-200 font-mono text-[10px] text-slate-700">H</kbd>
-              </div>
-            </div>
-
-            <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <button
-                type="button"
-                class="text-left rounded-2xl p-4 border-2 transition cursor-pointer space-y-2"
-                :class="
-                  appMode === 'study'
-                    ? 'bg-white border-blue-600 shadow-sm'
-                    : 'bg-white/70 border-slate-200 hover:border-blue-300'
-                "
-                @click="handleAppModeChange('study')"
-              >
-                <div class="flex items-center justify-between gap-2">
-                  <span class="text-sm font-bold text-slate-900">学习模式</span>
-                  <el-tag v-if="appMode === 'study'" size="small" type="primary" effect="dark" round>当前</el-tag>
-                </div>
-                <p class="text-xs text-slate-600 leading-5">
-                  聚焦项目源码梳理、多文档与流程图沉淀、本地资料库查阅。自动隐藏简历中心、模拟面试、题库刷题与求职管理菜单，项目管理中也不展示简历与面试关联内容。
-                </p>
-              </button>
-
-              <button
-                type="button"
-                class="text-left rounded-2xl p-4 border-2 transition cursor-pointer space-y-2"
-                :class="
-                  appMode === 'interview'
-                    ? 'bg-white border-blue-600 shadow-sm'
-                    : 'bg-white/70 border-slate-200 hover:border-blue-300'
-                "
-                @click="handleAppModeChange('interview')"
-              >
-                <div class="flex items-center justify-between gap-2">
-                  <span class="text-sm font-bold text-slate-900">面试模式</span>
-                  <el-tag v-if="appMode === 'interview'" size="small" type="primary" effect="dark" round>当前</el-tag>
-                </div>
-                <p class="text-xs text-slate-600 leading-5">
-                  开启全功能求职备战闭环：包含简历中心、AI 模拟面试、题库与刷题、求职日程追踪，以及项目与简历一键同步功能。
-                </p>
-              </button>
-            </div>
-          </div>
-        </div>
-
-        <!-- Tab 3: Web 访问 -->
+        <!-- Tab 2: Web 访问 -->
         <div v-else-if="activeTab === 'web'" class="space-y-4">
           <div class="rounded-2xl border border-slate-200/80 bg-slate-50/60 p-5 flex items-center justify-between gap-4">
             <div class="space-y-1">

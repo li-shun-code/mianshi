@@ -1,26 +1,21 @@
 <script setup lang="ts">
-import { computed, markRaw, onBeforeUnmount, onMounted, ref, watch, type Component } from 'vue';
+import { computed, markRaw, nextTick, onBeforeUnmount, onMounted, ref, watch, type Component } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
 import {
   ArrowDown,
   ArrowRight,
   ChatDotRound,
-  Connection,
-  Cpu,
   Document,
   Expand,
   Fold,
   Folder,
   FolderOpened,
-  Grid,
-  MagicStick,
   Microphone,
   MoreFilled,
   Plus,
   Reading,
   Search,
   Setting,
-  Star,
   Suitcase,
 } from '@element-plus/icons-vue';
 import type { UnlistenFn } from '@tauri-apps/api/event';
@@ -51,6 +46,7 @@ import {
 import {
   deleteChatSession,
   renameChatSession,
+  setActiveChatSession,
   type ChatSessionRecord,
 } from './utils/resumeChatHistory';
 import { usePluginStore, type PluginId } from './utils/pluginStore';
@@ -99,7 +95,10 @@ function readExpandedProjectIds(): string[] {
 const sidebarCollapsed = ref(readInitialSidebarCollapsed());
 const mobileSidebarOpen = ref(false);
 const commandPaletteVisible = ref(false);
-const toolboxPopoverVisible = ref(false);
+const sidebarMenuVisible = ref(false);
+const sidebarNav = ref<HTMLElement | null>(null);
+let mobileSidebarInvoker: HTMLElement | null = null;
+const activeThreadStatus = ref<{ key: string; state: 'running' | 'approval' } | null>(null);
 const settingsVisible = ref(false);
 const settingsInitialTab = ref<SettingsTabKey>('model');
 const pluginCenterVisible = ref(false);
@@ -113,6 +112,12 @@ const petVisible = ref(loadPetConfig().enabled);
 const pendingBrowserRequest = ref<{ nonce: number; url?: string } | null>(null);
 
 function handleGlobalKeydown(e: KeyboardEvent) {
+  if (e.key === 'Escape' && mobileSidebarOpen.value && !sidebarMenuVisible.value &&
+      !commandPaletteVisible.value && !createProjectDialogVisible.value) {
+    e.preventDefault();
+    closeMobileSidebar();
+    return;
+  }
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
     e.preventDefault();
     commandPaletteVisible.value = !commandPaletteVisible.value;
@@ -168,6 +173,9 @@ const expandedProjectIds = ref<string[]>(readExpandedProjectIds());
 
 const activeProjectId = ref<string | null>(null);
 const activeChatSessionId = ref<string>('');
+const activeConversationTitle = computed(() =>
+  currentScopeSessions.value.find(s => s.id === activeChatSessionId.value)?.title || '新对话',
+);
 const activeProjectDir = computed(() => {
   if (!activeProjectId.value) return '';
   return projects.value.find((p) => p.id === activeProjectId.value)?.projectDir || '';
@@ -265,6 +273,40 @@ function toggleSidebar() {
   }
 }
 
+function closeMobileSidebar() {
+  mobileSidebarOpen.value = false;
+  sidebarMenuVisible.value = false;
+  mobileSidebarInvoker?.focus();
+  mobileSidebarInvoker = null;
+}
+
+async function toggleMobileSidebar() {
+  if (mobileSidebarOpen.value) {
+    closeMobileSidebar();
+    return;
+  }
+  mobileSidebarInvoker = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  sidebarCollapsed.value = false;
+  mobileSidebarOpen.value = true;
+  await nextTick();
+  sidebarNav.value?.querySelector<HTMLElement>('[aria-current="page"], [data-primary-chat]')?.focus();
+}
+
+function goToConversation() {
+  activeView.value = 'assistant';
+  closeMobileSidebar();
+}
+
+function openSidebarSearch() {
+  closeMobileSidebar();
+  commandPaletteVisible.value = true;
+}
+
+function threadStatusLabel(key: string): string {
+  if (activeThreadStatus.value?.key !== key) return '';
+  return activeThreadStatus.value.state === 'approval' ? '等确认' : '运行中';
+}
+
 function isProjectExpanded(projectId: string): boolean {
   return expandedProjectIds.value.includes(projectId);
 }
@@ -279,17 +321,18 @@ function toggleProjectExpand(projectId: string) {
 }
 
 function selectGeneralSession(sessionId: string) {
+  setActiveChatSession(GENERAL_CHAT_NAMESPACE, sessionId, DEFAULT_ASSISTANT_GREETING);
   activeProjectId.value = null;
   activeChatSessionId.value = sessionId;
-  activeView.value = 'assistant';
-  mobileSidebarOpen.value = false;
+  goToConversation();
 }
 
 function selectProjectSession(projectId: string, sessionId: string) {
+  setActiveChatSession(projectChatNamespace(projectId), sessionId, DEFAULT_ASSISTANT_GREETING);
   activeProjectId.value = projectId;
   activeChatSessionId.value = sessionId;
   activeView.value = 'assistant';
-  mobileSidebarOpen.value = false;
+  closeMobileSidebar();
   if (!isProjectExpanded(projectId)) {
     expandedProjectIds.value = [...expandedProjectIds.value, projectId];
     persistExpandedProjects();
@@ -297,19 +340,27 @@ function selectProjectSession(projectId: string, sessionId: string) {
 }
 
 function handleProjectHeaderClick(project: ProjectRecord) {
-  const wasExpanded = isProjectExpanded(project.id);
-  toggleProjectExpand(project.id);
-  if (!wasExpanded) {
-    const list = projectSessionsMap.value[project.id] || loadProjectSessions(project.id).sessions;
-    const nextId = list[0]?.id || createProjectSession(project.id).activeSessionId;
+  if (activeProjectId.value !== project.id) {
+    if (!isProjectExpanded(project.id)) {
+      expandedProjectIds.value = [...expandedProjectIds.value, project.id];
+      persistExpandedProjects();
+    }
+    const loaded = loadProjectSessions(project.id);
+    const list = loaded.sessions;
+    const nextId =
+      (loaded.activeSessionId && list.some((s) => s.id === loaded.activeSessionId)
+        ? loaded.activeSessionId
+        : list[0]?.id) || createProjectSession(project.id).activeSessionId;
     projectSessionsMap.value = {
       ...projectSessionsMap.value,
       [project.id]: loadProjectSessions(project.id).sessions,
     };
+    setActiveChatSession(projectChatNamespace(project.id), nextId, DEFAULT_ASSISTANT_GREETING);
     activeProjectId.value = project.id;
     activeChatSessionId.value = nextId;
-    activeView.value = 'assistant';
   }
+  if (!isProjectExpanded(project.id)) toggleProjectExpand(project.id);
+  goToConversation();
 }
 
 function handleNewGeneralChat() {
@@ -317,7 +368,7 @@ function handleNewGeneralChat() {
   generalSessions.value = created.sessions;
   activeProjectId.value = null;
   activeChatSessionId.value = created.activeSessionId;
-  activeView.value = 'assistant';
+  goToConversation();
 }
 
 function handleNewProjectChat(projectId: string) {
@@ -332,7 +383,7 @@ function handleNewProjectChat(projectId: string) {
   }
   activeProjectId.value = projectId;
   activeChatSessionId.value = created.activeSessionId;
-  activeView.value = 'assistant';
+  goToConversation();
 }
 
 function handleSwitchProjectByCommand(projectId: string | null) {
@@ -444,12 +495,14 @@ function confirmCreateProject() {
     projectDir: newProjectDir.value.trim(),
     description: newProjectDesc.value.trim(),
   });
-  const firstState = createProjectSession(created.id);
+  // Loading a fresh project's namespace already creates its first conversation.
+  const firstState = loadProjectSessions(created.id);
   if (!expandedProjectIds.value.includes(created.id)) {
     expandedProjectIds.value = [created.id, ...expandedProjectIds.value];
     persistExpandedProjects();
   }
   createProjectDialogVisible.value = false;
+  mobileSidebarOpen.value = false;
   refreshSidebarData();
   activeProjectId.value = created.id;
   activeChatSessionId.value = firstState.activeSessionId;
@@ -506,11 +559,12 @@ const PLUGIN_NAV_META: Record<PluginId, { label: string; view: AppViewKey; icon:
 
 function openPluginView(pluginId: PluginId) {
   if (!isPluginEnabled(pluginId)) {
-    ElMessage.info('该插件尚未启用，可在左下角「插件中心」开启');
+    ElMessage.info('请先在「更多 → 管理扩展」启用此功能');
     pluginCenterVisible.value = true;
     return;
   }
   activeView.value = PLUGIN_NAV_META[pluginId].view;
+  closeMobileSidebar();
 }
 
 function handlePluginToggled(payload: { id: PluginId; enabled: boolean }) {
@@ -617,17 +671,6 @@ async function refreshActiveProvider() {
   } catch {
     // ignore
   }
-}
-
-function providerTypeLabel(t?: string): string {
-  const map: Record<string, string> = {
-    openai_api: '加密 API',
-    claude_code: 'Claude Code',
-    codex: 'Codex CLI',
-    pi: 'Pi Agent',
-    custom_cli: '自定义 CLI',
-  };
-  return (t && map[t]) || '未配置';
 }
 
 function formatBytes(bytes: number): string {
@@ -782,26 +825,29 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="h-screen w-screen flex overflow-hidden bg-[#F7F8FA] text-[#1F2937] select-none relative">
+  <div class="h-dvh w-full flex overflow-hidden bg-[#F7F8FA] text-[#1F2937] select-none relative">
     <!-- 移动端抽屉遮罩 -->
     <div
       v-if="mobileSidebarOpen"
       class="fixed inset-0 bg-slate-900/35 z-30 md:hidden"
-      @click="mobileSidebarOpen = false"
+      @click="closeMobileSidebar"
     />
 
-    <!-- DeepSeek 风格左侧极简侧边栏（248px，支持一键收缩 & 移动端抽屉） -->
+    <!-- Project and conversation navigation -->
     <aside
+      ref="sidebarNav"
+      id="workspace-sidebar"
+      aria-label="项目与对话"
       v-show="!focused || activeView !== 'library' || questionSubTab !== 'practice'"
-      class="shrink-0 bg-[#F7F8FA] border-r border-slate-200/80 flex flex-col h-full transition-[width,transform] duration-200 fixed md:static inset-y-0 left-0 z-40 md:z-auto"
+      class="shrink-0 bg-[#f8f9fb] border-r border-slate-200/80 flex flex-col h-full transition-[width,transform] duration-200 fixed md:static inset-y-0 left-0 z-40 md:z-auto"
       :class="[
-        sidebarCollapsed ? 'w-[64px]' : 'w-[248px]',
-        mobileSidebarOpen ? 'translate-x-0 shadow-xl md:shadow-none' : '-translate-x-full md:translate-x-0',
+        sidebarCollapsed ? 'w-[64px]' : 'w-[228px]',
+        mobileSidebarOpen ? 'translate-x-0 shadow-xl md:shadow-none' : 'invisible md:visible -translate-x-full md:translate-x-0',
       ]"
     >
-      <!-- 顶部 Brand + 折叠 + 新建对话 + 快捷跳转 -->
+      <!-- 工作区、搜索、新建当前项目对话 -->
       <div
-        class="pt-3 pb-2.5 border-b border-slate-200/60 shrink-0"
+        class="pt-3 pb-2.5 shrink-0"
         :class="sidebarCollapsed ? 'px-2 flex flex-col items-center gap-2' : 'px-3 space-y-2'"
       >
         <div
@@ -811,58 +857,59 @@ onBeforeUnmount(() => {
           <button
             type="button"
             class="flex items-center gap-2 min-w-0 cursor-pointer text-left"
-            @click="activeView = 'assistant'; mobileSidebarOpen = false"
+            aria-label="返回当前对话"
+            @click="goToConversation"
           >
-            <div class="w-7 h-7 rounded-lg bg-[#336699] text-white flex items-center justify-center font-semibold text-xs shrink-0">
-              D
-            </div>
+            <el-icon class="w-7 h-7 shrink-0 rounded-md bg-slate-200/70 text-slate-700" :size="15"><ChatDotRound /></el-icon>
             <span v-if="!sidebarCollapsed" class="font-semibold text-[14px] text-[#1F2937] tracking-tight truncate">
               DevNote Studio
             </span>
           </button>
 
-          <el-tooltip :content="sidebarCollapsed ? '展开侧栏' : '收起侧栏'" placement="right">
-            <button
-              type="button"
-              class="w-7 h-7 rounded-lg flex items-center justify-center text-slate-500 hover:text-[#1F2937] hover:bg-slate-200/60 transition cursor-pointer shrink-0"
-              @click="toggleSidebar"
-            >
-              <el-icon :size="15">
-                <Expand v-if="sidebarCollapsed" />
-                <Fold v-else />
-              </el-icon>
-            </button>
-          </el-tooltip>
+          <button
+            type="button"
+            class="w-7 h-7 rounded-lg flex items-center justify-center text-slate-500 hover:text-[#1F2937] hover:bg-slate-200/60 transition cursor-pointer shrink-0"
+            :aria-label="sidebarCollapsed ? '展开侧栏' : '收起侧栏'"
+            :title="sidebarCollapsed ? '展开侧栏' : '收起侧栏'"
+            :aria-expanded="!sidebarCollapsed"
+            @click="mobileSidebarOpen ? closeMobileSidebar() : toggleSidebar()"
+          >
+            <el-icon :size="15">
+              <Expand v-if="sidebarCollapsed" />
+              <Fold v-else />
+            </el-icon>
+          </button>
         </div>
 
         <div :class="sidebarCollapsed ? 'w-full flex flex-col gap-1.5' : 'flex items-center gap-1.5'">
-          <el-tooltip content="新建对话" placement="right" :disabled="!sidebarCollapsed">
-            <button
-              type="button"
-              class="flex-1 flex items-center justify-center gap-1.5 rounded-xl border border-slate-200 bg-white text-[#1F2937] hover:border-[#336699]/50 hover:bg-slate-50 transition cursor-pointer font-medium text-[13px] shadow-2xs"
-              :class="sidebarCollapsed ? 'h-9 px-0 w-full' : 'h-9 px-3'"
-              @click="handleNewGeneralChat(); mobileSidebarOpen = false"
-            >
-              <el-icon :size="15" class="text-[#336699]"><Plus /></el-icon>
-              <span v-if="!sidebarCollapsed">新建对话</span>
-            </button>
-          </el-tooltip>
+          <button
+            type="button"
+            class="flex-1 flex items-center gap-2 rounded-lg text-slate-800 hover:bg-slate-200/65 transition cursor-pointer font-medium text-[13px]"
+            :class="sidebarCollapsed ? 'h-9 justify-center w-full' : 'h-9 px-2.5'"
+            aria-label="新建对话"
+            data-primary-chat
+            title="新建对话"
+            @click="handleNewSessionByCommand()"
+          >
+            <el-icon :size="15" class="text-[#336699]"><Plus /></el-icon>
+            <span v-if="!sidebarCollapsed">新建对话</span>
+          </button>
 
-          <el-tooltip content="快速搜索项目、对话或工具 (⌘K)" placement="right">
-            <button
-              type="button"
-              class="h-9 rounded-xl border border-slate-200 bg-white text-slate-500 hover:border-[#336699]/50 hover:text-[#336699] transition cursor-pointer flex items-center justify-center shrink-0"
-              :class="sidebarCollapsed ? 'w-full' : 'w-9'"
-              @click="commandPaletteVisible = true"
-            >
-              <el-icon :size="15"><Search /></el-icon>
-            </button>
-          </el-tooltip>
+          <button
+            type="button"
+            class="h-9 rounded-lg text-slate-600 hover:bg-slate-200/65 transition cursor-pointer flex items-center justify-center shrink-0"
+            :class="sidebarCollapsed ? 'w-full' : 'w-9'"
+            aria-label="搜索项目与对话"
+            title="搜索项目与对话 (⌘K / Ctrl+K)"
+            @click="openSidebarSearch"
+          >
+            <el-icon :size="15"><Search /></el-icon>
+          </button>
         </div>
       </div>
 
       <!-- 中部可滚动区：项目（文件夹多对话）+ 自由对话 -->
-      <div v-if="!sidebarCollapsed" class="flex-1 min-h-0 overflow-y-auto px-2.5 py-2.5 space-y-4">
+      <nav v-if="!sidebarCollapsed" aria-label="会话列表" class="flex-1 min-h-0 overflow-y-auto px-2.5 py-2.5 space-y-4">
         <!-- 项目（文件夹）分组 -->
         <div>
           <div class="px-2 pb-1.5 flex items-center justify-between">
@@ -871,16 +918,16 @@ onBeforeUnmount(() => {
               <button
                 type="button"
                 class="inline-flex items-center gap-0.5 text-[11px] text-slate-500 hover:text-[#336699] px-1.5 py-0.5 rounded hover:bg-slate-200/60 transition cursor-pointer"
+                aria-label="新建项目"
                 @click="openCreateProjectDialog"
               >
                 <el-icon :size="12"><Plus /></el-icon>
-                <span>新建项目</span>
               </button>
             </el-tooltip>
           </div>
 
           <div v-if="projects.length === 0" class="px-2 py-2 text-[12px] text-slate-400">
-            暂无项目，点击右上角新建
+            暂无项目
           </div>
 
           <div v-else class="space-y-0.5">
@@ -893,23 +940,34 @@ onBeforeUnmount(() => {
                     ? 'bg-slate-200/70 text-[#1F2937] font-medium'
                     : 'text-slate-700 hover:bg-slate-200/50'
                 "
-                @click="handleProjectHeaderClick(proj)"
               >
-                <el-icon :size="12" class="text-slate-400 shrink-0">
-                  <ArrowDown v-if="isProjectExpanded(proj.id)" />
-                  <ArrowRight v-else />
-                </el-icon>
-                <el-icon :size="14" class="text-[#336699] shrink-0">
-                  <FolderOpened v-if="isProjectExpanded(proj.id)" />
-                  <Folder v-else />
-                </el-icon>
-                <span class="flex-1 min-w-0 truncate">{{ proj.name }}</span>
+                <button
+                  type="button"
+                  class="w-4 h-4 rounded flex items-center justify-center text-slate-400 hover:text-slate-700 hover:bg-slate-200/70 transition shrink-0 cursor-pointer"
+                  :title="isProjectExpanded(proj.id) ? '折叠项目会话' : '展开项目会话'"
+                  :aria-label="(isProjectExpanded(proj.id) ? '折叠 ' : '展开 ') + proj.name"
+                  :aria-expanded="isProjectExpanded(proj.id)"
+                  @click.stop="toggleProjectExpand(proj.id)"
+                >
+                  <el-icon :size="12">
+                    <ArrowDown v-if="isProjectExpanded(proj.id)" />
+                    <ArrowRight v-else />
+                  </el-icon>
+                </button>
+                <button type="button" class="flex-1 min-w-0 flex items-center gap-1.5 text-left" @click="handleProjectHeaderClick(proj)">
+                  <el-icon :size="14" class="text-slate-500 shrink-0">
+                    <FolderOpened v-if="isProjectExpanded(proj.id)" />
+                    <Folder v-else />
+                  </el-icon>
+                  <span class="truncate">{{ proj.name }}</span>
+                </button>
 
-                <div class="flex items-center gap-0.5 opacity-0 group-hover:opacity-100 transition shrink-0" @click.stop>
+                <div class="flex items-center gap-0.5 md:opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition shrink-0">
                   <el-tooltip content="在项目中新建对话" placement="top">
                     <button
                       type="button"
                       class="w-5 h-5 rounded flex items-center justify-center text-slate-500 hover:text-[#336699] hover:bg-white transition cursor-pointer"
+                      :aria-label="'在 ' + proj.name + ' 新建对话'"
                       @click="handleNewProjectChat(proj.id)"
                     >
                       <el-icon :size="12"><Plus /></el-icon>
@@ -919,7 +977,8 @@ onBeforeUnmount(() => {
                   <el-dropdown trigger="click" placement="bottom-end">
                     <button
                       type="button"
-                      class="w-5 h-5 rounded flex items-center justify-center text-slate-500 hover:text-[#1F2937] hover:bg-white transition cursor-pointer"
+                      class="w-6 h-6 rounded flex items-center justify-center text-slate-500 hover:text-[#1F2937] hover:bg-white transition cursor-pointer"
+                      :aria-label="proj.name + ' 项目选项'"
                     >
                       <el-icon :size="12"><MoreFilled /></el-icon>
                     </button>
@@ -937,7 +996,7 @@ onBeforeUnmount(() => {
               </div>
 
               <!-- 项目内的多对话列表 -->
-              <div v-if="isProjectExpanded(proj.id)" class="pl-5 space-y-0.5">
+              <div v-if="isProjectExpanded(proj.id)" class="pl-5 space-y-0.5" data-testid="project-sessions">
                 <div
                   v-for="sess in (projectSessionsMap[proj.id] || [])"
                   :key="sess.id"
@@ -947,16 +1006,20 @@ onBeforeUnmount(() => {
                       ? 'bg-white text-[#1F2937] font-medium shadow-2xs ring-1 ring-slate-200/80'
                       : 'text-slate-600 hover:bg-slate-200/50 hover:text-[#1F2937]'
                   "
-                  @click="selectProjectSession(proj.id, sess.id)"
                 >
-                  <el-icon :size="12" class="text-slate-400 shrink-0"><ChatDotRound /></el-icon>
-                  <span class="flex-1 min-w-0 truncate">{{ sess.title }}</span>
+                  <button type="button" class="flex-1 min-w-0 truncate text-left py-0.5" :title="sess.title"
+                    :aria-current="activeView === 'assistant' && activeProjectId === proj.id && activeChatSessionId === sess.id ? 'page' : undefined"
+                    @click="selectProjectSession(proj.id, sess.id)"
+                  >{{ sess.title }}</button>
+                  <span v-if="threadStatusLabel(projectChatNamespace(proj.id) + ':' + sess.id)" role="status" class="thread-state"
+                    :data-state="activeThreadStatus?.state">{{ threadStatusLabel(projectChatNamespace(proj.id) + ':' + sess.id) }}</span>
 
-                  <div class="opacity-0 group-hover:opacity-100 transition shrink-0" @click.stop>
+                  <div class="md:opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition shrink-0">
                     <el-dropdown trigger="click" placement="bottom-end">
                       <button
                         type="button"
-                        class="w-5 h-5 rounded flex items-center justify-center text-slate-400 hover:text-[#1F2937] hover:bg-slate-100 cursor-pointer"
+                        class="w-6 h-6 rounded flex items-center justify-center text-slate-500 hover:text-[#1F2937] hover:bg-slate-100 cursor-pointer"
+                        :aria-label="sess.title + ' 对话选项'"
                       >
                         <el-icon :size="12"><MoreFilled /></el-icon>
                       </button>
@@ -982,6 +1045,9 @@ onBeforeUnmount(() => {
         <div>
           <div class="px-2 pb-1.5 flex items-center justify-between">
             <span class="text-[11px] font-semibold tracking-wider text-slate-500">自由对话</span>
+            <button type="button" aria-label="新建自由对话" title="新建自由对话" class="w-6 h-6 flex items-center justify-center rounded text-slate-500 hover:bg-slate-200" @click="handleNewGeneralChat">
+              <el-icon :size="13"><Plus /></el-icon>
+            </button>
           </div>
 
           <div class="space-y-0.5">
@@ -994,16 +1060,20 @@ onBeforeUnmount(() => {
                   ? 'bg-white text-[#1F2937] font-medium shadow-2xs ring-1 ring-slate-200/80'
                   : 'text-slate-600 hover:bg-slate-200/50 hover:text-[#1F2937]'
               "
-              @click="selectGeneralSession(sess.id)"
             >
-              <el-icon :size="13" class="text-slate-400 shrink-0"><ChatDotRound /></el-icon>
-              <span class="flex-1 min-w-0 truncate">{{ sess.title }}</span>
+              <button type="button" class="flex-1 min-w-0 truncate text-left py-0.5" :title="sess.title"
+                :aria-current="activeView === 'assistant' && activeProjectId === null && activeChatSessionId === sess.id ? 'page' : undefined"
+                @click="selectGeneralSession(sess.id)"
+              >{{ sess.title }}</button>
+              <span v-if="threadStatusLabel(GENERAL_CHAT_NAMESPACE + ':' + sess.id)" role="status" class="thread-state"
+                :data-state="activeThreadStatus?.state">{{ threadStatusLabel(GENERAL_CHAT_NAMESPACE + ':' + sess.id) }}</span>
 
-              <div class="opacity-0 group-hover:opacity-100 transition shrink-0" @click.stop>
+              <div class="md:opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition shrink-0">
                 <el-dropdown trigger="click" placement="bottom-end">
                   <button
                     type="button"
-                    class="w-5 h-5 rounded flex items-center justify-center text-slate-400 hover:text-[#1F2937] hover:bg-slate-100 cursor-pointer"
+                    class="w-6 h-6 rounded flex items-center justify-center text-slate-500 hover:text-[#1F2937] hover:bg-slate-100 cursor-pointer"
+                    :aria-label="sess.title + ' 对话选项'"
                   >
                     <el-icon :size="12"><MoreFilled /></el-icon>
                   </button>
@@ -1022,251 +1092,47 @@ onBeforeUnmount(() => {
             </div>
           </div>
         </div>
-      </div>
+      </nav>
 
       <!-- 折叠态占位撑开 -->
       <div v-else class="flex-1" />
 
-      <!-- 底部固定功能区：内置「资料库」+「插件中心」+ 动态已启用插件 + 设置 -->
-      <div class="p-2 border-t border-slate-200/70 shrink-0 space-y-1 bg-[#F7F8FA]">
-        <!-- 已启用插件入口（未启用时不渲染） -->
-        <template v-if="enabledPlugins.length > 0">
-          <div
-            v-if="!sidebarCollapsed"
-            class="px-2 pt-0.5 pb-0.5 text-[10px] font-semibold tracking-wider text-slate-400"
-          >
-            已启用插件
-          </div>
-          <el-tooltip
-            v-for="plugin in enabledPlugins"
-            :key="plugin.id"
-            :content="plugin.name"
-            placement="right"
-            :disabled="!sidebarCollapsed"
-          >
-            <button
-              type="button"
-              class="w-full flex items-center rounded-lg text-[13px] transition cursor-pointer"
-              :class="[
-                sidebarCollapsed ? 'justify-center h-9 px-0' : 'gap-2.5 px-2.5 py-2',
-                activeView === PLUGIN_NAV_META[plugin.id].view ||
-                (plugin.id === 'mock-interview' && (activeView === 'jobs' || activeView === 'interview'))
-                  ? 'bg-white text-[#1F2937] font-medium shadow-2xs ring-1 ring-slate-200/80'
-                  : 'text-slate-600 hover:bg-slate-200/60 hover:text-[#1F2937]',
-              ]"
-              @click="openPluginView(plugin.id)"
-            >
-              <el-icon :size="15" class="text-[#336699] shrink-0">
-                <component :is="PLUGIN_NAV_META[plugin.id].icon" />
-              </el-icon>
-              <span v-if="!sidebarCollapsed" class="truncate">{{ plugin.name }}</span>
-            </button>
-          </el-tooltip>
-
-          <!-- 进行中的面试间快捷入口 -->
-          <el-tooltip
-            v-if="activeInterviewSessionId && isPluginEnabled('mock-interview')"
-            :content="`面试间 #${activeInterviewSessionId}`"
-            placement="right"
-            :disabled="!sidebarCollapsed"
-          >
-            <button
-              type="button"
-              class="w-full flex items-center rounded-lg text-[12.5px] transition cursor-pointer border border-emerald-200 bg-emerald-50/70 text-slate-700 hover:bg-emerald-50"
-              :class="sidebarCollapsed ? 'justify-center h-8 px-0' : 'justify-between px-2.5 py-1.5'"
-              @click="activeView = 'interview'"
-            >
-              <span class="flex items-center gap-2 min-w-0">
-                <el-icon :size="14" class="text-emerald-600 shrink-0"><Microphone /></el-icon>
-                <span v-if="!sidebarCollapsed" class="truncate">面试间 #{{ activeInterviewSessionId }}</span>
-              </span>
-              <span class="w-2 h-2 rounded-full bg-emerald-500 animate-pulse shrink-0" />
-            </button>
-          </el-tooltip>
-        </template>
-
-        <!-- 内置：资料库 -->
-        <el-tooltip content="资料库（内置）" placement="right" :disabled="!sidebarCollapsed">
-          <button
-            type="button"
-            class="w-full flex items-center rounded-lg text-[13px] transition cursor-pointer"
-            :class="[
-              sidebarCollapsed ? 'justify-center h-9 px-0' : 'gap-2.5 px-2.5 py-2',
-              activeView === 'knowledge'
-                ? 'bg-white text-[#1F2937] font-medium shadow-2xs ring-1 ring-slate-200/80'
-                : 'text-slate-600 hover:bg-slate-200/60 hover:text-[#1F2937]',
-            ]"
-            @click="activeView = 'knowledge'; mobileSidebarOpen = false"
-          >
-            <el-icon :size="15" class="text-[#336699] shrink-0"><FolderOpened /></el-icon>
-            <span v-if="!sidebarCollapsed" class="truncate">资料库</span>
+      <div class="p-2 border-t border-slate-200/70 shrink-0 flex gap-1" :class="sidebarCollapsed ? 'flex-col' : 'items-center'">
+        <el-dropdown trigger="click" placement="top-start" class="flex-1 min-w-0" @visible-change="sidebarMenuVisible = $event">
+          <button type="button" aria-label="更多" title="更多" class="w-full flex gap-2.5 items-center h-9 px-2.5 rounded-lg text-slate-600 text-[13px] hover:bg-slate-200/60"
+            :class="sidebarCollapsed ? 'justify-center' : ''">
+            <el-icon :size="15"><MoreFilled /></el-icon>
+            <span v-if="!sidebarCollapsed">更多</span>
           </button>
-        </el-tooltip>
-
-        <!-- 收拢低频工具：工具箱与扩展 Popover -->
-        <el-popover
-          v-model:visible="toolboxPopoverVisible"
-          placement="right-end"
-          :width="244"
-          trigger="click"
-        >
-          <template #reference>
-            <button
-              type="button"
-              class="w-full flex items-center rounded-lg text-[13px] text-slate-600 hover:bg-slate-200/60 hover:text-[#1F2937] transition cursor-pointer"
-              :class="sidebarCollapsed ? 'justify-center h-9 px-0' : 'justify-between px-2.5 py-2'"
-              title="工具箱与扩展（记忆、SSH、浏览器、微信/QQ、外观、插件）"
-            >
-              <span class="flex items-center gap-2.5 min-w-0">
-                <el-icon :size="15" class="text-[#336699] shrink-0"><Grid /></el-icon>
-                <span v-if="!sidebarCollapsed" class="truncate">工具箱与扩展</span>
-              </span>
-              <span
-                v-if="!sidebarCollapsed && enabledPlugins.length > 0"
-                class="text-[10.5px] px-1.5 py-0.2 rounded-full bg-slate-200/80 text-slate-600 font-medium"
-              >
-                {{ enabledPlugins.length }}
-              </span>
-            </button>
+          <template #dropdown>
+            <el-dropdown-menu>
+              <el-dropdown-item @click="activeView = 'knowledge'; closeMobileSidebar()">资料库</el-dropdown-item>
+              <el-dropdown-item v-for="plugin in enabledPlugins" :key="plugin.id" @click="openPluginView(plugin.id)">
+                <el-icon :size="15"><component :is="PLUGIN_NAV_META[plugin.id].icon" /></el-icon>{{ plugin.name }}
+              </el-dropdown-item>
+              <el-dropdown-item v-if="activeInterviewSessionId && isPluginEnabled('mock-interview')"
+                @click="activeView = 'interview'; closeMobileSidebar()">继续面试</el-dropdown-item>
+              <el-dropdown-item divided @click="closeMobileSidebar(); pluginCenterVisible = true">管理扩展</el-dropdown-item>
+            </el-dropdown-menu>
           </template>
-
-          <div class="space-y-1 text-[13px]">
-            <div class="px-2 py-1 text-[10.5px] font-semibold tracking-wider text-slate-400">开发与自动化</div>
-            <button
-              type="button"
-              class="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-slate-700 hover:bg-slate-100 transition cursor-pointer text-left"
-              @click="toolboxPopoverVisible = false; mobileSidebarOpen = false; memoryHubInitialTab = 'memory'; memoryHubVisible = true"
-            >
-              <el-icon :size="15" class="text-[#336699] shrink-0"><Cpu /></el-icon>
-              <span class="truncate">记忆 · 技能 · MCP</span>
-            </button>
-            <button
-              type="button"
-              class="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-slate-700 hover:bg-slate-100 transition cursor-pointer text-left"
-              @click="toolboxPopoverVisible = false; mobileSidebarOpen = false; handleOpenBuiltinBrowser()"
-            >
-              <el-icon :size="15" class="text-[#336699] shrink-0"><Expand /></el-icon>
-              <span class="truncate">内置浏览器</span>
-            </button>
-            <button
-              type="button"
-              class="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-slate-700 hover:bg-slate-100 transition cursor-pointer text-left"
-              @click="toolboxPopoverVisible = false; mobileSidebarOpen = false; handleOpenSsh({ deploy: false })"
-            >
-              <el-icon :size="15" class="text-[#336699] shrink-0"><Connection /></el-icon>
-              <span class="truncate">SSH 主机部署</span>
-            </button>
-            <button
-              type="button"
-              class="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-slate-700 hover:bg-slate-100 transition cursor-pointer text-left"
-              @click="toolboxPopoverVisible = false; mobileSidebarOpen = false; handleOpenIm()"
-            >
-              <el-icon :size="15" class="text-[#336699] shrink-0"><ChatDotRound /></el-icon>
-              <span class="truncate">微信 / QQ 接入</span>
-            </button>
-
-            <div class="pt-1.5 mt-1 border-t border-slate-100 px-2 py-1 text-[10.5px] font-semibold tracking-wider text-slate-400">个性化与扩展</div>
-            <button
-              type="button"
-              class="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-slate-700 hover:bg-slate-100 transition cursor-pointer text-left"
-              @click="toolboxPopoverVisible = false; mobileSidebarOpen = false; handleOpenTheme()"
-            >
-              <el-icon :size="15" class="text-[#336699] shrink-0"><MagicStick /></el-icon>
-              <span class="truncate">主题与外观</span>
-            </button>
-            <button
-              type="button"
-              class="w-full flex items-center justify-between gap-2.5 px-2.5 py-2 rounded-lg text-slate-700 hover:bg-slate-100 transition cursor-pointer text-left"
-              @click="toolboxPopoverVisible = false; handleTogglePet()"
-            >
-              <span class="flex items-center gap-2.5 min-w-0">
-                <el-icon :size="15" class="text-[#336699] shrink-0"><Star /></el-icon>
-                <span class="truncate">桌面宠物</span>
-              </span>
-              <span
-                class="w-2 h-2 rounded-full shrink-0"
-                :class="petVisible ? 'bg-emerald-500' : 'bg-slate-300'"
-              />
-            </button>
-            <button
-              type="button"
-              class="w-full flex items-center justify-between gap-2.5 px-2.5 py-2 rounded-lg text-slate-700 hover:bg-slate-100 transition cursor-pointer text-left"
-              @click="toolboxPopoverVisible = false; mobileSidebarOpen = false; pluginCenterVisible = true"
-            >
-              <span class="flex items-center gap-2.5 min-w-0">
-                <el-icon :size="15" class="text-slate-500 shrink-0"><Grid /></el-icon>
-                <span class="truncate">插件中心</span>
-              </span>
-              <span
-                v-if="enabledPlugins.length > 0"
-                class="text-[11px] px-1.5 py-0.2 rounded-full bg-slate-200/80 text-slate-600 font-medium"
-              >
-                {{ enabledPlugins.length }}
-              </span>
-            </button>
-          </div>
-        </el-popover>
-
-        <!-- 底部设置入口 -->
-        <el-tooltip
-          v-if="sidebarCollapsed"
-          :content="`设置 · ${activeProvider ? `${providerTypeLabel(activeProvider.providerType)} (${activeProvider.name})` : '未配置模型'}`"
-          placement="right"
-        >
-          <button
-            type="button"
-            class="relative w-full h-9 rounded-lg border border-slate-200/80 bg-white flex items-center justify-center text-slate-600 hover:border-[#336699]/50 hover:text-[#1F2937] transition cursor-pointer"
-            @click="openSettings('model')"
-          >
-            <el-icon :size="16"><Setting /></el-icon>
-            <span
-              class="absolute top-1.5 right-2 w-2 h-2 rounded-full"
-              :class="activeProvider ? 'bg-emerald-500' : 'bg-amber-500'"
-            />
-          </button>
-        </el-tooltip>
-
-        <button
-          v-else
-          type="button"
-          class="w-full rounded-xl px-2.5 py-2 border transition text-left flex items-center justify-between gap-2 cursor-pointer"
-          :class="
-            activeProvider
-              ? 'bg-white border-slate-200/80 hover:border-[#336699]/40'
-              : 'bg-amber-50/80 border-amber-200 hover:bg-amber-50'
-          "
-          @click="openSettings('model')"
-        >
-          <div class="flex items-center gap-2 min-w-0">
-            <div class="relative shrink-0">
-              <el-icon :size="16" class="text-slate-600"><Setting /></el-icon>
-              <span
-                class="absolute -top-0.5 -right-0.5 w-2 h-2 rounded-full ring-2 ring-white"
-                :class="activeProvider ? 'bg-emerald-500' : 'bg-amber-500'"
-              />
-            </div>
-            <div class="min-w-0">
-              <div class="text-[12px] font-medium text-[#1F2937] flex items-center gap-1.5">
-                <span>设置</span>
-                <span
-                  v-if="updateInfo?.hasUpdate"
-                  class="px-1.5 py-0.2 rounded-full text-[9px] font-semibold bg-[#336699] text-white"
-                >
-                  NEW
-                </span>
-              </div>
-              <div class="text-[10.5px] text-slate-500 truncate">
-                {{ activeProvider ? activeProvider.name : '点击配置模型' }}
-              </div>
-            </div>
-          </div>
-          <span class="text-[10px] font-mono text-slate-400 shrink-0">v{{ appVersion }}</span>
+        </el-dropdown>
+        <button type="button" class="h-9 w-10 rounded-lg flex items-center justify-center text-slate-600 hover:bg-slate-200/60"
+          :title="updateInfo?.hasUpdate ? '设置（有可用更新）' : '设置'" aria-label="设置"
+          @click="closeMobileSidebar(); openSettings('model')">
+          <el-icon :size="15"><Setting /></el-icon>
         </button>
       </div>
     </aside>
 
     <!-- 主内容舞台 -->
     <main class="flex-1 min-w-0 h-full overflow-hidden flex flex-col bg-white select-text">
+      <div v-if="activeView !== 'assistant'" class="shrink-0 border-b border-slate-200/70 px-3 h-11 flex items-center">
+        <button type="button" class="flex min-w-0 items-center gap-1.5 min-h-9 rounded-lg px-2 text-sm text-slate-700 hover:bg-slate-100"
+          :title="activeConversationTitle" @click="goToConversation">
+          <el-icon class="rotate-180"><ArrowRight /></el-icon>
+          返回对话
+        </button>
+      </div>
       <!-- 模拟面试插件子导航（仅在模拟面试/求职管理插件开启且处于该视图时显示） -->
       <div
         v-if="isPluginEnabled('mock-interview') && (activeView === 'hall' || activeView === 'jobs')"
@@ -1302,7 +1168,8 @@ onBeforeUnmount(() => {
 
       <div class="flex-1 min-h-0 overflow-y-auto">
         <AssistantWorkspaceView
-          v-if="activeView === 'assistant'"
+          v-show="activeView === 'assistant'"
+          :mobile-sidebar-open="mobileSidebarOpen"
           :project-id="activeProjectId"
           :session-id="activeChatSessionId"
           :enabled-plugin-ids="enabledPluginIds"
@@ -1312,13 +1179,14 @@ onBeforeUnmount(() => {
           @projects-updated="refreshSidebarData"
           @open-plugin="openPluginView"
           @open-knowledge="activeView = 'knowledge'"
-          @new-chat="handleNewGeneralChat"
+          @new-chat="handleNewSessionByCommand()"
+          @thread-status="activeThreadStatus = $event"
           @open-ssh="handleOpenSsh"
           @open-im="handleOpenIm"
           @open-theme="handleOpenTheme"
           @toggle-pet="handleTogglePet()"
           @open-settings="openSettings('model')"
-          @toggle-mobile-sidebar="mobileSidebarOpen = !mobileSidebarOpen"
+          @toggle-mobile-sidebar="toggleMobileSidebar"
           @switch-project="handleSwitchProjectByCommand"
           @switch-session="handleSwitchSessionByCommand"
           @new-session="handleNewSessionByCommand"
@@ -1456,12 +1324,14 @@ onBeforeUnmount(() => {
       v-model="commandPaletteVisible"
       :projects="projects"
       :general-sessions="generalSessions"
+      :project-sessions="projectSessionsMap"
       :active-project-id="activeProjectId"
       :pet-visible="petVisible"
-      @new-chat="handleNewGeneralChat"
+      @new-chat="handleNewSessionByCommand()"
       @new-project="openCreateProjectDialog"
       @select-project="(id) => handleSwitchProjectByCommand(id)"
       @select-general-session="selectGeneralSession"
+      @select-project-session="selectProjectSession"
       @open-knowledge="activeView = 'knowledge'"
       @open-memory="memoryHubInitialTab = 'memory'; memoryHubVisible = true"
       @open-ssh="handleOpenSsh({ deploy: false })"
@@ -1545,3 +1415,9 @@ onBeforeUnmount(() => {
     </el-dialog>
   </div>
 </template>
+
+<style scoped>
+.thread-state { flex: none; color: #475569; font-size: 10px; white-space: nowrap; }
+.thread-state[data-state="approval"] { color: #92400e; }
+aside button:focus-visible { outline: 2px solid #336699; outline-offset: 1px; }
+</style>

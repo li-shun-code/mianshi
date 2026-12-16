@@ -1,10 +1,11 @@
+import { readSourceWithSubmodules as __readMod } from './_moduleReader.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 
 const ROOT = process.cwd();
-const read = (rel) => fs.readFileSync(path.join(ROOT, rel), 'utf8');
+const read = (rel) => __readMod(ROOT, rel);
 
 test('T-001: Hermes-style persistent learning memory (learningState, anchor, outline & summary tags)', () => {
   const store = read('src/utils/projectStore.ts');
@@ -25,14 +26,16 @@ test('T-001: Hermes-style persistent learning memory (learningState, anchor, out
 
 test('T-002: Backend project_chat_workspace injects learningAnchor and visual guided-learning prompts', () => {
   const commands = read('src-tauri/src/commands.rs');
+  const prompts = read('src-tauri/src/ai_core/prompts.rs');
+  const backendPromptSources = `${commands}\n${prompts}`;
   assert.match(commands, /learning_anchor:\s*Option<String>/);
-  assert.match(commands, /长期学习进度锚点/);
-  assert.match(commands, /```markmap/);
-  assert.match(commands, /```echarts/);
-  assert.match(commands, /```study_steps/);
-  assert.match(commands, /```study_quiz/);
-  assert.match(commands, /<learning_outline>/);
-  assert.match(commands, /<learning_summary/);
+  assert.match(backendPromptSources, /长期学习进度锚点/);
+  assert.match(backendPromptSources, /```markmap/);
+  assert.match(backendPromptSources, /```echarts/);
+  assert.match(backendPromptSources, /```study_steps/);
+  assert.match(backendPromptSources, /```study_quiz/);
+  assert.match(backendPromptSources, /<learning_outline>/);
+  assert.match(backendPromptSources, /<learning_summary/);
 
   const tauriApi = read('src/api/tauri.ts');
   assert.match(tauriApi, /learningAnchor\?:\s*string \| null/);
@@ -48,7 +51,8 @@ test('T-003: Open-source interactive chart & study card components (Markmap, ECh
   const echarts = read('src/components/EchartsBlock.vue');
   assert.match(echarts, /from\s+['"]echarts['"]/);
   assert.match(echarts, /ResizeObserver/);
-  assert.match(echarts, /JSON\.parse/);
+  assert.match(echarts, /safeChartOption\(raw\)/);
+  assert.match(read("src/utils/replyVisualPolicy.ts"), /JSON\.parse\(code\)/);
 
   const study = read('src/components/InteractiveStudyBlock.vue');
   assert.match(study, /study_steps/);
@@ -80,8 +84,10 @@ test('T-005: AssistantWorkspaceView learning memory, confirm-before-write & conf
   assert.match(actions, /delete_doc/);
 
   const commands = read('src-tauri/src/commands.rs');
-  assert.match(commands, /<workspace_delete\b/);
-  assert.match(commands, /先.*确认/);
+  const prompts = read('src-tauri/src/ai_core/prompts.rs');
+  const backendPromptSources = `${commands}\n${prompts}`;
+  assert.match(backendPromptSources, /<workspace_delete\b/);
+  assert.match(backendPromptSources, /先.*确认/);
 
   const ws = read('src/views/AssistantWorkspaceView.vue');
   assert.match(ws, /buildLearningAnchorText/);

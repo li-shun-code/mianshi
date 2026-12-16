@@ -32,6 +32,7 @@ const props = defineProps<{
   projects: ProjectRecord[];
   generalSessions: ChatSessionRecord[];
   activeProjectId: string | null;
+  projectSessions: Record<string, ChatSessionRecord[]>;
   petVisible: boolean;
 }>();
 
@@ -41,6 +42,7 @@ const emit = defineEmits<{
   (e: 'new-project'): void;
   (e: 'select-project', projectId: string): void;
   (e: 'select-general-session', sessionId: string): void;
+  (e: 'select-project-session', projectId: string, sessionId: string): void;
   (e: 'open-knowledge'): void;
   (e: 'open-memory'): void;
   (e: 'open-ssh'): void;
@@ -72,7 +74,7 @@ const allItems = computed<PaletteActionItem[]>(() => {
       id: 'act:new-chat',
       group: '快捷操作',
       title: '新建对话',
-      subtitle: '开启一段新的自由对话',
+      subtitle: props.activeProjectId ? '在当前项目开启对话' : '开启一段新的自由对话',
       keywords: 'new chat 新建 聊天',
       icon: 'plus',
       run: () => emit('new-chat'),
@@ -109,7 +111,8 @@ const allItems = computed<PaletteActionItem[]>(() => {
     });
   }
 
-  for (const s of props.generalSessions.slice(0, 8)) {
+  // The default view shows recent conversations; a query can search the full local index.
+  for (const s of (query.value.trim() ? props.generalSessions : props.generalSessions.slice(0, 8))) {
     items.push({
       id: `sess:${s.id}`,
       group: '对话',
@@ -119,6 +122,20 @@ const allItems = computed<PaletteActionItem[]>(() => {
       icon: 'chat',
       run: () => emit('select-general-session', s.id),
     });
+  }
+
+  if (query.value.trim()) for (const project of props.projects) {
+    for (const session of props.projectSessions[project.id] || []) {
+      items.push({
+        id: `sess:${project.id}:${session.id}`,
+        group: '对话',
+        title: session.title,
+        subtitle: project.name,
+        keywords: `${session.title} ${project.name} chat session 对话`,
+        icon: 'chat',
+        run: () => emit('select-project-session', project.id, session.id),
+      });
+    }
   }
 
   items.push(
@@ -201,7 +218,7 @@ const allItems = computed<PaletteActionItem[]>(() => {
 
 const filteredItems = computed(() => {
   const q = query.value.trim().toLowerCase();
-  if (!q) return allItems.value;
+  if (!q) return allItems.value.filter(item => item.group !== '工具箱' && item.id !== 'act:knowledge');
   return allItems.value.filter((item) => {
     const hay = `${item.title} ${item.subtitle || ''} ${item.keywords || ''} ${item.group}`.toLowerCase();
     return hay.includes(q);
@@ -249,6 +266,7 @@ function handleKeydown(e: KeyboardEvent) {
     width="560px"
     top="12vh"
     class="command-palette-dialog"
+    @opened="inputRef?.focus()"
     destroy-on-close
   >
     <div class="rounded-2xl overflow-hidden bg-white">
@@ -258,7 +276,7 @@ function handleKeydown(e: KeyboardEvent) {
           ref="inputRef"
           v-model="query"
           type="text"
-          placeholder="搜索项目、对话或工具（如：Git、浏览器、SSH、设置）..."
+          placeholder="搜索项目、对话或命令…"
           class="flex-1 bg-transparent border-0 text-sm text-slate-800 placeholder:text-slate-400 focus:outline-none"
           @keydown="handleKeydown"
         />
@@ -269,7 +287,7 @@ function handleKeydown(e: KeyboardEvent) {
 
       <div class="max-h-[380px] overflow-y-auto py-2">
         <div v-if="filteredItems.length === 0" class="py-10 text-center text-xs text-slate-400">
-          没有找到匹配的项目或工具
+          没有找到匹配的项目、对话或命令
         </div>
 
         <button

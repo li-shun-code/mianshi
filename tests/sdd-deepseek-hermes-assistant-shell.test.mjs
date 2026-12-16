@@ -1,10 +1,11 @@
+import { readSourceWithSubmodules as __readMod } from './_moduleReader.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 
 const ROOT = process.cwd();
-const read = (rel) => fs.readFileSync(path.join(ROOT, rel), 'utf8');
+const read = (rel) => __readMod(ROOT, rel);
 
 test('T-001: Eye-friendly slate text & muted steel-blue (#336699) theme across main.css and visual components', () => {
   const css = read('src/styles/main.css');
@@ -41,8 +42,8 @@ test('T-002: assistantStore supports 3 modes, 4 standard permission modes, proje
   assert.match(src, /export function projectChatNamespace\(/);
   assert.match(src, /`proj:\$\{/);
 
-  // 3 Modes
-  assert.match(src, /export type AssistantMode\s*=\s*['"]chat['"]\s*\|\s*['"]study['"]\s*\|\s*['"]code['"]/);
+  // 3 Modes (chat / work / study)
+  assert.match(src, /export type AssistantMode\s*=\s*['"]chat['"]\s*\|\s*['"]work['"]\s*\|\s*['"]study['"]/);
   assert.match(src, /export const ASSISTANT_MODES/);
 
   // 4 Standard Permission Modes (DEC-009)
@@ -57,7 +58,7 @@ test('T-002: assistantStore supports 3 modes, 4 standard permission modes, proje
   assert.match(src, /export function saveAssistantMode\(/);
   assert.match(src, /export function loadPermissionMode\(/);
   assert.match(src, /export function savePermissionMode\(/);
-  assert.match(src, /export function getModePromptPrefix\(/);
+  assert.match(src, /export function getReplyBudgetHint\(/);
   assert.match(src, /export function shouldAutoApplyActions\(/);
   assert.match(src, /delete_doc/);
 
@@ -66,7 +67,7 @@ test('T-002: assistantStore supports 3 modes, 4 standard permission modes, proje
   assert.match(src, /export function filterSlashCommands\(/);
   assert.match(src, /\/analyze/);
   assert.match(src, /\/compact/);
-  assert.match(src, /\/code/);
+  assert.match(src, /\/work/);
   assert.match(src, /\/learn/);
   assert.match(src, /\/mindmap/);
   assert.match(src, /\/quiz/);
@@ -124,16 +125,16 @@ test('T-003: pluginStore (enable/disable), PluginCenterModal, built-in 资料库
   assert.match(tauriTs, /syncProjectDocToKnowledge:\s*\(/);
 });
 
-test('T-004: AssistantWorkspaceView implements DeepSeek-style centered chat, 3 modes, 4 permission modes, / command popover, on-demand right canvas, and project analysis auto-sync to 资料库', () => {
+test('T-004: AssistantWorkspaceView implements Codex-style centered chat, 4 permission modes, / command popover, on-demand right canvas, and project analysis auto-sync to 资料库', () => {
   const viewPath = path.join(ROOT, 'src/views/AssistantWorkspaceView.vue');
   assert.ok(fs.existsSync(viewPath), 'src/views/AssistantWorkspaceView.vue must exist');
   const src = read('src/views/AssistantWorkspaceView.vue');
 
-  // 3 modes + 4 permission modes
-  assert.match(src, /ASSISTANT_MODES/);
+  // Codex-style layout + 4 permission modes
+  assert.match(src, /codex-composer/);
   assert.match(src, /PERMISSION_MODES/);
   assert.match(src, /shouldAutoApplyActions/);
-  assert.match(src, /getModePromptPrefix/);
+  assert.match(src, /getReplyBudgetHint/);
 
   // Slash command keyboard popover
   assert.match(src, /filterSlashCommands/);
@@ -179,7 +180,7 @@ test('T-005: App.vue refactored into DeepSeek-style minimalist shell with projec
 
   // Built-in 资料库 & 插件中心 & dynamic plugin fallback
   assert.match(src, /资料库/);
-  assert.match(src, /插件中心/);
+  assert.match(src, /管理扩展/);
   assert.match(src, /enabledPlugins/);
   assert.match(src, /resume-studio/);
   assert.match(src, /mock-interview/);

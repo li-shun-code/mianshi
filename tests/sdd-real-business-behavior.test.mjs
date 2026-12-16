@@ -1,3 +1,4 @@
+import { readSourceWithSubmodules as __readMod } from './_moduleReader.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -8,7 +9,7 @@ import ts from 'typescript';
 const ROOT = path.resolve(import.meta.dirname, '..');
 
 function read(relPath) {
-  return fs.readFileSync(path.join(ROOT, relPath), 'utf8');
+  return __readMod(ROOT, relPath);
 }
 
 function createMemoryStorage(initial = {}) {
@@ -107,14 +108,19 @@ test('T-001 / AC-5: tauri.ts <-> lib.rs <-> web_server.rs 三端命令契约完�
   assert.deepEqual(missingInLib, [], `lib.rs 缺少注册的命令: ${missingInLib.join(', ')}`);
 
   const requiredInWeb = uniqueInvokes.filter((cmd) => !DESKTOP_HOST_ONLY_COMMANDS.has(cmd));
-  const missingInWeb = requiredInWeb.filter(
-    (cmd) => !webServerRs.includes(`"${cmd}" =>`),
-  );
+  // A Rust string match arm can name several supported or explicitly rejected routes.
+  const webDispatchArms = [...webServerRs.matchAll(/^\s*((?:"[a-z0-9_]+"\s*\|\s*)*"[a-z0-9_]+")\s*=>/gm)];
+  const dispatched = new Set(webDispatchArms.flatMap((m) => [...m[1].matchAll(/"([a-z0-9_]+)"/g)].map((c) => c[1])));
+  const missingInWeb = requiredInWeb.filter((cmd) => !dispatched.has(cmd));
   assert.deepEqual(
     missingInWeb,
     [],
     `web_server.rs dispatch_command 缺少 Web 端业务命令分发 (${missingInWeb.length} 个): ${missingInWeb.join(', ')}`,
   );
+  assert.match(webServerRs, /"run_project_check"\s*\|\s*"get_workspace_task_receipt"\s*=>\s*Err\(/);
+  const webEvents = /const STREAM_EVENTS:[\s\S]*?\];/.exec(webServerRs)?.[0];
+  assert.ok(webEvents && !webEvents.includes('"workspace-task-event"'));
+
 });
 
 // ============================================================================
@@ -227,7 +233,7 @@ test('T-003 / AC-3: ai_engine.rs 正式注册并真实调度 browser_fetch 与 m
 
   const schemaIdx = aiEngineRs.indexOf('fn openai_workspace_tools_schema');
   assert.ok(schemaIdx > 0, 'ai_engine.rs 应包含 openai_workspace_tools_schema');
-  const schemaBody = aiEngineRs.slice(schemaIdx, schemaIdx + 6500);
+  const schemaBody = aiEngineRs.slice(schemaIdx, schemaIdx + 10000);
 
   assert.ok(
     schemaBody.includes('"name": "browser_fetch"'),
@@ -248,7 +254,7 @@ test('T-003 / AC-3: ai_engine.rs 正式注册并真实调度 browser_fetch 与 m
   );
   const helperIdx = aiEngineRs.indexOf('async fn execute_async_agent_tool');
   assert.ok(helperIdx > 0, 'ai_engine.rs 应提供 async fn execute_async_agent_tool');
-  const helperBody = aiEngineRs.slice(helperIdx, helperIdx + 3500);
+  const helperBody = aiEngineRs.slice(helperIdx, helperIdx + 9500);
   const jsProto = ['javascript', ':'].join('');
   const fileProto = ['file', ':'].join('');
   const dataProto = ['data', ':'].join('');

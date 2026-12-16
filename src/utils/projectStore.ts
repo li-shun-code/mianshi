@@ -61,6 +61,8 @@ export interface ProjectRecord {
   activeDocId: string;
   linkedResumeIds: number[];
   learningState?: ProjectLearningState;
+  postEditHookEnabled?: boolean;
+  postEditHookCommand?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -79,6 +81,8 @@ export interface ProjectInput {
   activeDocId?: string;
   linkedResumeIds?: number[];
   learningState?: ProjectLearningState;
+  postEditHookEnabled?: boolean;
+  postEditHookCommand?: string;
 }
 
 export type ProjectWorkspaceAction =
@@ -336,6 +340,8 @@ export function loadProjects(storage?: StorageLike): ProjectRecord[] {
           activeDocId,
           linkedResumeIds: normalizeLinkedIds(p.linkedResumeIds),
           learningState: normalizeLearningState(p.learningState, updatedAt),
+          postEditHookEnabled: Boolean(p.postEditHookEnabled),
+          postEditHookCommand: typeof p.postEditHookCommand === 'string' ? p.postEditHookCommand.trim() : '',
           createdAt: typeof p.createdAt === 'string' ? p.createdAt : updatedAt,
           updatedAt,
         };
@@ -379,6 +385,8 @@ export function createProject(input: ProjectInput, storage?: StorageLike): Proje
     activeDocId,
     linkedResumeIds: normalizeLinkedIds(input.linkedResumeIds),
     learningState: normalizeLearningState(input.learningState, ts),
+    postEditHookEnabled: Boolean(input.postEditHookEnabled),
+    postEditHookCommand: (input.postEditHookCommand || '').trim(),
     createdAt: ts,
     updatedAt: ts,
   };
@@ -429,6 +437,8 @@ export function updateProject(
       businessNotes: syncBusinessNotesFromDocs(nextDocs),
       ...(patch.linkedResumeIds !== undefined ? { linkedResumeIds: normalizeLinkedIds(patch.linkedResumeIds) } : {}),
       ...(patch.learningState !== undefined ? { learningState: normalizeLearningState(patch.learningState, ts) } : {}),
+      ...(patch.postEditHookEnabled !== undefined ? { postEditHookEnabled: Boolean(patch.postEditHookEnabled) } : {}),
+      ...(patch.postEditHookCommand !== undefined ? { postEditHookCommand: patch.postEditHookCommand.trim() } : {}),
       updatedAt: ts,
     };
     return updated;

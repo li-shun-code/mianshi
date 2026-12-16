@@ -1,4 +1,7 @@
 <script setup lang="ts">
+import ResumePreviewDialog from '../components/resume/ResumePreviewDialog.vue';
+import ResumeImportModal from '../components/resume/ResumeImportModal.vue';
+import ResumeHighlightDialog from '../components/resume/ResumeHighlightDialog.vue';
 import { target } from '../utils/training';
 import { useStealthStore } from '../utils/stealthStore';
 const { t } = useStealthStore();
@@ -2356,18 +2359,18 @@ onBeforeUnmount(() => {
     </template>
 
     <!-- ==================== 极简「新建简历」弹窗 ==================== -->
-    <el-dialog :model-value="!!highlightProject" title="写一条项目亮点" width="480px" @close="highlightProject = undefined">
-      <div class="space-y-3">
-        <p>围绕岗位要求，写清个人贡献。没有统计数据时，可写验收结果。</p>
-        <el-input v-model="challenge" placeholder="遇到了什么问题？" />
-        <el-input v-model="action" placeholder="你具体做了什么？" />
-        <el-input v-model="result" placeholder="效果如何验证？" />
-        <p v-if="challenge.trim() && action.trim() && result.trim()" class="p-3 bg-blue-50 rounded-lg break-words">{{ highlight }}</p>
-      </div>
-      <template #footer>
-        <el-button type="primary" :disabled="!challenge.trim() || !action.trim() || !result.trim()" @click="writeHighlight">写入项目亮点</el-button>
-      </template>
-    </el-dialog>
+    <ResumeHighlightDialog
+      :visible="!!highlightProject"
+      :challenge="challenge"
+      :action="action"
+      :result="result"
+      :preview-text="highlight"
+      @close="highlightProject = undefined"
+      @update:challenge="challenge = $event"
+      @update:action="action = $event"
+      @update:result="result = $event"
+      @submit="writeHighlight"
+    />
 
     <el-dialog v-model="createDialogVisible" title="新建简历" width="480px" :close-on-click-modal="false">
       <el-form label-position="top">
@@ -2424,11 +2427,9 @@ onBeforeUnmount(() => {
     </el-dialog>
 
     <!-- ==================== 全功能「预览简历」弹窗 ==================== -->
-    <el-dialog
-      v-model="previewModalVisible"
-      :title="`预览简历 · ${modalTitle}`"
-      width="920px"
-      top="4vh"
+    <ResumePreviewDialog
+      v-model:visible="previewModalVisible"
+      :title="modalTitle"
     >
       <div class="space-y-3">
         <div class="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-slate-100">
@@ -2531,7 +2532,7 @@ onBeforeUnmount(() => {
           </div>
         </div>
       </div>
-    </el-dialog>
+    </ResumePreviewDialog>
 
     <!-- 左侧弹出：AI 简历助手历史对话抽屉 -->
     <el-drawer
@@ -2574,32 +2575,11 @@ onBeforeUnmount(() => {
     </el-drawer>
 
     <!-- 从项目库导入项目经历弹窗 -->
-    <el-dialog v-model="projectImportDialogVisible" title="从项目库导入项目经历" width="560px">
-      <div v-if="availableProjects.length === 0" class="py-8 text-center space-y-2">
-        <div class="text-sm font-semibold text-slate-700">项目库中还没有项目</div>
-        <p class="text-xs text-slate-500">请先在左侧菜单「项目管理」中新建并梳理项目，再回到这里一键导入。</p>
-      </div>
-      <div v-else class="space-y-2.5 max-h-[55vh] overflow-y-auto pr-1">
-        <div
-          v-for="proj in availableProjects"
-          :key="proj.id"
-          class="p-3.5 rounded-xl border border-slate-200/85 hover:border-blue-300 hover:bg-blue-50/30 transition flex items-start justify-between gap-3"
-        >
-          <div class="min-w-0 space-y-1">
-            <div class="flex items-center gap-2 flex-wrap">
-              <span class="font-bold text-sm text-slate-900">{{ proj.name }}</span>
-              <span v-if="proj.role" class="text-xs text-blue-700 font-medium">{{ proj.role }}</span>
-              <span v-if="proj.period" class="text-[11px] font-mono text-slate-400">{{ proj.period }}</span>
-            </div>
-            <div v-if="proj.techStack" class="text-[11px] text-slate-600 truncate">技术栈：{{ proj.techStack }}</div>
-            <div v-if="proj.projectDir" class="text-[11px] font-mono text-blue-600 truncate">📁 {{ proj.projectDir }}</div>
-          </div>
-          <el-button size="small" type="primary" plain class="shrink-0" @click="importProjectToCurrentResume(proj)">
-            导入
-          </el-button>
-        </div>
-      </div>
-    </el-dialog>
+    <ResumeImportModal
+      v-model:visible="projectImportDialogVisible"
+      :projects="availableProjects"
+      @import-project="importProjectToCurrentResume"
+    />
 
     <!-- 隐藏打印专用 iframe（用于外侧简历卡片直接点导出 PDF） -->
     <iframe

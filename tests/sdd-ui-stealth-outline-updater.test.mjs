@@ -1,3 +1,4 @@
+import { readSourceWithSubmodules as __readMod } from './_moduleReader.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -6,7 +7,7 @@ import path from 'node:path';
 const ROOT = path.resolve(import.meta.dirname, '..');
 
 function readFile(relPath) {
-  return fs.readFileSync(path.join(ROOT, relPath), 'utf8');
+  return __readMod(ROOT, relPath);
 }
 
 test('Req 1: App title & brand use neutral English name DevNote Studio without 面试', () => {
@@ -20,7 +21,7 @@ test('Req 1: App title & brand use neutral English name DevNote Studio without �
   assert.match(appVue, /DevNote Studio/);
 });
 
-test('Req 2 & 3: Bottom-left Settings button opens SettingsModal with AI, Stealth, and Update tabs', () => {
+test('Req 2 & 3: Bottom-left Settings button opens SettingsModal with AI, Web Access, and Update tabs (legacy mode switcher removed)', () => {
   const appVue = readFile('src/App.vue');
   const settingsModal = readFile('src/components/SettingsModal.vue');
   const stealthStore = readFile('src/utils/stealthStore.ts');
@@ -28,9 +29,8 @@ test('Req 2 & 3: Bottom-left Settings button opens SettingsModal with AI, Stealt
   assert.match(appVue, /openSettings\('model'\)/);
   assert.match(appVue, /SettingsModal/);
   assert.match(settingsModal, /AiSettingsView\s+embedded/);
-  assert.match(settingsModal, /使用模式/);
-  assert.match(settingsModal, /学习模式/);
-  assert.match(settingsModal, /面试模式/);
+  assert.doesNotMatch(settingsModal, /label:\s*'使用模式'/);
+  assert.match(settingsModal, /Web 访问/);
   assert.match(settingsModal, /更新网络连接方式/);
   assert.match(stealthStore, /STEALTH_WORD_PAIRS/);
   assert.match(stealthStore, /技术复盘/);
@@ -40,9 +40,9 @@ test('Req 2 & 3: Bottom-left Settings button opens SettingsModal with AI, Stealt
 test('Req 3b & 6: AssistantWorkspaceView replaces legacy ProjectsView with compact toolbar and on-demand project canvas', () => {
   const wsVue = readFile('src/views/AssistantWorkspaceView.vue');
 
-  assert.match(wsVue, /工作台工具/);
+  assert.doesNotMatch(wsVue, /工作台工具/);
   assert.match(wsVue, /rightPanelOpen/);
-  assert.match(wsVue, /项目画布/);
+  assert.match(wsVue, /show_canvas/);
   assert.match(wsVue, /MarkdownWithMermaid/);
 });
 

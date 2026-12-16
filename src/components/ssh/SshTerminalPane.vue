@@ -1,0 +1,11 @@
+<script setup lang="ts">
+defineProps<{
+  containerClass?: string;
+}>();
+</script>
+
+<template>
+  <div :class="containerClass || 'ssh-terminal-pane space-y-3'">
+    <slot />
+  </div>
+</template>

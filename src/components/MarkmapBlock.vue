@@ -55,7 +55,7 @@
       destroy-on-close
       append-to-body
     >
-      <div class="h-[74vh] w-full rounded-xl border border-slate-200 bg-white overflow-hidden">
+      <div class="h-[72vh] min-h-[360px] max-h-[calc(100vh-190px)] w-full rounded-xl border border-slate-200 bg-white overflow-hidden">
         <svg ref="fullSvgRef" class="w-full h-full block select-none" />
       </div>
       <template #footer>

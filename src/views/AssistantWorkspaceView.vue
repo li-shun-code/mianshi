@@ -2,6 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
 import {
+  ArrowDown,
   Check,
   Close,
   CopyDocument,
@@ -10,28 +11,34 @@ import {
   Download,
   Expand,
   FolderOpened,
-  Grid,
+  Lock,
   MagicStick,
-  Notebook,
   Paperclip,
   Picture,
   Plus,
   Position,
   RefreshRight,
-  Right,
   Setting,
   Upload,
 } from '@element-plus/icons-vue';
 import type { UnlistenFn } from '@tauri-apps/api/event';
 import MarkdownWithMermaid from '../components/MarkdownWithMermaid.vue';
 import ToolActivityTimeline from '../components/ToolActivityTimeline.vue';
-import CollapsibleAiMessage from '../components/CollapsibleAiMessage.vue';
+import ToolApprovalCard from '../components/ToolApprovalCard.vue';
 import ModelSwitcher from '../components/ModelSwitcher.vue';
 import MemorySkillsModal from '../components/MemorySkillsModal.vue';
 import MultiEngineTeamModal from '../components/MultiEngineTeamModal.vue';
 import GitWorkspaceDrawer from '../components/GitWorkspaceDrawer.vue';
 import BuiltinBrowserDrawer from '../components/BuiltinBrowserDrawer.vue';
 import OfficeStudioModal from '../components/OfficeStudioModal.vue';
+import PlanModeCard from '../components/PlanModeCard.vue';
+import SddWorkflowDrawer from '../components/SddWorkflowDrawer.vue';
+import ProjectCheckPanel from '../components/workspace/ProjectCheckPanel.vue';
+import WorkspaceHeaderBar from '../components/workspace/WorkspaceHeaderBar.vue';
+import WorkspaceMessageList from '../components/workspace/WorkspaceMessageList.vue';
+import WorkspaceComposer from '../components/workspace/WorkspaceComposer.vue';
+import WorkspaceRightCanvas from '../components/workspace/WorkspaceRightCanvas.vue';
+import { useWorkspaceAgentFeatures } from '../composables/useWorkspaceAgentFeatures';
 import { useAiProviderStore } from '../utils/aiProviderStore';
 import {
   applyMemoryUpdates,
@@ -67,7 +74,7 @@ import {
   type RemoteApprovalItem,
 } from '../utils/remoteApprovalStore';
 import { buildMcpCatalogPrompt, loadMcpServers } from '../utils/mcpStore';
-import { buildSshCatalogPrompt, loadSshHosts } from '../utils/sshStore';
+import { classifyReplyVisual, keepStageVisualsAsSource, type ReplyVisualIntent } from '../utils/replyVisualPolicy';
 import {
   buildSeamlessHandoffPacket,
   executeMultiEnginePipeline,
@@ -80,6 +87,8 @@ import {
   tauriApi,
   type ChatAttachmentInput,
   type ChatImageInput,
+  type ToolApprovalDecision,
+  type ToolApprovalRequestPayload,
 } from '../api/tauri';
 import {
   THINKING_LEVEL_OPTIONS,
@@ -102,11 +111,11 @@ import {
   GENERAL_CHAT_NAMESPACE,
   PERMISSION_MODES,
   filterSlashCommands,
-  getModePromptPrefix,
-  loadAssistantMode,
+  getDefaultAssistantMode,
+  getReplyBudgetHint,
   loadPermissionMode,
+  normalizeAssistantMode,
   projectChatNamespace,
-  saveAssistantMode,
   savePermissionMode,
   shouldAutoApplyActions,
   type AssistantMode,
@@ -115,11 +124,38 @@ import {
 } from '../utils/assistantStore';
 import {
   loadChatSessions,
+  lockSessionMode,
+  saveChatSessions,
   updateSessionCompaction,
   upsertSessionMessages,
   type ChatMessageRecord,
   type ChatSessionRecord,
 } from '../utils/resumeChatHistory';
+import {
+  applyPlanProgress,
+  buildActivePlanContextString,
+  buildClarificationSubmitPrompt,
+  buildPlanExecutionPrompt,
+  buildResumeRemainingStepsPrompt,
+  parseExecutionPlanBlock,
+  parsePlanProgressTags,
+  parsePlanQuestionsBlock,
+  presentPlanQuestions,
+  stripPlanProtocolBlocks,
+  type PlanQuestionsBlock,
+  type SessionPlanState,
+} from '../utils/planModeStore';
+import {
+  computeContextMeter,
+  type SessionTokenUsage,
+} from '../utils/tokenBudgetStore';
+import {
+  buildBugfixSlashPrompt,
+  buildSddPhaseHint,
+  buildSddSlashPrompt,
+  getNextSddPhase,
+  type ProjectSddStateView,
+} from '../utils/sddWorkflowStore';
 import {
   addProjectLearningSummary,
   applyProjectAiActions,
@@ -151,6 +187,7 @@ const props = withDefaults(
     sessionId: string;
     enabledPluginIds: PluginId[];
     pendingBrowserRequest?: { nonce: number; url?: string } | null;
+    mobileSidebarOpen?: boolean;
   }>(),
   {
     projectId: null,
@@ -171,6 +208,7 @@ const emit = defineEmits<{
   (e: 'toggle-pet'): void;
   (e: 'open-settings'): void;
   (e: 'toggle-mobile-sidebar'): void;
+  (e: 'thread-status', status: { key: string; state: 'running' | 'approval' } | null): void;
   (e: 'switch-project', projectId: string | null): void;
   (e: 'switch-session', sessionId: string): void;
   (e: 'new-session', title?: string): void;
@@ -181,6 +219,19 @@ const { activeProvider, switchProviderOrModel } = useAiProviderStore();
 
 // 核心面板与内置浏览器状态统一在所有 immediate watch 之前声明，彻底杜绝 TDZ 初始化崩溃
 const rightPanelOpen = ref(false);
+const composerToolsVisible = ref(false);
+const composerToolsTrigger = ref<HTMLButtonElement | null>(null);
+const composerToolsBody = ref<HTMLElement | null>(null);
+
+function focusComposerTools() {
+  if (composerToolsVisible.value) composerToolsBody.value?.querySelector('button')?.focus();
+}
+
+function closeComposerTools() {
+  composerToolsVisible.value = false;
+  composerToolsTrigger.value?.focus();
+}
+const rulesDialogVisible = ref(false);
 const browserDrawerVisible = ref(false);
 const browserInitialUrl = ref('');
 
@@ -204,21 +255,22 @@ watch(
   },
   { immediate: true }
 );
-const selectedThinkingLabel = computed(
-  () => THINKING_LEVEL_OPTIONS.find((o) => o.value === selectedThinkingLevel.value)?.label || '关闭',
-);
 const pendingImages = ref<Array<ChatImageInput & { previewUrl: string; sizeBytes: number }>>([]);
 const imageInputRef = ref<HTMLInputElement | null>(null);
+
+let imagePickerOrigin: (() => boolean) | undefined;
 
 function triggerImagePicker() {
   if (!activeModelCapability.value.supportsVision) {
     ElMessage.warning('当前模型未开启图片视觉支持，可在右下角模型切换器中开启「视觉」或切换至视觉模型');
     return;
   }
+  imagePickerOrigin = captureWorkspace();
   imageInputRef.value?.click();
 }
 
 async function addImageFiles(fileList: FileList | File[]) {
+  const stillHere = captureWorkspace();
   const files = Array.from(fileList).filter((f) => f.type.startsWith('image/'));
   if (!files.length) return;
   if (!activeModelCapability.value.supportsVision) {
@@ -242,6 +294,7 @@ async function addImageFiles(fileList: FileList | File[]) {
       reader.onerror = () => reject(new Error('读取图片失败'));
       reader.readAsDataURL(file);
     });
+    if (!stillHere()) return;
     const commaIdx = dataUrl.indexOf(',');
     const dataBase64 = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : dataUrl;
     pendingImages.value.push({
@@ -256,10 +309,12 @@ async function addImageFiles(fileList: FileList | File[]) {
 
 async function handleImageFileChange(e: Event) {
   const input = e.target as HTMLInputElement | null;
-  if (input?.files?.length) {
-    await addImageFiles(input.files);
-    input.value = '';
-  }
+  const origin = imagePickerOrigin;
+  imagePickerOrigin = undefined;
+  if (!input?.files?.length) return;
+  const files = Array.from(input.files);
+  input.value = '';
+  if (origin?.()) await addImageFiles(files);
 }
 
 async function handleComposerPaste(e: ClipboardEvent) {
@@ -333,7 +388,7 @@ const memoryHubVisible = ref(false);
 const memoryHubTab = ref<'memory' | 'skills' | 'mcp' | 'agents'>('memory');
 const teamModalVisible = ref(false);
 const gitDrawerVisible = ref(false);
-const toolsPopoverVisible = ref(false);
+const contextInspectorOpen = ref(false);
 
 // 消费来自 App.vue 的跨视图内置浏览器打开请求（组件首次挂载时也能立即生效）
 watch(
@@ -392,18 +447,25 @@ async function handleLaunchTeam(payload: { task: string; stages: MultiEngineStag
   const originalModelName = activeProvider.value?.modelName || undefined;
   const proj = activeProject.value;
   const sid = currentSession.value?.id || props.sessionId || 'default';
-  const frozenSnap = getOrCreateFrozenMemorySnapshot(sid);
+  const namespace = currentNamespace.value;
+  const sessionKey = `${namespace}:${sid}`;
+  const teamMode = activeMode.value;
+  const visualIntent = classifyReplyVisual(teamMode, payload.task);
+  const teamDoc = activeDoc.value;
+  const teamSummary = currentSession.value?.contextSummary || null;
+  const teamDirs = [...new Set([proj?.projectDir || '', ...extraProjectDirs.value].filter(Boolean))];
+  const frozenSnap = getOrCreateFrozenMemorySnapshot(sessionKey);
   const skillCatalog = buildSkillCatalogPrompt(loadedSkills.value);
   const mcpCatalog = buildMcpCatalogPrompt(loadMcpServers());
-  const sshCatalog = buildSshCatalogPrompt(loadSshHosts());
 
-  messages.value.push({
+  if (!acceptUserTurn({
     role: 'user',
     content: `【多引擎协同任务】\n${payload.task}`,
-  });
-  persistMessages();
+    visualIntent,
+  }, teamMode)) return;
   await scrollToBottom();
 
+  let truncatedStages = 0;
   const teamTaskId = `team-${Date.now()}`;
   emitPetTaskEvent({ type: 'start', taskId: teamTaskId, title: `多引擎协同（${payload.stages.length} 阶段）` });
   runningTeamPipeline.value = true;
@@ -430,47 +492,54 @@ async function handleLaunchTeam(payload: { task: string; stages: MultiEngineStag
       },
       runStage: async (_stage, stagePrompt) => {
         const assembled = buildCacheFriendlyPrompt({
-          sessionId: sid,
+          sessionId: sessionKey,
           stableSystemCore: '你是 DevNote Studio 多引擎协同流水线中的专家节点，请严格履行本阶段职责并输出清晰 Markdown。',
           frozenMemoryText: frozenSnap.combinedPrompt,
-          skillCatalogText: [skillCatalog, mcpCatalog, sshCatalog].filter(Boolean).join('\n\n'),
+          skillCatalogText: [skillCatalog, mcpCatalog].filter(Boolean).join('\n\n'),
           frozenProjectAnchor: proj ? `项目：${proj.name}` : '',
-          dynamicModeText: getModePromptPrefix(activeMode.value, permissionMode.value),
           userMessage: stagePrompt,
         });
-        cacheStats.value = getSessionCacheStats(sid);
-        const dirs: string[] = [];
-        if (proj?.projectDir) dirs.push(proj.projectDir);
-        for (const d of extraProjectDirs.value) {
-          if (!dirs.includes(d)) dirs.push(d);
-        }
+        cacheStats.value = getSessionCacheStats(sessionKey);
         const fullPrompt = [assembled.stablePrefix, assembled.dynamicTail].filter(Boolean).join('\n\n');
-        return tauriApi.projectChatWorkspace({
+        const lastStage = _stage.id === payload.stages[payload.stages.length - 1]?.id;
+        const reply = await tauriApi.projectChatWorkspaceWithOutcome({
           projectId: proj?.id || GENERAL_CHAT_NAMESPACE,
+          sessionId: sessionKey,
           projectName: proj?.name || '个人 AI 助手',
           projectRole: proj?.role || '开发者',
           directoryTree: proj ? proj.docs.map((d) => formatDocFullPath(d)).join('\n') : '',
-          activeDocPath: activeDoc.value ? formatDocFullPath(activeDoc.value) : '',
-          activeDocContent: activeDoc.value?.content || '',
+          activeDocPath: teamDoc ? formatDocFullPath(teamDoc) : '',
+          activeDocContent: teamDoc?.content || '',
           docsSnapshot: proj ? proj.docs.slice(0, 8).map((d) => ({ path: formatDocFullPath(d), content: d.content })) : [],
-          contextSummary: currentSession.value?.contextSummary || null,
+          contextSummary: teamSummary,
           learningAnchor: proj ? buildLearningAnchorText(proj) : null,
           history: [],
           userMessage: fullPrompt,
-          projectPaths: dirs.length ? dirs : null,
+          projectPaths: teamDirs.length ? teamDirs : null,
           attachments: null,
+          assistantMode: teamMode,
+          responseVisualIntent: lastStage ? visualIntent : 'none',
+          permissionMode: 'plan',
         });
+        if (reply.finishReason === 'length') {
+          truncatedStages++;
+          const note = '\n\n> 该协作阶段触及输出上限，以上为已收到的部分。';
+          return (lastStage ? reply.text : keepStageVisualsAsSource(reply.text)) + note;
+        }
+        return lastStage ? reply.text : keepStageVisualsAsSource(reply.text);
       },
     });
 
-    messages.value.push({
-      role: 'assistant',
-      content: result.combinedMarkdown,
-    });
-    persistMessages();
-    await scrollToBottom();
-    emitPetTaskEvent({ type: 'complete', taskId: teamTaskId, title: '多引擎协同任务', detail: `${payload.stages.length} 个专家阶段全部完成` });
-    ElMessage.success('多引擎协同任务已完成，已自动恢复原主引擎');
+    appendMessageToSession(namespace, sid, { role: 'assistant', content: result.combinedMarkdown });
+    if (currentSessionKey.value === sessionKey) await scrollToBottom();
+    if (truncatedStages) {
+      const note = `${truncatedStages} 个协作阶段触及输出上限，已保留收到的内容`;
+      emitPetTaskEvent({ type: 'error', taskId: teamTaskId, title: '多引擎协同任务', detail: note });
+      ElMessage.warning(note);
+    } else {
+      emitPetTaskEvent({ type: 'complete', taskId: teamTaskId, title: '多引擎协同任务', detail: `${payload.stages.length} 个专家阶段全部完成` });
+      ElMessage.success('多引擎协同任务已完成，已自动恢复原主引擎');
+    }
   } catch (err) {
     emitPetTaskEvent({ type: 'error', taskId: teamTaskId, title: '多引擎协同任务', detail: String(err).slice(0, 60) });
     ElMessage.error(`多引擎协同执行失败：${String(err)}`);
@@ -479,9 +548,10 @@ async function handleLaunchTeam(payload: { task: string; stages: MultiEngineStag
   }
 }
 
-// ---- 模式与权限状态 ----
-const activeMode = ref<AssistantMode>(loadAssistantMode());
-const permissionMode = ref<PermissionMode>(loadPermissionMode());
+// ---- 三模式（聊天 / 工作 / 学习）与权限状态 ----
+const activeMode = ref<AssistantMode>(getDefaultAssistantMode(Boolean(props.projectId)));
+const permissionMode = ref<PermissionMode>(loadPermissionMode() === 'plan' ? 'plan' : 'ask');
+const visiblePermissions = PERMISSION_MODES.filter(p => p.id !== 'bypass');
 
 const activeModeMeta = computed(
   () => ASSISTANT_MODES.find((m) => m.id === activeMode.value) || ASSISTANT_MODES[0],
@@ -489,20 +559,6 @@ const activeModeMeta = computed(
 const activePermissionMeta = computed(
   () => PERMISSION_MODES.find((p) => p.id === permissionMode.value) || PERMISSION_MODES[1],
 );
-
-function selectMode(mode: AssistantMode) {
-  activeMode.value = mode;
-  saveAssistantMode(mode);
-}
-
-function selectPermission(mode: PermissionMode) {
-  permissionMode.value = mode;
-  savePermissionMode(mode);
-  const meta = PERMISSION_MODES.find((p) => p.id === mode);
-  if (meta) {
-    ElMessage.success(`权限模式已切换为「${meta.shortLabel}」`);
-  }
-}
 
 // ---- 当前项目与会话状态 ----
 const projects = ref<ProjectRecord[]>(loadProjects());
@@ -517,6 +573,37 @@ const currentNamespace = computed(() =>
 
 const currentSession = ref<ChatSessionRecord | null>(null);
 const messages = ref<ChatMessageRecord[]>([]);
+
+const studyOutlineNodes = computed(() => activeProject.value?.learningState?.outline || []);
+const studyProgressStats = computed(() => {
+  const total = studyOutlineNodes.value.length;
+  const mastered = studyOutlineNodes.value.filter((n) => n.status === 'mastered').length;
+  return { total, mastered, percent: total > 0 ? Math.round((mastered / total) * 100) : 0 };
+});
+const studyOutlineExpanded = ref(false);
+
+function selectMode(mode: AssistantMode): boolean {
+  const normalized = normalizeAssistantMode(mode);
+  if (isModeLocked.value) {
+    ElMessage.info(`当前会话已锁定为「${activeModeMeta.value.label}」，请点击「新建对话」以切换模式`);
+    return false;
+  }
+  if (normalized === activeMode.value) return true;
+  activeMode.value = normalized;
+  if (currentSession.value) {
+    persistSessionExtra(currentNamespace.value, currentSession.value.id, { draftMode: normalized });
+  }
+  return true;
+}
+
+function selectPermission(mode: PermissionMode) {
+  permissionMode.value = mode;
+  savePermissionMode(mode === 'plan' ? 'plan' : 'ask');
+  const meta = PERMISSION_MODES.find((p) => p.id === mode);
+  if (meta) {
+    ElMessage.success(`权限模式已切换为「${meta.shortLabel}」`);
+  }
+}
 
 function refreshProjectData() {
   projects.value = loadProjects();
@@ -533,21 +620,84 @@ function loadActiveSession() {
   messages.value = found
     ? found.messages.filter((m) => !(m.role === 'assistant' && !m.content.trim() && !m.pendingActions?.length))
     : [];
+  if (found?.lockedMode) {
+    activeMode.value = normalizeAssistantMode(found.lockedMode);
+  } else {
+    // Never inherit another thread's mode from the old global preference.
+    activeMode.value = found?.draftMode ?? getDefaultAssistantMode(Boolean(props.projectId));
+  }
+}
+
+function acceptUserTurn(turn: ChatMessageRecord, mode: AssistantMode): boolean {
+  const sid = currentSession.value?.id || props.sessionId;
+  if (!currentSession.value?.lockedMode && !messages.value.some(m => m.role === 'user')) {
+    try {
+      const state = lockSessionMode(
+        currentNamespace.value, sid, mode, DEFAULT_ASSISTANT_GREETING, undefined, [...messages.value, turn],
+      );
+      currentSession.value = state.sessions.find(s => s.id === sid) || currentSession.value;
+    } catch (error) {
+      ElMessage.error(String(error));
+      return false;
+    }
+    messages.value.push(turn);
+    emit('sessions-updated');
+  } else {
+    messages.value.push(turn);
+    persistMessages();
+  }
+  return true;
 }
 
 function persistMessages() {
   const sid = currentSession.value?.id || props.sessionId;
   if (!sid) return;
   const toSave = messages.value.length ? messages.value : [DEFAULT_ASSISTANT_GREETING];
-  const nextState = upsertSessionMessages(
-    currentNamespace.value,
-    sid,
-    toSave,
-    DEFAULT_ASSISTANT_GREETING,
-  );
+  // Rewinding pre-lock history must not make a started conversation editable.
+  const rewindLegacy = !currentSession.value?.lockedMode
+    && currentSession.value?.messages.some(m => m.role === 'user')
+    && !toSave.some(m => m.role === 'user');
+  const nextState = rewindLegacy
+    ? lockSessionMode(currentNamespace.value, sid, activeMode.value, DEFAULT_ASSISTANT_GREETING, undefined, toSave)
+    : upsertSessionMessages(currentNamespace.value, sid, toSave, DEFAULT_ASSISTANT_GREETING);
   currentSession.value = nextState.sessions.find((s) => s.id === sid) || nextState.sessions[0] || null;
   emit('sessions-updated');
 }
+
+function appendMessageToSession(namespace: string, sessionId: string, msg: ChatMessageRecord) {
+  const activeSid = currentSession.value?.id || props.sessionId || 'default';
+  if (currentNamespace.value === namespace && activeSid === sessionId) {
+    messages.value.push(msg);
+    persistMessages();
+    return;
+  }
+  const state = loadChatSessions(namespace, DEFAULT_ASSISTANT_GREETING);
+  const target = state.sessions.find((s) => s.id === sessionId);
+  if (!target) return;
+  upsertSessionMessages(namespace, sessionId, [...target.messages, msg], DEFAULT_ASSISTANT_GREETING, undefined, {
+    keepActiveSession: true,
+  });
+  emit('sessions-updated');
+}
+
+// ---- 聊天流式状态与附件（按命名空间 + 会话 ID 严格隔离） ----
+const inputText = ref('');
+const sending = ref(false);
+const activeStreamSessionKey = ref<string | null>(null);
+const streamingReply = ref('');
+const streamingActivities = ref<string[]>([]);
+
+const currentSessionKey = computed(
+  () => `${currentNamespace.value}:${currentSession.value?.id || props.sessionId || 'default'}`,
+);
+const isCurrentSessionStreaming = computed(
+  () => sending.value && activeStreamSessionKey.value === currentSessionKey.value,
+);
+// Freeze the control during the initial checkpoint, but persist only on acceptance.
+const isModeLocked = computed(() =>
+  isCurrentSessionStreaming.value || Boolean(currentSession.value?.lockedMode)
+  || messages.value.some(m => m.role === 'user'),
+);
 
 watch(
   () => [props.projectId, props.sessionId],
@@ -557,21 +707,14 @@ watch(
     // 切换会话/项目时清理上一会话遗留的引擎交接横幅，并刷新缓存遥测
     pendingHandoffNotice.value = '';
     pendingHandoffPacket.value = '';
-    const sid = currentSession.value?.id || props.sessionId || '';
-    cacheStats.value = sid ? getSessionCacheStats(sid) : null;
-    // 切换项目或自由对话时，右侧画布默认保持收起
-    if (!props.projectId) {
-      rightPanelOpen.value = false;
-    }
+    cacheStats.value = getSessionCacheStats(currentSessionKey.value);
+    rightPanelOpen.value = false;
+    composerToolsVisible.value = false;
+    rulesDialogVisible.value = false;
+    contextInspectorOpen.value = false;
   },
   { immediate: true }
 );
-
-// ---- 聊天流式状态与附件 ----
-const inputText = ref('');
-const sending = ref(false);
-const streamingReply = ref('');
-const streamingActivities = ref<string[]>([]);
 const attachments = ref<ChatAttachmentInput[]>([]);
 const extraProjectDirs = ref<string[]>([]);
 const scrollAreaRef = ref<HTMLElement | null>(null);
@@ -594,6 +737,35 @@ const activeRepoDir = computed(() => activeProject.value?.projectDir || extraPro
 const workspaceFilesCache = ref<string[]>([]);
 const mentionAttachments = ref<MentionAttachment[]>([]);
 const mentionSelectedIndex = ref(0);
+const projectPanel = ref<InstanceType<typeof ProjectCheckPanel> | null>(null);
+const sessionDrafts = new Map<string, string>();
+// Invalidate reads even if the user comes back to A before A's dialog/IPC resolves.
+let workspaceEpoch = 0;
+watch([currentSessionKey, activeRepoDir], () => {
+  workspaceEpoch++;
+  attachments.value = [];
+  pendingImages.value = [];
+  mentionAttachments.value = [];
+  workspaceFilesCache.value = [];
+}, { flush: 'sync' });
+
+function captureWorkspace() {
+  const epoch = workspaceEpoch;
+  const session = currentSessionKey.value;
+  const dir = activeRepoDir.value;
+  return () => epoch === workspaceEpoch && session === currentSessionKey.value && dir === activeRepoDir.value;
+}
+
+watch(currentSessionKey, (session, previous) => {
+  if (previous === session) return;
+  sessionDrafts.set(previous, inputText.value);
+  inputText.value = sessionDrafts.get(session) || '';
+  extraProjectDirs.value = [];
+  permissionMode.value = loadPermissionMode() === 'plan' ? 'plan' : 'ask';
+  gitDrawerVisible.value = false;
+  rewindDialogVisible.value = false;
+  if (sending.value && previous === activeStreamSessionKey.value) void stopStreaming();
+});
 
 const activeAtState = computed(() => extractTrailingAtQuery(inputText.value));
 const mentionCandidates = computed<MentionCandidate[]>(() => {
@@ -604,16 +776,17 @@ const mentionMenuVisible = computed(
   () => activeAtState.value.active && mentionCandidates.value.length > 0,
 );
 
-watch(activeRepoDir, async (dir) => {
+watch([activeRepoDir, currentSessionKey], async ([dir]) => {
+  const stillHere = captureWorkspace();
   if (!dir) {
     workspaceFilesCache.value = [];
     return;
   }
   try {
     const list = await tauriApi.listWorkspaceFilesForMention(dir, 500);
-    workspaceFilesCache.value = list;
+    if (stillHere()) workspaceFilesCache.value = list;
   } catch {
-    workspaceFilesCache.value = [];
+    if (stillHere()) workspaceFilesCache.value = [];
   }
 }, { immediate: true });
 
@@ -622,14 +795,13 @@ watch(mentionCandidates, () => {
 });
 
 const contextBreakdown = computed(() => {
-  const sid = currentSession.value?.id || props.sessionId || 'default';
-  const snap = getOrCreateFrozenMemorySnapshot(sid);
+  const snap = getOrCreateFrozenMemorySnapshot(currentSessionKey.value);
   const skillText = buildSkillCatalogPrompt(loadedSkills.value);
   const mcpText = buildMcpCatalogPrompt(loadMcpServers());
   const mentionText = formatMentionAttachmentsPrompt(mentionAttachments.value);
   const historyText = messages.value.map((m) => m.content).join('\n');
   return computeContextBreakdown({
-    systemText: getModePromptPrefix(activeMode.value, permissionMode.value),
+    systemText: getReplyBudgetHint(activeMode.value),
     memoryText: snap.combinedPrompt,
     skillsText: `${skillText}\n${mcpText}`,
     mentionsText: mentionText,
@@ -639,6 +811,7 @@ const contextBreakdown = computed(() => {
 });
 
 async function selectMentionCandidate(cand: MentionCandidate) {
+  const stillHere = captureWorkspace();
   const at = activeAtState.value;
   if (at.active) {
     inputText.value = `${inputText.value.slice(0, at.startIndex)} `;
@@ -651,9 +824,11 @@ async function selectMentionCandidate(cand: MentionCandidate) {
     }
     try {
       const st = await tauriApi.gitWorkspaceStatus(repo);
+      if (!stillHere()) return;
       const diffs: string[] = [];
       for (const f of st.files.slice(0, 6)) {
         const d = await tauriApi.gitFileDiff(st.repoRoot, f.path);
+        if (!stillHere()) return;
         if (d) diffs.push(`### ${f.path}\n${d.slice(0, 2500)}`);
       }
       mentionAttachments.value = [
@@ -678,13 +853,14 @@ async function selectMentionCandidate(cand: MentionCandidate) {
     }
     try {
       const st = await tauriApi.gitWorkspaceStatus(repo);
+      if (!stillHere()) return;
       const text = `分支: ${st.branch}\n干净: ${st.clean}\n变更文件:\n${st.files.map((f) => `${f.status} ${f.path}`).join('\n') || '(无)'}`;
       mentionAttachments.value = [
         ...mentionAttachments.value.filter((x) => x.id !== 'virtual:git-status'),
         { id: 'virtual:git-status', kind: 'git-status', label: '@git-status', path: 'git-status', content: text },
       ];
     } catch (err) {
-      ElMessage.warning(`读取 Git 状态失败：${String(err)}`);
+      if (stillHere()) ElMessage.warning(`读取 Git 状态失败：${String(err)}`);
     }
     return;
   }
@@ -694,6 +870,7 @@ async function selectMentionCandidate(cand: MentionCandidate) {
   }
   try {
     const read = await tauriApi.readWorkspaceFileForMention(repo, cand.path);
+    if (!stillHere()) return;
     mentionAttachments.value = [
       ...mentionAttachments.value.filter((x) => x.id !== cand.id),
       {
@@ -705,7 +882,7 @@ async function selectMentionCandidate(cand: MentionCandidate) {
       },
     ];
   } catch (err) {
-    ElMessage.warning(`读取引用文件失败：${String(err)}`);
+    if (stillHere()) ElMessage.warning(`读取引用文件失败：${String(err)}`);
   }
 }
 
@@ -756,9 +933,15 @@ const enabledSkillCandidates = computed(() =>
     .filter((s) => s.enabled)
     .map((s) => ({ slug: s.slug, name: s.name, description: s.description, instructions: s.instructions })),
 );
-const slashCandidates = computed<SlashCommandItem[]>(() =>
-  filterSlashCommands(inputText.value, props.enabledPluginIds, enabledSkillCandidates.value),
-);
+const slashCandidates = computed<SlashCommandItem[]>(() => {
+  const items = filterSlashCommands(inputText.value, props.enabledPluginIds, enabledSkillCandidates.value);
+  const raw = inputText.value.trim().toLowerCase();
+  // Exact commands must reach handleSend, not a fuzzy description match (e.g. /work → /diff).
+  if (raw === '/check' || (isModeLocked.value && items.some(item => item.modeSwitch && item.command === raw))) {
+    return [];
+  }
+  return items.filter(item => !item.modeSwitch || !isModeLocked.value);
+});
 const slashMenuVisible = computed(() => {
   const trimmed = inputText.value.trim();
   return trimmed.startsWith('/') && !trimmed.includes('\n') && !trimmed.includes(' ') && slashCandidates.value.length > 0;
@@ -830,8 +1013,11 @@ function handleComposerKeydown(e: KeyboardEvent) {
 async function executeSlashCommand(item: SlashCommandItem) {
   inputText.value = '';
   if (item.modeSwitch) {
-    selectMode(item.modeSwitch);
-    ElMessage.success(`已切换至「${ASSISTANT_MODES.find((m) => m.id === item.modeSwitch)?.label}」`);
+    const changed = selectMode(item.modeSwitch);
+    if (changed) {
+      const label = ASSISTANT_MODES.find((m) => m.id === item.modeSwitch)?.label || item.modeSwitch;
+      ElMessage.success(`已切换至「${label}」`);
+    }
     return;
   }
   if (item.actionType === 'new') {
@@ -860,6 +1046,32 @@ async function executeSlashCommand(item: SlashCommandItem) {
   }
   if (item.actionType === 'open_agents') {
     openMemoryHub('agents');
+    return;
+  }
+  if (item.actionType === 'show_canvas') {
+    if (activeProject.value) rightPanelOpen.value = !rightPanelOpen.value;
+    else ElMessage.info('请先打开一个项目');
+    return;
+  }
+  if (item.actionType === 'show_rules' || item.actionType === 'show_harness') {
+    if (!activeRepoDir.value) {
+      ElMessage.info('请先选择本地项目目录');
+      return;
+    }
+    if (item.actionType === 'show_harness') {
+      await openHarnessDrawer();
+    } else {
+      rulesDialogVisible.value = true;
+      void refreshProjectRuleFiles();
+    }
+    return;
+  }
+  if (item.actionType === 'show_context') {
+    contextInspectorOpen.value = true;
+    return;
+  }
+  if (item.actionType === 'open_office') {
+    showOfficeStudio.value = true;
     return;
   }
   if (item.actionType === 'open_team') {
@@ -900,6 +1112,15 @@ async function executeSlashCommand(item: SlashCommandItem) {
   }
   if (item.actionType === 'switch_session_cmd') {
     await runProjectSessionCommand('/sessions');
+    return;
+  }
+  if (item.actionType === 'sdd_workflow' || item.command === '/sdd') {
+    sddDrawerVisible.value = true;
+    void refreshProjectSddState();
+    return;
+  }
+  if (item.actionType === 'bugfix_workflow' || item.command === '/bugfix') {
+    await sendMessage(buildBugfixSlashPrompt());
     return;
   }
   if (item.actionType === 'open_plugin' && item.pluginId) {
@@ -1132,6 +1353,7 @@ async function runProjectAnalysis() {
 
 // ---- 附件与目录挂载（含 PPT / Word / Excel / CSV / PDF 本地解析） ----
 async function attachLocalFile() {
+  const stillHere = captureWorkspace();
   try {
     const paths = await tauriApi.pickFiles(true, [
       'pptx',
@@ -1149,6 +1371,7 @@ async function attachLocalFile() {
       'rs',
       'py',
     ]);
+    if (!stillHere()) return;
     const officeExts = new Set(['pptx', 'docx', 'xlsx', 'csv', 'pdf']);
     for (const p of paths) {
       const name = p.split(/[\\/]/).pop() || p;
@@ -1156,20 +1379,25 @@ async function attachLocalFile() {
       const content = officeExts.has(ext)
         ? await tauriApi.parseOfficeDocument(p)
         : await tauriApi.extractResumeAttachmentText(p);
+      if (!stillHere()) return;
       attachments.value.push({ name, content });
     }
     if (paths.length) {
       ElMessage.success(`已挂载并解析 ${paths.length} 个参考文件`);
     }
   } catch (err) {
-    ElMessage.error(`读取附件失败：${String(err)}`);
+    if (stillHere()) ElMessage.error(`读取附件失败：${String(err)}`);
   }
 }
 
 async function bindLocalProjectDir() {
+  if (sending.value) { ElMessage.info('请先停止当前任务再切换目录'); return; }
+  const stillHere = captureWorkspace();
   try {
     const dir = await tauriApi.pickDirectory();
-    if (!dir) return;
+    if (!dir || !stillHere() || sending.value) return;
+    permissionMode.value = 'ask';
+    if (!isModeLocked.value) selectMode('work');
     if (activeProject.value) {
       updateProject(activeProject.value.id, { projectDir: dir });
       refreshProjectData();
@@ -1177,7 +1405,7 @@ async function bindLocalProjectDir() {
       ElMessage.success(`已绑定本地源码目录：${dir}`);
     } else if (!extraProjectDirs.value.includes(dir)) {
       extraProjectDirs.value.push(dir);
-      ElMessage.success(`已挂载只读源码目录：${dir}`);
+      ElMessage.success(`已挂载目录，工作模式下修改会先询问：${dir}`);
     }
   } catch (err) {
     ElMessage.error(`选择目录失败：${String(err)}`);
@@ -1212,8 +1440,301 @@ async function compactCurrentSession() {
   }
 }
 
+// ---- 项目规则文件智能注入 / Post-Edit Hook / 内置 SDD+TDD / Plan Mode / Token 实时计量 / 轮次快照回滚 ----
+interface ProjectRuleFileView {
+  fileName: string;
+  relativePath: string;
+  byteSize: number;
+  defaultEnabled: boolean;
+  truncated: boolean;
+  preview: string;
+  content: string;
+}
+
+const projectRuleFiles = ref<ProjectRuleFileView[]>([]);
+const enabledRuleFileNames = ref<string[]>([]);
+const sddDrawerVisible = ref(false);
+const projectSddState = ref<ProjectSddStateView | null>(null);
+const sddInitializing = ref(false);
+
+const postEditHookEnabled = computed({
+  get: () => Boolean(activeProject.value?.postEditHookEnabled),
+  set: (val: boolean) => {
+    if (!activeProject.value) return;
+    updateProject(activeProject.value.id, { postEditHookEnabled: val });
+    refreshProjectData();
+    emit('projects-updated');
+  },
+});
+
+const postEditHookCommand = computed({
+  get: () => activeProject.value?.postEditHookCommand || '',
+  set: (val: string) => {
+    if (!activeProject.value) return;
+    updateProject(activeProject.value.id, { postEditHookCommand: val });
+    refreshProjectData();
+    emit('projects-updated');
+  },
+});
+
+async function refreshProjectRuleFiles() {
+  const dir = activeRepoDir.value;
+  if (!dir || !isTauriRuntime()) {
+    projectRuleFiles.value = [];
+    enabledRuleFileNames.value = [];
+    return;
+  }
+  try {
+    const list = await tauriApi.readProjectRuleFiles(dir);
+    if (activeRepoDir.value !== dir) return;
+    projectRuleFiles.value = list;
+    const validNames = new Set(list.map((r) => r.relativePath));
+    const preserved = enabledRuleFileNames.value.filter((n) => validNames.has(n));
+    enabledRuleFileNames.value = preserved.length
+      ? preserved
+      : list.filter((r) => r.defaultEnabled).map((r) => r.relativePath);
+  } catch {
+    projectRuleFiles.value = [];
+    enabledRuleFileNames.value = [];
+  }
+}
+
+function toggleRuleFile(relPath: string) {
+  if (enabledRuleFileNames.value.includes(relPath)) {
+    enabledRuleFileNames.value = enabledRuleFileNames.value.filter((p) => p !== relPath);
+  } else {
+    enabledRuleFileNames.value = [...enabledRuleFileNames.value, relPath];
+  }
+}
+
+async function refreshProjectSddState() {
+  const dir = activeRepoDir.value;
+  if (!dir || !isTauriRuntime()) {
+    projectSddState.value = null;
+    return;
+  }
+  try {
+    projectSddState.value = await tauriApi.readProjectSddState(dir);
+  } catch {
+    projectSddState.value = null;
+  }
+}
+
+async function handleInitSddConstitution(content: string) {
+  const dir = activeRepoDir.value;
+  if (!dir) {
+    ElMessage.warning('请先为当前项目绑定本地源码目录');
+    return;
+  }
+  sddInitializing.value = true;
+  try {
+    projectSddState.value = await tauriApi.initProjectSddConstitution(dir, content);
+    await refreshProjectRuleFiles();
+    ElMessage.success('已初始化 .sdd/constitution.md 与 state.json');
+  } catch (err) {
+    ElMessage.error(`初始化宪章失败：${String(err)}`);
+  } finally {
+    sddInitializing.value = false;
+  }
+}
+
+function handleTriggerSddNewFeature() {
+  sddDrawerVisible.value = false;
+  void sendMessage(buildSddSlashPrompt(projectSddState.value, '开始一个新特性（先进入 SPEC 阶段）'));
+}
+
+function handleTriggerSddBugfix() {
+  sddDrawerVisible.value = false;
+  void sendMessage(buildBugfixSlashPrompt(''));
+}
+
+function handleTriggerSddAdvancePhase() {
+  sddDrawerVisible.value = false;
+  const nextPhase = getNextSddPhase(projectSddState.value?.phase);
+  void sendMessage(buildSddSlashPrompt(projectSddState.value, `推进到下一阶段：${nextPhase}`));
+}
+
+watch(
+  () => activeRepoDir.value,
+  () => {
+    projectRuleFiles.value = [];
+    enabledRuleFileNames.value = [];
+    void refreshProjectRuleFiles();
+    void refreshProjectSddState();
+  },
+  { immediate: true },
+);
+
+function persistSessionExtra(
+  namespaceKey: string,
+  sessionId: string,
+  patch: Partial<Pick<ChatSessionRecord, 'activePlan' | 'tokenUsage' | 'draftMode'>>,
+) {
+  if (!sessionId) return;
+  const state = loadChatSessions(namespaceKey, DEFAULT_ASSISTANT_GREETING);
+  let changed = false;
+  const nextSessions = state.sessions.map((s) => {
+    if (s.id !== sessionId) return s;
+    changed = true;
+    return { ...s, ...patch, updatedAt: new Date().toISOString() };
+  });
+  if (!changed) return;
+  saveChatSessions(namespaceKey, { ...state, sessions: nextSessions });
+  if (currentNamespace.value === namespaceKey && currentSession.value?.id === sessionId) {
+    currentSession.value = { ...currentSession.value, ...patch };
+  }
+}
+
+const activeSessionPlan = computed<SessionPlanState | null>(
+  () => currentSession.value?.activePlan || null,
+);
+
+const hasUnfinishedActivePlan = computed(() => {
+  const plan = activeSessionPlan.value;
+  if (!plan || plan.status !== 'approved') return false;
+  return plan.steps.some((s) => s.enabled && s.status !== 'done' && s.status !== 'skipped');
+});
+
+function getMessagePlanQuestions(content: string): PlanQuestionsBlock | null {
+  return parsePlanQuestionsBlock(content);
+}
+
+function getMessageExecutionPlan(content: string): SessionPlanState | null {
+  const parsed = parseExecutionPlanBlock(content);
+  if (!parsed) return null;
+  if (activeSessionPlan.value && activeSessionPlan.value.planId === parsed.planId) {
+    return activeSessionPlan.value;
+  }
+  return parsed;
+}
+
+// Migrated histories do not have a decision; inspect only the preceding user message.
+function replyVisualIntentAt(index: number): ReplyVisualIntent {
+  for (let i = index - 1; i >= 0; i--) {
+    const user = messages.value[i];
+    if (user.role === 'user') return user.visualIntent ?? classifyReplyVisual(activeMode.value, user.content);
+  }
+  return 'none';
+}
+
+function getDisplayMessageMarkdown(content: string): string {
+  return stripPlanProtocolBlocks(content);
+}
+
+async function handleSubmitClarification(
+  block: PlanQuestionsBlock,
+  payload: { answers: Record<string, string[]>; note: string },
+) {
+  const prompt = buildClarificationSubmitPrompt(block.questions, payload.answers, payload.note);
+  await sendMessage(prompt);
+}
+
+function handleUpdateSessionPlan(plan: SessionPlanState) {
+  if (!currentSession.value) return;
+  persistSessionExtra(currentNamespace.value, currentSession.value.id, { activePlan: plan });
+}
+
+async function handleApprovePlan(payload: { plan: SessionPlanState; permission: 'accept_edits' | 'ask' }) {
+  if (currentSession.value) {
+    persistSessionExtra(currentNamespace.value, currentSession.value.id, { activePlan: payload.plan });
+  }
+  selectPermission(payload.permission);
+  ElMessage.success(
+    payload.permission === 'accept_edits'
+      ? '已批准计划并切换为「自动改文件」'
+      : '已批准计划并切换为「逐步询问」',
+  );
+  await sendMessage(buildPlanExecutionPrompt(payload.plan, payload.permission));
+}
+
+async function handleResumePlan(plan: SessionPlanState) {
+  if (permissionMode.value === 'plan') {
+    selectPermission(plan.approvedPermission || 'accept_edits');
+  }
+  await sendMessage(buildResumeRemainingStepsPrompt(plan));
+}
+
+const sessionTokenUsage = computed<SessionTokenUsage | null>(
+  () => currentSession.value?.tokenUsage || null,
+);
+
+const tokenMeter = computed(() =>
+  computeContextMeter({
+    modelName: activeProvider.value?.modelName || activeProvider.value?.providerType,
+    apiUsage: sessionTokenUsage.value,
+    messages: messages.value,
+    contextSummary: currentSession.value?.contextSummary || null,
+  }),
+);
+
+// ---- 轮次快照回滚与编辑重发分叉 ----
+const rewindDialogVisible = ref(false);
+const rewindTargetIdx = ref<number | null>(null);
+const rewinding = ref(false);
+
+const rewindTargetMessage = computed<ChatMessageRecord | null>(() => {
+  if (rewindTargetIdx.value === null) return null;
+  return messages.value[rewindTargetIdx.value] || null;
+});
+
+function openRewindDialog(idx: number) {
+  rewindTargetIdx.value = idx;
+  rewindDialogVisible.value = true;
+}
+
+async function confirmRewindTurn() {
+  const idx = rewindTargetIdx.value;
+  if (idx === null) return;
+  rewinding.value = true;
+  try {
+    messages.value = messages.value.slice(0, idx);
+    persistMessages();
+    rewindDialogVisible.value = false;
+    ElMessage.success('已回滚到此轮对话之前');
+  } catch (err) {
+    if (err !== 'cancel' && err !== 'close') ElMessage.error(`回滚失败：${String(err)}`);
+  } finally {
+    rewinding.value = false;
+  }
+}
+
+function handleEditResendTurn(idx: number) {
+  const target = messages.value[idx];
+  if (!target || target.role !== 'user') return;
+  inputText.value = target.content;
+  messages.value = messages.value.slice(0, idx);
+  persistMessages();
+  ElMessage.info('已加载到输入框并截断后续轮次，修改后按回车即可分叉重发');
+}
+
+// ---- 实时工具审批状态 ----
+const pendingToolApproval = ref<ToolApprovalRequestPayload | null>(null);
+watch([activeStreamSessionKey, pendingToolApproval], ([key, approval]) => {
+  emit('thread-status', key ? { key, state: approval ? 'approval' : 'running' } : null);
+});
+const submittingToolApproval = ref(false);
+const activeTurnToken = ref('');
+const cancelledTurnTokens = new Set<string>();
+const stopping = ref(false);
+
+async function handleToolApprovalDecision(decision: ToolApprovalDecision) {
+  const req = pendingToolApproval.value;
+  if (!req || submittingToolApproval.value || stopping.value || req.sessionId !== activeTurnToken.value || !isCurrentSessionStreaming.value) return;
+  submittingToolApproval.value = true;
+  try {
+    const accepted = await tauriApi.respondToolApproval(req.approvalId, decision, req.sessionId);
+    if (pendingToolApproval.value?.approvalId === req.approvalId) pendingToolApproval.value = null;
+    if (!accepted) ElMessage.warning('该操作已结束或失效，未执行新的授权');
+  } catch (err) {
+    ElMessage.error(`提交审批结果失败：${String(err)}`);
+  } finally {
+    submittingToolApproval.value = false;
+  }
+}
+
 // ---- 发送消息与流式响应 ----
 const streamingView = computed(() => splitStreamingWorkspaceReply(streamingReply.value));
+const streamingPlan = computed(() => presentPlanQuestions(streamingView.value.visibleMarkdown, true));
 
 async function scrollToBottom() {
   await nextTick();
@@ -1226,6 +1747,13 @@ async function handleSend() {
   const raw = inputText.value.trim();
   if ((!raw && pendingImages.value.length === 0) || sending.value) return;
 
+  if (raw.toLowerCase() === '/check') {
+    inputText.value = '';
+    if (activeMode.value !== 'work' && !selectMode('work')) return;
+    await nextTick();
+    projectPanel.value?.open();
+    return;
+  }
   if (raw.startsWith('/')) {
     // 支持 /browser <url> 直接打开内置浏览器
     const browserMatch = raw.match(/^\/browser\s+(.+)$/i);
@@ -1250,23 +1778,69 @@ async function handleSend() {
   }
 
   inputText.value = '';
-  await sendMessage(raw || '请分析我上传的图片内容。');
+  await sendMessage(raw || '请分析我上传的图片内容。', raw);
 }
 
-async function sendMessage(text: string) {
-  if ((!text.trim() && pendingImages.value.length === 0) || sending.value) return;
+async function sendMessage(text: string, directVisualRequest = '') {
+  if ((!text.trim() && pendingImages.value.length === 0) || sending.value || runningTeamPipeline.value) return;
+  const targetNamespace = currentNamespace.value;
+  const targetSessionId = currentSession.value?.id || props.sessionId || 'default';
+  const targetSessionKey = `${targetNamespace}:${targetSessionId}`;
+  const targetProject = activeProject.value;
+  const targetMode = activeMode.value;
+  const visualIntent = classifyReplyVisual(targetMode, directVisualRequest);
+  const turn = { permissionMode: permissionMode.value, mode: targetMode, directory: activeRepoDir.value };
+  const targetPermission = turn.permissionMode;
+  const turnToken = targetSessionKey + ':run:' + Array.from(crypto.getRandomValues(new Uint32Array(4)), n => n.toString(16).padStart(8, '0')).join('');
+  const targetDir = turn.directory;
+  const interrupted = () => cancelledTurnTokens.has(turnToken) || currentSessionKey.value !== targetSessionKey || activeRepoDir.value !== targetDir;
+  sending.value = true;
+  stopping.value = false;
+  activeTurnToken.value = turnToken;
+  activeStreamSessionKey.value = targetSessionKey;
   const attachedNames = [
     ...attachments.value.map((a) => a.name),
     ...pendingImages.value.map((img) => `[图片] ${img.name}`),
   ];
+  let turnCheckpointRef: string | undefined;
+  let turnCheckpointAt: string | undefined;
+  if (
+    isTauriRuntime() &&
+    targetMode === 'work' &&
+    targetPermission === 'accept_edits' && activeProvider.value?.providerType === 'openai_api' &&
+    activeRepoDir.value
+  ) {
+    try {
+      const cp = await tauriApi.gitCreateCheckpoint(
+        activeRepoDir.value,
+        `turn-${Date.now().toString(36)}`,
+      );
+      if (cp?.refName) {
+        turnCheckpointRef = cp.refName;
+        turnCheckpointAt = new Date().toISOString();
+      }
+    } catch {
+      // 非 Git 目录或无变更时静默跳过
+    }
+  }
   const userTurn: ChatMessageRecord = {
     role: 'user',
     content: text.trim(),
+    visualIntent,
     ...(attachedNames.length ? { attachments: attachedNames } : {}),
+    ...(turnCheckpointRef ? { checkpointRef: turnCheckpointRef, checkpointAt: turnCheckpointAt } : {}),
   };
-  messages.value.push(userTurn);
-  persistMessages();
-  await scrollToBottom();
+  if (interrupted() || !acceptUserTurn(userTurn, targetMode)) {
+    if (currentSessionKey.value === targetSessionKey) inputText.value = text;
+    else sessionDrafts.set(targetSessionKey, text);
+    sending.value = false;
+    activeStreamSessionKey.value = null;
+    activeTurnToken.value = '';
+    stopping.value = false;
+    cancelledTurnTokens.delete(turnToken);
+    return;
+  }
+  void scrollToBottom();
 
   const payloadAttachments = [...attachments.value];
   attachments.value = [];
@@ -1282,44 +1856,77 @@ async function sendMessage(text: string) {
   const chatTaskId = `chat-${Date.now()}`;
   const taskLabel = text.trim().length > 18 ? `${text.trim().slice(0, 18)}…` : text.trim();
   emitPetTaskEvent({ type: 'start', taskId: chatTaskId, title: `AI 对话：${taskLabel}` });
-  sending.value = true;
   streamingReply.value = '';
   streamingActivities.value = [];
+  pendingToolApproval.value = null;
 
   let unlistenStream: UnlistenFn | null = null;
   let unlistenAct: UnlistenFn | null = null;
+  let unlistenApproval: UnlistenFn | null = null;
+  let unlistenUsage: UnlistenFn | null = null;
   try {
     unlistenStream = await tauriApi.onProjectChatStream((p) => {
+      if (cancelledTurnTokens.has(turnToken) || p?.sessionId !== turnToken) return;
       if (p?.delta) {
         streamingReply.value += p.delta;
-        void scrollToBottom();
+        if (currentSessionKey.value === targetSessionKey) {
+          void scrollToBottom();
+        }
       }
     });
     unlistenAct = await tauriApi.onProjectChatActivity((p) => {
+      if (cancelledTurnTokens.has(turnToken) || p?.sessionId !== turnToken) return;
       if (p?.delta) {
         streamingActivities.value = [...streamingActivities.value, p.delta];
       }
     });
+    unlistenApproval = await tauriApi.onToolApprovalRequest((req) => {
+      if (req?.sessionId !== turnToken || !req.approvalId) return;
+      if (interrupted()) {
+        void tauriApi.respondToolApproval(req.approvalId, 'deny', turnToken).catch(() => {});
+        return;
+      }
+      if (req.approvalId) {
+        pendingToolApproval.value = req;
+        if (currentSessionKey.value === targetSessionKey) {
+          void scrollToBottom();
+        }
+      }
+    });
+    unlistenUsage = await tauriApi.onProjectChatUsage((u) => {
+      if (interrupted() || u?.sessionId !== turnToken) return;
+      if (u && (u.totalTokens > 0 || u.promptTokens > 0)) {
+        persistSessionExtra(targetNamespace, targetSessionId, {
+          tokenUsage: {
+            promptTokens: u.promptTokens,
+            completionTokens: u.completionTokens,
+            totalTokens: u.totalTokens,
+            source: 'api',
+            updatedAt: new Date().toISOString(),
+          },
+        });
+      }
+    });
 
-    const proj = activeProject.value;
-    const sid = currentSession.value?.id || props.sessionId || 'default';
-    const frozenSnap = getOrCreateFrozenMemorySnapshot(sid);
+    if (interrupted()) throw new Error('__STREAM_CANCELLED__');
+    const proj = targetProject;
+    const frozenSnap = getOrCreateFrozenMemorySnapshot(targetSessionKey);
     const skillCatalog = buildSkillCatalogPrompt(loadedSkills.value);
     const mcpCatalog = buildMcpCatalogPrompt(loadMcpServers());
-    const sshCatalog = buildSshCatalogPrompt(loadSshHosts());
-    const modePrefix = getModePromptPrefix(activeMode.value, permissionMode.value);
     const handoffBlock = pendingHandoffPacket.value ? `${pendingHandoffPacket.value}\n\n` : '';
     const assembled = buildCacheFriendlyPrompt({
-      sessionId: sid,
+      sessionId: targetSessionKey,
       stableSystemCore:
         '你是 DevNote Studio 助手。当用户明确告知个人习惯/编码规范或长期事实时，可在回复末尾附带 <memory_update target="user|memory" op="add">简洁要点</memory_update> 沉淀记忆。',
       frozenMemoryText: frozenSnap.combinedPrompt,
-      skillCatalogText: [skillCatalog, mcpCatalog, sshCatalog].filter(Boolean).join('\n\n'),
+      skillCatalogText: [skillCatalog, mcpCatalog].filter(Boolean).join('\n\n'),
       frozenProjectAnchor: proj ? `项目：${proj.name}` : '',
-      dynamicModeText: `${modePrefix}${handoffBlock ? `\n${handoffBlock}` : ''}${mentionPromptBlock ? `\n${mentionPromptBlock}` : ''}`,
+      dynamicModeText: [handoffBlock, mentionPromptBlock].filter(Boolean).join('\n\n'),
       userMessage: text.trim(),
     });
-    cacheStats.value = getSessionCacheStats(sid);
+    if (currentSessionKey.value === targetSessionKey) {
+      cacheStats.value = getSessionCacheStats(targetSessionKey);
+    }
     pendingHandoffPacket.value = '';
     pendingHandoffNotice.value = '';
 
@@ -1334,8 +1941,9 @@ async function sendMessage(text: string) {
       if (!dirs.includes(d)) dirs.push(d);
     }
 
-    const rawReply = await tauriApi.projectChatWorkspace({
+    const reply = await tauriApi.projectChatWorkspaceWithOutcome({
       projectId: proj?.id || GENERAL_CHAT_NAMESPACE,
+      sessionId: turnToken,
       projectName: proj?.name || '个人 AI 助手',
       projectRole: proj?.role || '开发者',
       directoryTree: proj
@@ -1355,37 +1963,69 @@ async function sendMessage(text: string) {
       thinkingLevel: activeModelCapability.value.supportsThinking ? selectedThinkingLevel.value : 'off',
       maxOutputTokens: activeModelCapability.value.maxOutputTokens,
       images: payloadImages.length ? payloadImages : null,
+      assistantMode: targetMode,
+      responseVisualIntent: visualIntent,
+      permissionMode: targetPermission,
+      enabledRuleFiles: projectRuleFiles.value.length ? enabledRuleFileNames.value : null,
+      postEditHook:
+        proj?.postEditHookEnabled && proj?.postEditHookCommand?.trim()
+          ? proj.postEditHookCommand.trim()
+          : null,
+      activePlanContext: buildActivePlanContextString(currentSession.value?.activePlan) || null,
+      sddPhaseHint: buildSddPhaseHint(projectSddState.value) || null,
     });
 
+    if (interrupted()) throw new Error('__STREAM_CANCELLED__');
+    const rawReply = reply.text;
+    const truncated = reply.finishReason === 'length';
     const memExtracted = extractMemoryUpdates(rawReply || streamingReply.value);
-    if (memExtracted.updates.length > 0) {
+    if (!truncated && memExtracted.updates.length > 0) {
       applyMemoryUpdates(memExtracted.updates);
       ElMessage.success(`Hermes 已自动沉淀 ${memExtracted.updates.length} 条长期记忆（新会话生效以保护缓存）`);
     }
 
     const parsed = parseWorkspaceReply(memExtracted.cleanText);
 
-    // 同步 Hermes 学习大纲与阶段小结（仅在项目文件夹内持久化）
-    if (proj && parsed.learningOutline?.length) {
+    // 同步学习大纲与阶段小结（仅在项目文件夹内持久化）
+    if (!truncated && proj && parsed.learningOutline?.length) {
       upsertProjectLearningOutline(proj.id, parsed.learningOutline, parsed.learningOutlineReplace);
       refreshProjectData();
       emit('projects-updated');
     }
-    if (proj && parsed.learningSummary) {
+    if (!truncated && proj && parsed.learningSummary) {
       addProjectLearningSummary(proj.id, parsed.learningSummary);
       refreshProjectData();
       emit('projects-updated');
     }
 
+    const finalRawText = rawReply || streamingReply.value || '';
+    const parsedPlan = truncated ? null : parseExecutionPlanBlock(finalRawText);
+    if (parsedPlan) {
+      persistSessionExtra(targetNamespace, targetSessionId, { activePlan: parsedPlan });
+    } else if (!truncated) {
+      const progressUpdates = parsePlanProgressTags(finalRawText);
+      const latestSession = loadChatSessions(targetNamespace, DEFAULT_ASSISTANT_GREETING).sessions.find(
+        (s) => s.id === targetSessionId,
+      );
+      if (progressUpdates.length && latestSession?.activePlan) {
+        const updatedPlan = applyPlanProgress(latestSession.activePlan, progressUpdates);
+        persistSessionExtra(targetNamespace, targetSessionId, { activePlan: updatedPlan });
+      }
+    }
+    if (activeRepoDir.value) {
+      void refreshProjectSddState();
+    }
+
     const assistantMsg: ChatMessageRecord = {
       role: 'assistant',
       content: parsed.displayMarkdown || rawReply.trim(),
+      ...(truncated ? { finishReason: 'length' as const } : {}),
       ...(streamingActivities.value.length ? { activities: [...streamingActivities.value] } : {}),
     };
 
     // 依据 4 档权限模式决定动作预览 vs 自动应用（delete_doc 永远不自动放行）
-    if (proj && parsed.actions.length > 0 && permissionMode.value !== 'plan') {
-      if (shouldAutoApplyActions(permissionMode.value, parsed.actions)) {
+    if (!truncated && targetMode === 'work' && proj && parsed.actions.length > 0 && targetPermission !== 'plan') {
+      if (shouldAutoApplyActions(targetPermission, parsed.actions)) {
         const applied = applyProjectAiActions(proj.id, parsed.actions);
         if (applied) {
           assistantMsg.changeBatch = applied.batch;
@@ -1408,39 +2048,60 @@ async function sendMessage(text: string) {
       }
     }
 
-    messages.value.push(assistantMsg);
-    persistMessages();
-    await scrollToBottom();
-    emitPetTaskEvent({ type: 'complete', taskId: chatTaskId, title: `AI 对话：${taskLabel}` });
-  } catch (err) {
-    if (isStreamCancelled(err)) {
-      emitPetTaskEvent({ type: 'complete', taskId: chatTaskId, title: `AI 对话：${taskLabel}`, detail: '已手动停止' });
-      if (streamingReply.value.trim()) {
-        messages.value.push({
-          role: 'assistant',
-          content: streamingReply.value.trim(),
-          cancelled: true,
-        });
-        persistMessages();
-      }
-    } else {
-      emitPetTaskEvent({ type: 'error', taskId: chatTaskId, title: `AI 对话：${taskLabel}`, detail: String(err).slice(0, 60) });
-      ElMessage.error(String(err));
+    // Don't show the same Plan card in the transient and saved messages at once.
+    activeStreamSessionKey.value = null;
+    streamingReply.value = '';
+    appendMessageToSession(targetNamespace, targetSessionId, assistantMsg);
+    if (currentSessionKey.value === targetSessionKey) {
+      await scrollToBottom();
     }
+    emitPetTaskEvent({ type: truncated ? 'error' : 'complete', taskId: chatTaskId, title: `AI 对话：${taskLabel}`,
+      ...(truncated ? { detail: '触及输出上限，已保留部分回复' } : {}) });
+  } catch (err) {
+    const cancelled = isStreamCancelled(err) || cancelledTurnTokens.has(turnToken);
+    const failure = String(err).slice(0, 240);
+    const notice = cancelled ? '已停止本轮任务。已执行的操作不会自动撤销。' : '本轮未完成：' + failure;
+    appendMessageToSession(targetNamespace, targetSessionId, {
+      role: 'assistant',
+      content: [streamingReply.value.trim(), notice].filter(Boolean).join('\n\n'),
+      cancelled,
+      ...(streamingActivities.value.length ? { activities: [...streamingActivities.value] } : {}),
+    });
+    emitPetTaskEvent({ type: cancelled ? 'complete' : 'error', taskId: chatTaskId, title: 'AI 对话：' + taskLabel, detail: notice });
+    if (!cancelled) ElMessage.error(failure);
   } finally {
     if (unlistenStream) unlistenStream();
     if (unlistenAct) unlistenAct();
+    if (unlistenApproval) unlistenApproval();
+    if (unlistenUsage) unlistenUsage();
+    pendingToolApproval.value = null;
     sending.value = false;
+    activeStreamSessionKey.value = null;
+    activeTurnToken.value = '';
+    cancelledTurnTokens.delete(turnToken);
+    stopping.value = false;
     streamingReply.value = '';
     streamingActivities.value = [];
   }
 }
 
 async function stopStreaming() {
+  const turnToken = activeTurnToken.value;
+  if (!turnToken || stopping.value) return;
+  stopping.value = true;
+  cancelledTurnTokens.add(turnToken);
+  const req = pendingToolApproval.value;
+  pendingToolApproval.value = null;
   try {
-    await tauriApi.cancelAiStream('project-chat');
-  } catch {
-    // ignore
+    const sent = await tauriApi.cancelAiStream('project-chat:' + turnToken);
+    if (!sent && activeTurnToken.value === turnToken) throw new Error('未确认任务已停止');
+  } catch (err) {
+    if (activeTurnToken.value === turnToken) {
+      stopping.value = false;
+      ElMessage.warning('尚未确认进程退出，可再次停止：' + String(err));
+    }
+  } finally {
+    if (req) void tauriApi.respondToolApproval(req.approvalId, 'deny', turnToken).catch(() => {});
   }
 }
 
@@ -1659,7 +2320,7 @@ async function regenerateLastReply() {
   const prompt = messages.value[realIdx].content;
   messages.value = messages.value.slice(0, realIdx);
   persistMessages();
-  await sendMessage(prompt);
+  await sendMessage(prompt, prompt);
 }
 
 function cycleOutlineStatus(nodeId: string, current: LearningNodeStatus) {
@@ -1695,33 +2356,98 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
+  workspaceEpoch++;
+  void stopStreaming();
+  emit('thread-status', null);
   window.removeEventListener('devnote:catalogs-updated', refreshM2RuntimeCatalogs);
   window.removeEventListener('devnote:open-browser', handleOpenBrowserEvent);
   window.removeEventListener('devnote:model-capabilities-updated', refreshModelCapTick);
   window.removeEventListener('devnote:approval-resolved', handleRemoteApprovalResolved);
 });
+const harnessFeatures = useWorkspaceAgentFeatures(() => activeProject.value?.projectDir || '');
+
+async function openHarnessDrawer() {
+  harnessFeatures.harnessPanelVisible.value = true;
+  await Promise.all([
+    harnessFeatures.refreshRuntimeSkills(),
+    harnessFeatures.refreshProjectMemory(),
+    harnessFeatures.refreshSettingsAndHooks(),
+  ]);
+}
+
+async function handleSaveHarnessMemory(payload: { topic: string; content: string; summary: string }) {
+  try {
+    const msg = await harnessFeatures.saveProjectMemoryTopic(payload.topic, payload.content, payload.summary);
+    ElMessage.success(msg);
+  } catch (err) {
+    ElMessage.error(String(err));
+  }
+}
+
+async function handleSaveHarnessPolicy(payload: { settingsJson: string; hooksJson: string }) {
+  try {
+    await harnessFeatures.saveSettingsAndHooks(payload.settingsJson, payload.hooksJson);
+    ElMessage.success('已保存 .devnote/settings.json 与 .devnote/hooks.json');
+  } catch (err) {
+    ElMessage.error(String(err));
+  }
+}
 </script>
 
 <template>
-  <div class="h-full flex bg-[#F7F8FA] overflow-hidden">
+  <div class="relative h-full flex bg-white overflow-hidden">
     <!-- 中央主对话舞台 -->
-    <div class="flex-1 min-w-0 flex flex-col h-full">
+    <div class="flex-1 min-w-0 flex flex-col h-full" :class="{ 'workspace-starting': messages.length === 0 && !isCurrentSessionStreaming && activeMode !== 'study' }">
       <!-- 极简 48px 顶栏（无毛玻璃、高信噪比收纳） -->
-      <header class="h-12 shrink-0 px-4 sm:px-5 border-b border-slate-200/80 bg-white flex items-center justify-between gap-3">
+      <WorkspaceHeaderBar class="h-12 shrink-0 px-3 sm:px-5 border-b border-slate-200/70 bg-white flex items-center justify-between gap-2">
         <div class="min-w-0 flex items-center gap-2 text-sm">
           <!-- 移动端竖屏抽屉呼出按钮 -->
           <button
             type="button"
             class="md:hidden w-8 h-8 rounded-lg flex items-center justify-center text-slate-600 hover:bg-slate-100 shrink-0 cursor-pointer"
             title="展开导航侧边栏"
+            aria-label="展开导航侧边栏"
+            aria-controls="workspace-sidebar"
+            :aria-expanded="mobileSidebarOpen"
             @click="emit('toggle-mobile-sidebar')"
           >
             <el-icon :size="16"><Expand /></el-icon>
           </button>
 
           <span
+            v-if="isModeLocked"
+            data-testid="workspace-mode-locked"
+            class="inline-flex shrink-0 items-center gap-1 px-2 h-8 text-[13px] font-medium text-slate-600"
+            :title="activeModeMeta.label + '已锁定，新建对话可切换模式'"
+          >
+            {{ activeModeMeta.shortLabel }}
+            <el-icon :size="12" aria-hidden="true"><Lock /></el-icon>
+            <span class="sr-only">模式已锁定，新建对话可切换模式</span>
+          </span>
+          <el-dropdown v-else :key="currentSessionKey" class="shrink-0" trigger="click" placement="bottom-start" @command="selectMode">
+            <button
+              type="button"
+              class="workspace-action font-medium"
+              data-testid="workspace-mode"
+              :aria-label="'对话模式：' + activeModeMeta.shortLabel"
+              title="发送首条消息后锁定模式"
+            >
+              {{ activeModeMeta.shortLabel }}
+              <el-icon :size="12" aria-hidden="true"><ArrowDown /></el-icon>
+            </button>
+            <template #dropdown>
+              <el-dropdown-menu>
+                <el-dropdown-item v-for="m in ASSISTANT_MODES" :key="m.id" :command="m.id">
+                  {{ m.shortLabel }}
+                  <el-icon v-if="activeMode === m.id"><Check /></el-icon>
+                </el-dropdown-item>
+              </el-dropdown-menu>
+            </template>
+          </el-dropdown>
+
+          <span
             v-if="activeProject"
-            class="inline-flex items-center gap-1.5 text-xs font-medium text-slate-500 shrink-0"
+            class="hidden sm:inline-flex items-center gap-1.5 text-xs text-slate-500 shrink-0"
           >
             <el-icon :size="14"><FolderOpened /></el-icon>
             <span class="max-w-[140px] sm:max-w-[180px] truncate">{{ activeProject.name }}</span>
@@ -1730,142 +2456,25 @@ onBeforeUnmount(() => {
           <span class="font-semibold text-slate-800 truncate">
             {{ currentSession?.title || '新对话' }}
           </span>
-          <span class="hidden sm:inline-flex text-[11px] px-2 py-0.5 rounded-full bg-slate-100 text-slate-600 font-medium shrink-0">
-            {{ activeModeMeta.shortLabel }}
-          </span>
         </div>
 
-        <div class="flex items-center gap-2 shrink-0">
-          <!-- 右侧按需项目画布开关（仅项目视图显示） -->
-          <el-button
-            v-if="activeProject"
-            size="small"
-            :type="rightPanelOpen ? 'primary' : 'default'"
-            :plain="!rightPanelOpen"
-            @click="rightPanelOpen = !rightPanelOpen"
-          >
-            <el-icon class="mr-1"><Notebook /></el-icon>
-            {{ rightPanelOpen ? '收起画布' : '项目画布' }}
-          </el-button>
-
-          <!-- 收纳工作台工具与上下文透视（释放顶栏视觉噪音） -->
-          <el-popover v-model:visible="toolsPopoverVisible" placement="bottom-end" :width="308" trigger="click">
-            <template #reference>
-              <button
-                type="button"
-                class="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs text-slate-700 font-medium transition cursor-pointer"
-                title="工作台工具与上下文窗口"
-              >
-                <span
-                  class="w-1.5 h-1.5 rounded-full shrink-0"
-                  :class="contextBreakdown.usagePercent > 75 ? 'bg-rose-500' : contextBreakdown.usagePercent > 45 ? 'bg-amber-500' : 'bg-emerald-500'"
-                />
-                <el-icon :size="13"><Grid /></el-icon>
-                <span>工作台工具</span>
-              </button>
-            </template>
-
-            <div class="space-y-3 text-xs">
-              <!-- 上下文窗口透视区 -->
-              <div class="rounded-xl bg-slate-50 border border-slate-200/80 p-2.5 space-y-2">
-                <div class="flex items-center justify-between font-semibold text-slate-800">
-                  <span>上下文窗口透视</span>
-                  <span class="tabular-nums text-[11px] text-slate-500">
-                    {{ contextBreakdown.totalTokens }} / {{ contextBreakdown.budgetTokens }} ({{ contextBreakdown.usagePercent }}%)
-                  </span>
-                </div>
-                <div class="w-full h-1.5 rounded-full bg-slate-200 overflow-hidden">
-                  <div
-                    class="h-full rounded-full transition-all"
-                    :class="contextBreakdown.usagePercent > 75 ? 'bg-rose-500' : contextBreakdown.usagePercent > 45 ? 'bg-amber-500' : 'bg-[#336699]'"
-                    :style="{ width: `${Math.min(contextBreakdown.usagePercent, 100)}%` }"
-                  />
-                </div>
-                <div class="space-y-1">
-                  <div v-for="seg in contextBreakdown.segments" :key="seg.key" class="flex items-center justify-between text-[11px] text-slate-600">
-                    <span>{{ seg.label }}</span>
-                    <span class="font-mono tabular-nums">{{ seg.tokens }} tok ({{ seg.percent }}%)</span>
-                  </div>
-                </div>
-                <div class="pt-1.5 border-t border-slate-200/70 flex items-center justify-between gap-2">
-                  <button
-                    type="button"
-                    class="text-[11px] text-[#336699] hover:underline cursor-pointer"
-                    @click="toolsPopoverVisible = false; openMemoryHub('memory')"
-                  >
-                    管理记忆快照
-                  </button>
-                  <el-button size="small" type="primary" @click="toolsPopoverVisible = false; compactCurrentSession()">
-                    一键 /compact
-                  </el-button>
-                </div>
-              </div>
-
-              <!-- 工程与扩展工具区 -->
-              <div class="space-y-1.5">
-                <div class="text-[11px] font-medium text-slate-400 px-0.5">当前会话工具</div>
-                <div class="grid grid-cols-2 gap-1.5">
-                  <button
-                    v-if="activeRepoDir"
-                    type="button"
-                    class="px-2.5 py-2 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 hover:border-slate-300 text-left text-xs text-slate-700 font-medium transition cursor-pointer"
-                    @click="toolsPopoverVisible = false; gitDrawerVisible = true"
-                  >
-                    Git Diff
-                  </button>
-                  <button
-                    type="button"
-                    class="px-2.5 py-2 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 hover:border-slate-300 text-left text-xs text-slate-700 font-medium transition cursor-pointer"
-                    @click="toolsPopoverVisible = false; browserDrawerVisible = true"
-                  >
-                    内置浏览器
-                  </button>
-                  <button
-                    v-if="activeProject"
-                    type="button"
-                    :disabled="analyzingProject"
-                    class="px-2.5 py-2 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 hover:border-slate-300 text-left text-xs text-slate-700 font-medium transition cursor-pointer disabled:opacity-50"
-                    @click="toolsPopoverVisible = false; runProjectAnalysis()"
-                  >
-                    {{ analyzingProject ? '源码分析中…' : '项目源码分析' }}
-                  </button>
-                  <button
-                    type="button"
-                    class="px-2.5 py-2 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 hover:border-slate-300 text-left text-xs text-slate-700 font-medium transition cursor-pointer"
-                    @click="toolsPopoverVisible = false; showOfficeStudio = true"
-                  >
-                    办公文档工坊
-                  </button>
-                  <button
-                    type="button"
-                    :disabled="runningTeamPipeline"
-                    class="px-2.5 py-2 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 hover:border-slate-300 text-left text-xs text-slate-700 font-medium transition cursor-pointer disabled:opacity-50"
-                    @click="toolsPopoverVisible = false; teamModalVisible = true"
-                  >
-                    多引擎协同
-                  </button>
-                  <button
-                    v-if="activeMode === 'code' || activeProject"
-                    type="button"
-                    class="px-2.5 py-2 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 hover:border-slate-300 text-left text-xs text-slate-700 font-medium transition cursor-pointer"
-                    @click="toolsPopoverVisible = false; emit('open-ssh', { deploy: true })"
-                  >
-                    SSH 部署
-                  </button>
-                  <button
-                    type="button"
-                    class="px-2.5 py-2 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 hover:border-slate-300 text-left text-xs text-slate-700 font-medium transition cursor-pointer"
-                    @click="toolsPopoverVisible = false; emit('open-im')"
-                  >
-                    微信/QQ
-                  </button>
-                </div>
-              </div>
-            </div>
-          </el-popover>
+        <div class="flex items-center gap-1 sm:gap-2 shrink-0">
+          <button v-if="activeMode === 'work'" type="button" class="workspace-action" @click="projectPanel?.open()">本地检查</button>
+          <button v-if="activeRepoDir" type="button" class="workspace-action" aria-label="查看工作区改动" @click="gitDrawerVisible = true">改动</button>
         </div>
-      </header>
+      </WorkspaceHeaderBar>
 
+      <ProjectCheckPanel
+        v-if="activeMode === 'work'"
+        :key="JSON.stringify([currentSessionKey, activeRepoDir])"
+        ref="projectPanel"
+        :directory="activeRepoDir"
+        :session-key="currentSessionKey"
+        :disabled="permissionMode === 'plan'"
+        @pick="bindLocalProjectDir"
+      />
+
+      <WorkspaceMessageList container-class="flex-1 min-h-0 flex flex-col">
       <!-- 无感引擎切换交接提示条 -->
       <div
         v-if="pendingHandoffNotice"
@@ -1876,81 +2485,95 @@ onBeforeUnmount(() => {
       </div>
 
       <!-- 对话滚动区 -->
-      <div ref="scrollAreaRef" class="flex-1 overflow-y-auto px-4 sm:px-6 py-6">
-        <div class="max-w-3xl mx-auto">
-          <!-- 空状态：DeepSeek 风格居中引导 + 未配置模型首屏引导 + 4 个对称卡片 -->
-          <div v-if="messages.length === 0 && !sending" class="pt-8 pb-6 space-y-6">
-            <div class="text-center space-y-2">
-              <h2 class="text-2xl font-bold text-slate-900 tracking-tight">
-                {{ activeProject ? `在「${activeProject.name}」中开始协作` : '有什么我可以帮你的？' }}
-              </h2>
-              <p class="text-sm text-slate-500">
-                {{ activeModeMeta.description }}
-              </p>
-
-              <!-- 当前已绑定源码目录轻量提示 -->
-              <div v-if="activeRepoDir" class="pt-1 flex justify-center">
+      <div ref="scrollAreaRef" class="workspace-scroll flex-1 overflow-y-auto px-4 sm:px-6 py-4">
+        <div class="workspace-thread mx-auto max-w-3xl">
+          <!-- 学习模式专属伴学栏：快速动作 + 项目学习大纲进度 -->
+          <div
+            v-if="activeMode === 'study'"
+            class="study-companion-bar mb-5 rounded-2xl border border-slate-200/90 bg-white px-4 py-3 space-y-2.5"
+          >
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="flex items-center gap-2 text-xs text-slate-700 font-medium">
+                <span class="inline-block w-2 h-2 rounded-full bg-[#336699]" />
+                <span>学习模式 · 源码只读伴学</span>
+                <span v-if="studyProgressStats.total > 0" class="text-[11px] text-slate-500 font-normal">
+                  · 已掌握 {{ studyProgressStats.mastered }}/{{ studyProgressStats.total }} 节（{{ studyProgressStats.percent }}%）
+                </span>
+              </div>
+              <div class="flex flex-wrap items-center gap-1.5">
                 <button
                   type="button"
-                  class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-white border border-slate-200 text-xs text-slate-600 hover:border-[#336699]/50 hover:text-[#336699] transition cursor-pointer max-w-full"
-                  :title="activeRepoDir"
-                  @click="gitDrawerVisible = true"
+                  class="px-2.5 py-1 rounded-lg border border-slate-200 bg-slate-50/70 hover:border-[#336699]/50 hover:text-[#336699] text-[11px] text-slate-700 transition cursor-pointer"
+                  @click="sendMessage('请针对当前项目或主题，为我制定一份循序渐进的学习大纲（用 <learning_outline> 输出阶段节点）。')"
                 >
-                  <el-icon :size="13"><FolderOpened /></el-icon>
-                  <span class="truncate max-w-[260px] sm:max-w-[380px] font-mono text-[11px]">{{ activeRepoDir }}</span>
-                  <span class="text-[11px] text-[#336699] shrink-0">查看 Diff</span>
+                  生成学习大纲
+                </button>
+                <button
+                  type="button"
+                  class="px-2.5 py-1 rounded-lg border border-slate-200 bg-slate-50/70 hover:border-[#336699]/50 hover:text-[#336699] text-[11px] text-slate-700 transition cursor-pointer"
+                  @click="sendMessage('请用 markmap 思维导图梳理当前核心知识架构。', '用思维导图')"
+                >
+                  生成思维导图
+                </button>
+                <button
+                  type="button"
+                  class="px-2.5 py-1 rounded-lg border border-slate-200 bg-slate-50/70 hover:border-[#336699]/50 hover:text-[#336699] text-[11px] text-slate-700 transition cursor-pointer"
+                  @click="sendMessage('请基于当前讨论的核心知识点，用 study_quiz 出 1 道随堂自测题检验我的理解。', '出 1 道随堂自测题')"
+                >
+                  随堂自测
+                </button>
+                <button
+                  v-if="studyOutlineNodes.length > 0"
+                  type="button"
+                  class="px-2 py-1 rounded-lg text-[11px] text-[#336699] hover:bg-slate-100 transition cursor-pointer"
+                  @click="studyOutlineExpanded = !studyOutlineExpanded"
+                >
+                  {{ studyOutlineExpanded ? '收起大纲' : '查看大纲' }}
                 </button>
               </div>
             </div>
-
-            <!-- 未配置 AI 引擎时的首屏引导卡 -->
-            <div
-              v-if="!activeProvider"
-              class="rounded-2xl border border-[#336699]/30 bg-white px-5 py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
-            >
-              <div class="space-y-1">
-                <div class="text-sm font-semibold text-slate-800">尚未配置 AI 模型</div>
-                <p class="text-xs text-slate-500 m-0 leading-relaxed">
-                  配置 API Key（DeepSeek / OpenAI / Anthropic / Gemini 等）或启用本地 Claude / Codex CLI 后即可立即开始对话。
-                </p>
-              </div>
-              <el-button type="primary" size="small" class="shrink-0" @click="emit('open-settings')">
-                去配置模型
-              </el-button>
-            </div>
-
-            <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div v-if="studyOutlineExpanded && studyOutlineNodes.length > 0" class="pt-1 border-t border-slate-100 flex flex-wrap gap-1.5">
               <button
-                v-for="card in activeModeMeta.starters"
-                :key="card.title"
+                v-for="node in studyOutlineNodes"
+                :key="node.id"
                 type="button"
-                class="text-left rounded-2xl border border-slate-200/90 bg-white px-4 py-3.5 hover:border-slate-300 hover:shadow-xs transition cursor-pointer group"
-                @click="card.prompt === '/analyze' ? runProjectAnalysis() : sendMessage(card.prompt)"
+                class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11px] transition cursor-pointer"
+                :class="
+                  node.status === 'mastered'
+                    ? 'border-emerald-200 bg-emerald-50/60 text-emerald-700'
+                    : node.status === 'in_progress'
+                      ? 'border-[#336699]/40 bg-[#336699]/8 text-[#336699] font-medium'
+                      : 'border-slate-200 bg-slate-50 text-slate-600 hover:border-[#336699]/40'
+                "
+                @click="sendMessage(`请带我深入学习「${node.title}」这一节：${node.summary || '讲透原理与核心代码链路'}`)"
               >
-                <div class="flex items-center justify-between gap-2">
-                  <span class="text-sm font-semibold text-slate-800 group-hover:text-[#336699] transition">
-                    {{ card.title }}
-                  </span>
-                  <el-icon class="text-slate-300 group-hover:text-slate-500 transition" :size="14">
-                    <Right />
-                  </el-icon>
-                </div>
-                <p class="text-xs text-slate-500 mt-1 leading-relaxed m-0">
-                  {{ card.desc }}
-                </p>
+                <span>{{ node.status === 'mastered' ? '✓' : node.status === 'in_progress' ? '●' : '○' }}</span>
+                <span>{{ node.title }}</span>
               </button>
             </div>
           </div>
 
-          <!-- 对话消息流 -->
-          <div v-else class="space-y-6 pb-4">
+          <div v-if="messages.length === 0 && !isCurrentSessionStreaming" class="workspace-empty text-center">
+            <h2 class="text-2xl font-semibold tracking-tight text-slate-900 break-words">
+              {{ activeMode === 'work' ? '今天想改什么？' : activeMode === 'study' ? '今天想学什么？' : '有什么我可以帮你的？' }}
+            </h2>
+            <p v-if="!activeProvider" class="mt-2 text-sm text-slate-500">
+              尚未配置 AI 模型。<button type="button" class="text-[#336699] underline underline-offset-4" @click="emit('open-settings')">去配置模型</button>
+            </p>
+            <p v-else-if="activeMode === 'work' && !activeRepoDir && isTauriRuntime()" class="mt-2 text-sm text-slate-500">
+              <button type="button" class="text-[#336699] underline underline-offset-4" @click="bindLocalProjectDir">打开本地项目</button>后，可以检查文件、运行测试。
+            </p>
+          </div>
+
+          <!-- 对话消息流（Codex 风格清爽通栏） -->
+          <div v-else class="codex-thread space-y-6 pb-4">
             <div
               v-for="(msg, idx) in messages"
               :key="idx"
               class="group"
             >
               <!-- 用户消息：右侧柔和石墨灰气泡 -->
-              <div v-if="msg.role === 'user'" class="flex justify-end">
+              <div v-if="msg.role === 'user'" class="flex flex-col items-end gap-1">
                 <div class="max-w-[85%] rounded-2xl bg-[#EEF2F6] text-slate-800 px-4 py-3 text-sm leading-relaxed whitespace-pre-wrap">
                   <div v-if="msg.attachments?.length" class="flex flex-wrap gap-1.5 mb-2">
                     <span
@@ -1964,6 +2587,23 @@ onBeforeUnmount(() => {
                   </div>
                   {{ msg.content }}
                 </div>
+                <div class="flex items-center gap-1.5 text-[11px] text-slate-400 opacity-0 group-hover:opacity-100 transition">
+                  <span
+                    v-if="msg.checkpointRef"
+                    class="px-1.5 py-0.5 rounded bg-slate-100 text-slate-500 font-mono text-[10px]"
+                    :title="`已自动创建 Git 快照：${msg.checkpointRef}`"
+                  >快照</span>
+                  <button
+                    type="button"
+                    class="px-1.5 py-0.5 rounded hover:bg-slate-200/70 hover:text-slate-700 transition cursor-pointer"
+                    @click="handleEditResendTurn(idx)"
+                  >编辑重发</button>
+                  <button
+                    type="button"
+                    class="px-1.5 py-0.5 rounded hover:bg-slate-200/70 hover:text-slate-700 transition cursor-pointer"
+                    @click="openRewindDialog(idx)"
+                  >回滚到此轮</button>
+                </div>
               </div>
 
               <!-- 助手消息：无边框通栏 Markdown + 内置可视化回答引擎 -->
@@ -1974,15 +2614,29 @@ onBeforeUnmount(() => {
                   :running="false"
                 />
 
-                <div class="rounded-2xl bg-white border border-slate-200/75 px-5 py-4">
-                  <CollapsibleAiMessage>
-                    <MarkdownWithMermaid
-                      :content="msg.content"
-                      :heading-id-prefix="`chat-msg-${idx}-`"
-                      @ask-node="(prompt) => sendMessage(prompt)"
-                    />
-                  </CollapsibleAiMessage>
+                <div class="px-1 py-0.5 text-slate-800">
+                  <MarkdownWithMermaid
+                    :content="getDisplayMessageMarkdown(msg.content)"
+                    :visual-intent="replyVisualIntentAt(idx)"
+                    :heading-id-prefix="`chat-msg-${idx}-`"
+                    @ask-node="(prompt) => sendMessage(prompt)"
+                  />
                 </div>
+
+                <p v-if="msg.finishReason === 'length'" role="status" class="text-xs text-amber-800" data-reply-incomplete>
+                  回复达到输出上限，已保留收到的内容。你可以让我从中断处继续。
+                </p>
+
+                <PlanModeCard
+                  v-if="getMessagePlanQuestions(msg.content) || getMessageExecutionPlan(msg.content)"
+                  :questions-block="getMessagePlanQuestions(msg.content)"
+                  :plan="getMessageExecutionPlan(msg.content)"
+                  :disabled="sending || msg.cancelled || msg.finishReason === 'length'"
+                  @submit-clarification="(p) => { const blk = getMessagePlanQuestions(msg.content); if (blk) handleSubmitClarification(blk, p); }"
+                  @update-plan="handleUpdateSessionPlan"
+                  @approve-plan="handleApprovePlan"
+                  @resume-plan="handleResumePlan"
+                />
 
                 <!-- 内联 AI 办公文档蓝图一键导出卡片 -->
                 <div
@@ -2093,20 +2747,31 @@ onBeforeUnmount(() => {
               </div>
             </div>
 
-            <!-- 正在流式生成中 -->
-            <div v-if="sending" class="space-y-2.5">
+            <!-- 正在流式生成中（严格绑定当前会话） -->
+            <div v-if="isCurrentSessionStreaming" class="space-y-2.5">
               <ToolActivityTimeline
                 v-if="streamingActivities.length"
                 :activities="streamingActivities"
                 :running="true"
               />
-              <div class="rounded-2xl bg-white border border-slate-200/75 px-5 py-4">
+              <ToolApprovalCard
+                v-if="pendingToolApproval"
+                :approval="pendingToolApproval"
+                :submitting="submittingToolApproval"
+                @decide="handleToolApprovalDecision"
+              />
+              <div class="px-1 py-0.5 text-slate-800">
                 <MarkdownWithMermaid
-                  v-if="streamingView.visibleMarkdown"
-                  :content="streamingView.visibleMarkdown"
+                  v-if="streamingPlan.markdown"
+                  :content="streamingPlan.markdown"
+                  :visual-intent="replyVisualIntentAt(messages.length)"
+                  streaming
                   heading-id-prefix="chat-stream-"
                 />
-                <div v-else class="text-xs text-slate-400">正在思考并组织回答…</div>
+                <div v-else-if="!streamingPlan.questions" class="text-xs text-slate-400">
+                  {{ streamingPlan.pending ? '正在整理需要确认的选项…' : '正在思考并组织回答…' }}
+                </div>
+                <PlanModeCard v-if="streamingPlan.questions" :questions-block="streamingPlan.questions" disabled />
                 <div v-if="streamingView.liveHints.length" class="mt-3 pt-2 border-t border-slate-100 flex flex-wrap gap-1.5">
                   <span
                     v-for="hint in streamingView.liveHints"
@@ -2153,8 +2818,10 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
+      </WorkspaceMessageList>
+
       <!-- 底部超级输入框 -->
-      <div class="shrink-0 px-4 sm:px-6 pb-4 pt-2 bg-gradient-to-t from-[#F7F8FA] via-[#F7F8FA] to-transparent">
+      <WorkspaceComposer container-class="workspace-composer-shell shrink-0 px-3 sm:px-6 pb-4 pt-1 bg-white">
         <div class="max-w-3xl mx-auto relative">
           <!-- `/` 键盘导航命令与技能浮层 -->
           <div
@@ -2278,9 +2945,9 @@ onBeforeUnmount(() => {
             @change="handleImageFileChange"
           />
 
-          <!-- 超级输入框卡片 -->
+          <!-- Codex 风格输入框卡片 -->
           <div
-            class="rounded-2xl border border-slate-200/95 bg-white shadow-xs focus-within:border-[#336699]/50 transition"
+            class="codex-composer rounded-2xl border border-slate-200/95 bg-white shadow-xs focus-within:border-[#336699]/60 focus-within:ring-2 focus-within:ring-[#336699]/10 transition"
             @dragover.prevent
             @drop.prevent="handleComposerDrop"
           >
@@ -2288,35 +2955,46 @@ onBeforeUnmount(() => {
               ref="textareaRef"
               v-model="inputText"
               rows="2"
-              :placeholder="activeModeMeta.placeholder"
-              class="w-full resize-none border-0 bg-transparent px-4 pt-3.5 pb-2 text-sm text-slate-800 placeholder:text-slate-400 focus:outline-none max-h-44"
+              :placeholder="activeMode === 'work' ? '描述要做的改动…' : activeMode === 'study' ? '输入想学习的内容…' : '发条消息…'"
+              aria-label="消息"
+              class="w-full resize-none border-0 bg-transparent px-4 pt-3 pb-1 text-sm text-slate-800 placeholder:text-slate-400 focus:outline-none max-h-44"
               @input="autoResizeTextarea"
               @keydown="handleComposerKeydown"
               @paste="handleComposerPaste"
             />
 
-            <div class="px-3 pb-2.5 pt-1 flex flex-wrap items-center justify-between gap-2 border-t border-slate-100/80">
-              <!-- 左下角：三模式药丸 + 四档权限选择器 + 挂载/图片/思考按钮 -->
-              <div class="flex flex-wrap items-center gap-1.5">
-                <div class="inline-flex items-center bg-slate-100/90 p-0.5 rounded-lg">
-                  <button
-                    v-for="m in ASSISTANT_MODES"
-                    :key="m.id"
-                    type="button"
-                    class="px-2.5 py-1 rounded-md text-xs font-medium transition cursor-pointer"
-                    :class="
-                      activeMode === m.id
-                        ? 'bg-white text-slate-900 shadow-2xs font-semibold'
-                        : 'text-slate-500 hover:text-slate-800'
-                    "
-                    @click="selectMode(m.id)"
-                  >
-                    {{ m.shortLabel }}
-                  </button>
-                </div>
+            <div class="px-2.5 pb-2.5 pt-0.5 flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5">
+              <div class="flex flex-wrap items-center gap-1">
+                <el-popover v-model:visible="composerToolsVisible" placement="top-start" :width="212" trigger="click" @after-enter="focusComposerTools">
+                  <template #reference>
+                    <button ref="composerToolsTrigger" type="button" class="workspace-action" aria-label="添加或设置" :aria-expanded="composerToolsVisible" aria-controls="composer-tools" title="附件与回复设置" @keydown.esc.stop="closeComposerTools">
 
-                <!-- 四档标准权限模式选择 -->
-                <el-dropdown trigger="click" @command="(cmd: PermissionMode) => selectPermission(cmd)">
+                      <el-icon :size="17"><Plus /></el-icon>
+                    </button>
+                  </template>
+                  <div id="composer-tools" ref="composerToolsBody" class="space-y-1" role="group" aria-label="附件与回复设置" @keydown.esc.stop.prevent="closeComposerTools">
+                    <button type="button" class="workspace-menu-item" @click="closeComposerTools(); attachLocalFile()">
+                      <el-icon><Paperclip /></el-icon>添加文件
+                    </button>
+                    <button v-if="activeModelCapability.supportsVision" type="button" class="workspace-menu-item" @click="closeComposerTools(); triggerImagePicker()">
+                      <el-icon><Picture /></el-icon>添加图片
+                    </button>
+                    <button v-if="isTauriRuntime() && activeMode === 'work'" type="button" class="workspace-menu-item" @click="closeComposerTools(); bindLocalProjectDir()">
+                      <el-icon><FolderOpened /></el-icon>选择项目目录
+                    </button>
+                    <label v-if="activeModelCapability.supportsThinking" class="workspace-menu-item justify-between">
+                      思考深度
+                      <select v-model="selectedThinkingLevel" class="p-1 rounded border border-slate-200" aria-label="思考深度">
+                        <option v-for="lvl in THINKING_LEVEL_OPTIONS" :key="lvl.value" :value="lvl.value">{{ lvl.label }}</option>
+                      </select>
+                    </label>
+                    <p class="pt-1.5 px-2 text-[11px] text-slate-500 border-t border-slate-100" title="⌘K 或 Ctrl+K 快速跳转">
+                      <kbd>/</kbd> 命令 · <kbd>@</kbd> 引用
+                    </p>
+                  </div>
+                </el-popover>
+                <!-- 四档标准权限模式选择（仅工作模式可写，聊天/学习模式自动只读隐藏） -->
+                <el-dropdown v-if="activeMode === 'work'" trigger="click" @command="(cmd: PermissionMode) => selectPermission(cmd)">
                   <button
                     type="button"
                     class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs text-slate-600 transition cursor-pointer"
@@ -2327,7 +3005,7 @@ onBeforeUnmount(() => {
                   <template #dropdown>
                     <el-dropdown-menu>
                       <el-dropdown-item
-                        v-for="p in PERMISSION_MODES"
+                        v-for="p in visiblePermissions"
                         :key="p.id"
                         :command="p.id"
                       >
@@ -2345,109 +3023,35 @@ onBeforeUnmount(() => {
                   </template>
                 </el-dropdown>
 
-                <!-- 思考等级选择器（仅当前模型支持思考时展示） -->
-                <el-dropdown
-                  v-if="activeModelCapability.supportsThinking"
-                  trigger="click"
-                  @command="(lvl: ThinkingLevel) => { selectedThinkingLevel = lvl; }"
+                <!-- 未完成已批准计划续跑按钮 -->
+                <button
+                  v-if="hasUnfinishedActivePlan && activeSessionPlan"
+                  type="button"
+                  :disabled="sending"
+                  class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-[#336699]/40 bg-[#336699]/8 text-[#336699] text-xs font-medium hover:bg-[#336699]/15 disabled:opacity-50 transition cursor-pointer"
+                  @click="handleResumePlan(activeSessionPlan)"
                 >
-                  <button
-                    type="button"
-                    class="inline-flex items-center gap-1 px-2 py-1 rounded-lg border text-xs transition cursor-pointer"
-                    :class="
-                      selectedThinkingLevel !== 'off'
-                        ? 'border-[#336699]/40 bg-[#336699]/8 text-[#336699] font-medium'
-                        : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
-                    "
-                    title="选择当前回复的深度思考等级（reasoning_effort）"
-                  >
-                    <span>思考·{{ selectedThinkingLabel }}</span>
-                  </button>
-                  <template #dropdown>
-                    <el-dropdown-menu>
-                      <el-dropdown-item
-                        v-for="opt in THINKING_LEVEL_OPTIONS"
-                        :key="opt.value"
-                        :command="opt.value"
-                      >
-                        <div class="py-0.5 max-w-[220px]">
-                          <div class="flex items-center justify-between gap-2">
-                            <span class="text-xs font-semibold text-slate-800">{{ opt.label }}</span>
-                            <el-icon v-if="selectedThinkingLevel === opt.value" class="text-[#336699]" :size="12"><Check /></el-icon>
-                          </div>
-                          <div class="text-[11px] text-slate-500 mt-0.5">{{ opt.hint }}</div>
-                        </div>
-                      </el-dropdown-item>
-                    </el-dropdown-menu>
-                  </template>
-                </el-dropdown>
+                  继续未完成步骤
+                </button>
 
-                <!-- 图片上传按钮（受当前模型 supportsVision 联动控制） -->
-                <el-tooltip
-                  :content="activeModelCapability.supportsVision ? '上传/粘贴/拖拽图片（最多 4 张，单张 ≤ 10MB）' : '当前模型未开启图片视觉支持（点击模型切换器可配置）'"
-                  placement="top"
-                >
-                  <button
-                    type="button"
-                    class="w-7 h-7 rounded-lg flex items-center justify-center transition cursor-pointer"
-                    :class="
-                      activeModelCapability.supportsVision
-                        ? 'text-slate-600 hover:text-[#336699] hover:bg-slate-100'
-                        : 'text-slate-300 hover:bg-slate-50'
-                    "
-                    @click="triggerImagePicker"
-                  >
-                    <el-icon :size="15"><Picture /></el-icon>
-                  </button>
-                </el-tooltip>
-
-                <el-tooltip content="挂载本地文件（PPTX/DOCX/XLSX/CSV/PDF/MD/代码）" placement="top">
-                  <button
-                    type="button"
-                    class="w-7 h-7 rounded-lg flex items-center justify-center text-slate-500 hover:text-slate-800 hover:bg-slate-100 transition cursor-pointer"
-                    @click="attachLocalFile"
-                  >
-                    <el-icon :size="15"><Paperclip /></el-icon>
-                  </button>
-                </el-tooltip>
-
-                <el-tooltip content="打开纯本地办公文档工坊（生成/处理/互转 PPT·Word·Excel）" placement="top">
-                  <button
-                    type="button"
-                    class="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 hover:border-[#336699]/40 text-xs text-slate-600 hover:text-[#336699] transition cursor-pointer"
-                    @click="showOfficeStudio = true"
-                  >
-                    <el-icon :size="13"><Document /></el-icon>
-                    <span>办公工坊</span>
-                  </button>
-                </el-tooltip>
-
-                <el-tooltip content="绑定/挂载本地源码目录（只读）" placement="top">
-                  <button
-                    type="button"
-                    class="w-7 h-7 rounded-lg flex items-center justify-center text-slate-500 hover:text-slate-800 hover:bg-slate-100 transition cursor-pointer"
-                    @click="bindLocalProjectDir"
-                  >
-                    <el-icon :size="15"><FolderOpened /></el-icon>
-                  </button>
-                </el-tooltip>
               </div>
 
               <!-- 右下角：模型切换器 + 发送/停止 -->
               <div class="flex items-center gap-2">
                 <ModelSwitcher compact @engine-switched="handleEngineSwitched" />
                 <button
-                  v-if="sending"
+                  v-if="isCurrentSessionStreaming"
                   type="button"
                   class="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-slate-800 text-white text-xs font-medium hover:bg-slate-900 transition cursor-pointer"
+                  :disabled="stopping"
                   @click="stopStreaming"
                 >
-                  停止
+                  {{ stopping ? '正在停止…' : '停止' }}
                 </button>
                 <button
                   v-else
                   type="button"
-                  :disabled="!inputText.trim() && pendingImages.length === 0"
+                  :disabled="sending || (!inputText.trim() && pendingImages.length === 0)"
                   class="inline-flex items-center gap-1 px-3.5 py-1.5 rounded-xl bg-[#336699] text-white text-xs font-medium hover:bg-[#2a547d] disabled:opacity-40 disabled:cursor-not-allowed transition cursor-pointer"
                   @click="handleSend"
                 >
@@ -2458,18 +3062,32 @@ onBeforeUnmount(() => {
             </div>
           </div>
 
-          <div class="hidden sm:flex items-center justify-between px-1 pt-1.5 text-[11px] text-slate-400">
-            <span>输入 <kbd class="font-mono text-slate-500">/</kbd> 调用命令或技能 · 输入 <kbd class="font-mono text-slate-500">@</kbd> 引用代码或 Git Diff · <kbd class="font-mono text-slate-500">⌘K</kbd> 快速跳转</span>
-            <span>Enter 发送 · Shift+Enter 换行</span>
+          <div v-if="tokenMeter.shouldWarnCompact || (activeMode === 'work' && activeProvider && activeProvider.providerType !== 'openai_api')" class="px-1 pt-2 text-[11px] text-slate-600 flex flex-wrap gap-3">
+            <span v-if="activeMode === 'work' && activeProvider && activeProvider.providerType !== 'openai_api'">此外部引擎未获得工作区写权限。</span>
+            <button v-if="tokenMeter.shouldWarnCompact" type="button" class="text-amber-800 hover:underline" @click="compactCurrentSession">上下文已用 {{ tokenMeter.percent }}%，压缩上下文</button>
           </div>
         </div>
-      </div>
+      </WorkspaceComposer>
     </div>
 
-    <!-- 右侧按需画布（项目文档 + 学习大纲，默认收起） -->
+    <!-- 右侧按需画布（项目文档 + 学习大纲 + Phase 2 Harness 抽屉） -->
+    <WorkspaceRightCanvas
+      v-model:drawer-visible="harnessFeatures.harnessPanelVisible.value"
+      :project-dir="activeProject?.projectDir || ''"
+      :runtime-skills="harnessFeatures.runtimeSkills.value"
+      :loaded-skill-preview="harnessFeatures.loadedSkillPreview.value"
+      :project-memory="harnessFeatures.projectMemory.value"
+      :settings-and-hooks="harnessFeatures.settingsAndHooks.value"
+      :loading="harnessFeatures.settingsHooksLoading.value"
+      @refresh-all="openHarnessDrawer"
+      @inspect-skill="harnessFeatures.inspectRuntimeSkill"
+      @select-memory-topic="harnessFeatures.refreshProjectMemory"
+      @save-memory="handleSaveHarnessMemory"
+      @save-settings-hooks="handleSaveHarnessPolicy"
+    >
     <aside
       v-if="rightPanelOpen && activeProject"
-      class="w-[380px] xl:w-[440px] shrink-0 border-l border-slate-200/80 bg-white flex flex-col h-full"
+      class="absolute inset-y-0 right-0 z-20 w-full max-w-[380px] lg:static lg:w-[380px] xl:w-[440px] xl:max-w-[440px] shrink-0 border-l border-slate-200/80 bg-white flex flex-col h-full"
     >
       <div class="h-12 shrink-0 px-4 border-b border-slate-200/70 flex items-center justify-between gap-2">
         <div class="flex items-center gap-1 bg-slate-100 p-0.5 rounded-lg">
@@ -2644,6 +3262,7 @@ onBeforeUnmount(() => {
         </div>
       </div>
     </aside>
+    </WorkspaceRightCanvas>
 
     <!-- Hermes 记忆 · 技能 · MCP · Agent 控制中心弹窗 -->
     <MemorySkillsModal
@@ -2660,12 +3279,95 @@ onBeforeUnmount(() => {
       @launch-team="handleLaunchTeam"
     />
 
+    <el-dialog v-model="rulesDialogVisible" title="项目规则" width="min(26rem, calc(100vw - 24px))" destroy-on-close>
+      <div class="space-y-3 text-xs text-slate-700">
+        <div>
+          <div class="flex items-center justify-between mb-1.5">
+            <span class="font-semibold text-slate-800">项目规则文件注入</span>
+            <span class="text-[11px] text-slate-400">单文件 ≤6k / 总 ≤12k</span>
+          </div>
+          <div v-if="projectRuleFiles.length" class="space-y-1.5">
+            <label
+              v-for="rf in projectRuleFiles"
+              :key="rf.relativePath"
+              class="flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg border border-slate-200 bg-[#F7F8FA] cursor-pointer"
+            >
+              <span class="flex items-center gap-2 min-w-0">
+                <input
+                  type="checkbox"
+                  :checked="enabledRuleFileNames.includes(rf.relativePath)"
+                  class="rounded border-slate-300 text-[#336699]"
+                  @change="toggleRuleFile(rf.relativePath)"
+                />
+                <span class="font-mono text-[11px] text-slate-800 truncate">{{ rf.relativePath }}</span>
+              </span>
+              <span class="text-[10px] text-slate-400 shrink-0">{{ Math.ceil(rf.byteSize / 1024) }}KB</span>
+            </label>
+          </div>
+          <div v-else class="text-[11px] text-slate-400 py-1">
+            未检测到 AGENTS.md / CLAUDE.md / .sdd/constitution.md / .cursorrules
+          </div>
+        </div>
+
+        <div v-if="activeProject" class="pt-2 border-t border-slate-200 space-y-1.5">
+          <label class="flex items-center justify-between cursor-pointer">
+            <span class="font-semibold text-slate-800">Post-Edit Hook（改文件后自动校验）</span>
+            <input
+              v-model="postEditHookEnabled"
+              type="checkbox"
+              class="rounded border-slate-300 text-[#336699]"
+            />
+          </label>
+          <input
+            v-model="postEditHookCommand"
+            type="text"
+            placeholder="例如：npm run lint 或 npm test"
+            class="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-[11px] font-mono text-slate-800 placeholder:text-slate-400 focus:outline-none focus:border-[#336699]"
+          />
+        </div>
+      </div>
+    </el-dialog>
+
     <!-- Git Diff / Checkpoint / Worktree 侧抽屉 -->
     <GitWorkspaceDrawer
+      :key="JSON.stringify([currentSessionKey, activeRepoDir])"
       v-model="gitDrawerVisible"
       :repo-dir="activeRepoDir"
       @switch-worktree="handleSwitchWorktreeDir"
     />
+
+    <!-- 内置 SDD+TDD 工程工作流侧抽屉 -->
+    <SddWorkflowDrawer
+      v-model:visible="sddDrawerVisible"
+      :state="projectSddState"
+      :initializing="sddInitializing"
+      @init-constitution="handleInitSddConstitution"
+      @trigger-new-feature="handleTriggerSddNewFeature"
+      @trigger-bugfix="handleTriggerSddBugfix"
+      @trigger-advance-phase="handleTriggerSddAdvancePhase"
+      @refresh="refreshProjectSddState"
+    />
+
+    <!-- 轮次回滚只影响对话。Git 快照不能完整表示本地未跟踪内容。 -->
+    <el-dialog v-model="rewindDialogVisible" title="回滚到此轮" width="440px" destroy-on-close>
+      <div class="space-y-3 text-xs text-slate-700">
+        <p class="m-0 leading-relaxed">
+          确认删除本轮及之后的所有对话记录吗？
+        </p>
+        <p class="m-0 text-xs text-slate-600">只回滚对话，不会修改项目文件。</p>
+        <div v-if="rewindTargetMessage?.checkpointRef" class="text-[11px] text-slate-500">
+          该轮 Git 快照只记录已跟踪文件：<code>{{ rewindTargetMessage.checkpointRef }}</code>
+        </div>
+      </div>
+      <template #footer>
+        <div class="flex justify-end gap-2">
+          <el-button size="small" @click="rewindDialogVisible = false">取消</el-button>
+          <el-button size="small" type="primary" :loading="rewinding" @click="confirmRewindTurn">
+            只回滚对话
+          </el-button>
+        </div>
+      </template>
+    </el-dialog>
 
     <!-- 内置浏览器与真实自动化测试抽屉 -->
     <BuiltinBrowserDrawer
@@ -2683,6 +3385,19 @@ onBeforeUnmount(() => {
       :max-output-tokens="activeModelCapability.maxOutputTokens"
       @send-to-chat="handleOfficeSendToChat"
     />
+
+    <el-dialog v-model="contextInspectorOpen" title="会话上下文" width="min(460px, 94vw)" destroy-on-close>
+      <p class="mb-3 text-sm text-slate-600">估计使用 {{ contextBreakdown.totalTokens }} / {{ contextBreakdown.budgetTokens }} tokens</p>
+      <dl class="space-y-2 text-sm text-slate-600">
+        <div v-for="part in contextBreakdown.segments" :key="part.key" class="flex justify-between">
+          <dt>{{ part.label }}</dt><dd>{{ part.tokens }} tokens ({{ part.percent }}%)</dd>
+        </div>
+      </dl>
+      <template #footer>
+        <el-button @click="contextInspectorOpen = false; openMemoryHub('memory')">管理记忆</el-button>
+        <el-button @click="contextInspectorOpen = false; compactCurrentSession()">压缩上下文</el-button>
+      </template>
+    </el-dialog>
 
     <!-- 一键沉淀为可复用 Skill 弹窗 -->
     <el-dialog v-model="skillDraftDialogVisible" title="沉淀为可复用 Skill" width="520px" destroy-on-close>
@@ -2709,3 +3424,27 @@ onBeforeUnmount(() => {
     </el-dialog>
   </div>
 </template>
+
+<style scoped>
+.workspace-action {
+  display: inline-flex; align-items: center; justify-content: center; gap: .25rem;
+  min-height: 32px; padding: .25rem .5rem; border-radius: .5rem;
+  color: #48586a; font-size: .8125rem; white-space: nowrap; cursor: pointer;
+}
+.workspace-menu-item {
+  display: flex; width: 100%; gap: .5rem; align-items: center;
+  padding: .45rem .55rem; border-radius: .5rem; color: #334155;
+  text-align: left; font-size: .8125rem; cursor: pointer;
+}
+.workspace-action:hover, .workspace-menu-item:hover { background: #f1f4f7; }
+.workspace-action:focus-visible, .workspace-menu-item:focus-visible {
+  outline: 2px solid #336699; outline-offset: 2px;
+}
+.workspace-empty { padding: 1rem 0 .4rem; }
+.workspace-starting .workspace-thread { min-height: 100%; display: flex; flex-direction: column; justify-content: flex-end; }
+.workspace-starting :deep(.workspace-composer-shell) { margin-bottom: clamp(1rem, 40dvh - 2rem, 22rem); }
+.workspace-starting:has(:deep(.checks .body)) :deep(.workspace-composer-shell) { margin-bottom: 0; }
+@media (max-height: 650px) {
+  .workspace-starting :deep(.workspace-composer-shell) { margin-bottom: .5rem; }
+}
+</style>

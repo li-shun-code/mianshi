@@ -1,10 +1,11 @@
+import { readSourceWithSubmodules as __readMod } from './_moduleReader.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 
 const ROOT = process.cwd();
-const read = (rel) => fs.readFileSync(path.join(ROOT, rel), 'utf8');
+const read = (rel) => __readMod(ROOT, rel);
 
 test('T-001: ai_engine.rs supports OpenAiSseAccumulator and length auto-continuation', () => {
   const rs = read('src-tauri/src/ai_engine.rs');
@@ -22,14 +23,14 @@ test('T-002: ai_engine.rs supports 32-round streaming tool loop, history trimmin
   assert.match(rs, /const MAX_SUBAGENT_ROUNDS:\s*usize\s*=\s*12/);
   assert.match(rs, /const TOOL_HISTORY_CHAR_BUDGET:\s*usize\s*=\s*48_000/);
   assert.match(rs, /fn trim_tool_history_in_place\(/);
-  assert.match(rs, /fn openai_workspace_tools_schema\(include_subagent:\s*bool\)/);
+  assert.match(rs, /fn openai_workspace_tools_schema\(include_subagent:\s*bool/);
   assert.match(rs, /"delegate_subagent"/);
-  assert.match(rs, /Semaphore::new\(3\)/);
+  assert.match(rs, /Semaphore::new\((?:3|MAX_CONCURRENT_SUBAGENTS)\)/);
   assert.match(rs, /subagent:/);
   assert.match(rs, /subagent_done:/);
   assert.match(rs, /continue:/);
 
-  const cmdRs = read('src-tauri/src/commands.rs');
+  const cmdRs = `${read('src-tauri/src/commands.rs')}\n${read('src-tauri/src/ai_core/prompts.rs')}`;
   assert.match(cmdRs, /delegate_subagent/);
 });
 
@@ -52,40 +53,20 @@ test('T-004: MarkdownWithMermaid.vue collapses tall code blocks, Mermaid diagram
   assert.match(vue, /收起/);
 });
 
-test('T-005: CollapsibleAiMessage.vue collapses long completed AI replies in AssistantWorkspaceView and ResumeView', () => {
+test('T-005: CollapsibleAiMessage.vue is a clean passthrough without "展开完整回复" collapse chrome', () => {
   const comp = read('src/components/CollapsibleAiMessage.vue');
-  assert.match(comp, /480/);
-  assert.match(comp, /460/);
-  assert.match(comp, /streaming/);
-  assert.match(comp, /展开完整回复/);
-  assert.match(comp, /收起/);
+  assert.doesNotMatch(comp, /展开完整回复/);
 
   const workspace = read('src/views/AssistantWorkspaceView.vue');
-  assert.match(workspace, /CollapsibleAiMessage/);
-
-  const resume = read('src/views/ResumeView.vue');
-  assert.match(resume, /CollapsibleAiMessage/);
+  assert.doesNotMatch(workspace, /CollapsibleAiMessage/);
 });
 
-test('T-006: Study/Interview dual mode hides interview menus and de-interviews PracticeView & TodayView', () => {
-  const store = read('src/utils/stealthStore.ts');
-  assert.match(store, /'study'\s*\|\s*'interview'/);
-  assert.match(store, /devnote\.app\.mode/);
-  assert.match(store, /isStudyMode/);
-  assert.match(store, /setAppMode/);
-
+test('T-006: SettingsModal removes legacy study/interview mode toggle while App mounts unified AssistantWorkspaceView', () => {
   const app = read('src/App.vue');
   assert.match(app, /AssistantWorkspaceView/);
   assert.match(app, /usePluginStore/);
 
   const settings = read('src/components/SettingsModal.vue');
-  assert.match(settings, /使用模式/);
-  assert.match(settings, /学习模式/);
-  assert.match(settings, /面试模式/);
-
-  const practice = read('src/views/PracticeView.vue');
-  assert.match(practice, /isStudyMode/);
-
-  const today = read('src/views/TodayView.vue');
-  assert.match(today, /isStudyMode/);
+  assert.doesNotMatch(settings, /label:\s*'使用模式'/);
+  assert.doesNotMatch(settings, /handleAppModeChange/);
 });

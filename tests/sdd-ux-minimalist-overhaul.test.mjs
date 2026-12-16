@@ -35,7 +35,9 @@ test('App.vue 完成侧边栏瘦身、Cmd+K 全局快捷键与移动端竖屏抽
   assert.match(src, /CommandPaletteModal/);
   assert.match(src, /handleGlobalKeydown/);
   assert.match(src, /mobileSidebarOpen/);
-  assert.match(src, /工具箱与扩展/);
+  assert.doesNotMatch(src, /工具箱与扩展/);
+  assert.match(src, /aria-label="项目与对话"/);
+  assert.match(src, /aria-current/);
   assert.match(src, /toggle-mobile-sidebar/);
   assert.match(src, /open-settings/);
   assert.doesNotMatch(src, /backdrop-blur/);
@@ -43,7 +45,8 @@ test('App.vue 完成侧边栏瘦身、Cmd+K 全局快捷键与移动端竖屏抽
 
 test('AssistantWorkspaceView.vue 完成极简顶栏收纳、首屏模型引导与输入框自适应', () => {
   const src = read('src/views/AssistantWorkspaceView.vue');
-  assert.match(src, /工作台工具/);
+  assert.doesNotMatch(src, /工作台工具/);
+  assert.match(src, /aria-label="查看工作区改动"/);
   assert.match(src, /尚未配置 AI 模型/);
   assert.match(src, /去配置模型/);
   assert.match(src, /autoResizeTextarea/);

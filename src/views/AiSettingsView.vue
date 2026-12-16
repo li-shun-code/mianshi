@@ -206,7 +206,7 @@ function openCreate(presetType: AiProviderView['providerType'] = 'openai_api', c
     cliCommand: cli?.resolvedPath || (isApi ? '' : cli?.command || ''),
     cliArgs: '',
     workingDir: '',
-    timeoutSeconds: 120,
+    timeoutSeconds: isApi ? 120 : 300,
     active: true,
   };
   syncCapFormFromCurrentModel();
@@ -228,7 +228,7 @@ function openEdit(item: AiProviderView) {
     cliCommand: item.cliCommand,
     cliArgs: item.cliArgs,
     workingDir: item.workingDir,
-    timeoutSeconds: item.timeoutSeconds || 120,
+    timeoutSeconds: item.timeoutSeconds || (item.providerType === 'openai_api' ? 120 : 300),
     active: item.active,
   };
   syncCapFormFromCurrentModel();
@@ -682,8 +682,8 @@ onMounted(() => {
         </div>
 
         <div class="grid grid-cols-2 gap-4 items-center">
-          <el-form-item label="请求超时（秒）">
-            <el-input-number v-model="form.timeoutSeconds" :min="15" :max="600" class="w-full" />
+          <el-form-item label="请求 / 空闲超时（秒）">
+            <el-input-number v-model="form.timeoutSeconds" :min="15" :max="1800" class="w-full" />
           </el-form-item>
           <el-form-item label="立即启用">
             <el-switch v-model="form.active" active-text="保存后设为当前生效引擎" />

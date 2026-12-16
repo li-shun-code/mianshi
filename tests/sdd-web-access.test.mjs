@@ -1,3 +1,4 @@
+import { readSourceWithSubmodules as __readMod } from './_moduleReader.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -6,7 +7,7 @@ import path from 'node:path';
 const ROOT = path.resolve(import.meta.dirname, '..');
 
 function readFile(relPath) {
-  return fs.readFileSync(path.join(ROOT, relPath), 'utf8');
+  return __readMod(ROOT, relPath);
 }
 
 test('Embedded Rust Web/SSE server serves bundled assets, /api/invoke, /api/events, and /api/kv', () => {

@@ -1,3 +1,5 @@
+import { safeSliceUnicode, sanitizeLoneSurrogates } from './unicodeSanitizer.ts';
+
 export interface StorageLike {
   getItem(key: string): string | null;
   setItem(key: string, value: string): void;
@@ -79,7 +81,7 @@ export function stableHash(text: string): string {
 }
 
 export function sanitizeMemoryContent(raw: string, maxChars: number): string {
-  let cleaned = String(raw || '').replace(/\r\n/g, '\n');
+  let cleaned = sanitizeLoneSurrogates(String(raw || '')).replace(/\r\n/g, '\n');
   for (const pat of INJECTION_PATTERNS) {
     cleaned = cleaned.replace(pat, '');
   }
@@ -90,7 +92,7 @@ export function sanitizeMemoryContent(raw: string, maxChars: number): string {
     .trim();
 
   if (cleaned.length > maxChars) {
-    cleaned = cleaned.slice(0, maxChars).trimEnd();
+    cleaned = safeSliceUnicode(cleaned, maxChars).trimEnd();
   }
   return cleaned;
 }

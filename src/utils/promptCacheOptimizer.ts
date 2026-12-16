@@ -1,3 +1,5 @@
+import { safeSliceTailUnicode, safeSliceUnicode, sanitizeLoneSurrogates } from './unicodeSanitizer.ts';
+
 export interface CacheFriendlyPromptInput {
   sessionId: string;
   stableSystemCore: string;
@@ -177,10 +179,12 @@ export function resetSessionCacheStats(sessionId?: string): void {
  * 超长工具输出/文件片段头尾智能截断，防止单次工具结果撑爆上下文窗口
  */
 export function truncateToolOutput(text: string, maxChars = 4000): string {
-  const raw = String(text || '');
+  const raw = sanitizeLoneSurrogates(String(text || ''));
   if (raw.length <= maxChars) return raw;
   const headLen = Math.floor(maxChars * 0.65);
   const tailLen = Math.floor(maxChars * 0.25);
-  const omitted = raw.length - headLen - tailLen;
-  return `${raw.slice(0, headLen)}\n\n... [中间已截断 ${omitted} 字符以节省 Token] ...\n\n${raw.slice(-tailLen)}`;
+  const head = safeSliceUnicode(raw, headLen);
+  const tail = safeSliceTailUnicode(raw, tailLen);
+  const omitted = Math.max(0, raw.length - head.length - tail.length);
+  return `${head}\n\n... [中间已截断 ${omitted} 字符以节省 Token] ...\n\n${tail}`;
 }

@@ -1,3 +1,4 @@
+import { readSourceWithSubmodules as __readMod } from './_moduleReader.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -8,7 +9,7 @@ import ts from 'typescript';
 const ROOT = path.resolve(import.meta.dirname, '..');
 
 function read(relPath) {
-  return fs.readFileSync(path.join(ROOT, relPath), 'utf8');
+  return __readMod(ROOT, relPath);
 }
 
 function loadTsModule(relPath, extraGlobals = {}) {
@@ -158,16 +159,18 @@ test('T-001 / AC-1: modelCapabilitiesStore 真实执行主流预设推导、按�
 // ============================================================================
 test('T-002 / AC-3: Rust ai_engine / commands / web_server / tauri.ts 完整透传 thinkingLevel、maxOutputTokens 与 image_url 多模态消息', () => {
   const aiEngineRs = read('src-tauri/src/ai_engine.rs');
+  const samplingRs = read('src-tauri/src/ai_core/sampling.rs');
+  const aiCoreEngine = `${aiEngineRs}\n${samplingRs}`;
   const commandsRs = read('src-tauri/src/commands.rs');
   const webServerRs = read('src-tauri/src/web_server.rs');
   const tauriTs = read('src/api/tauri.ts');
 
-  // 1. ai_engine.rs 结构体与多模态/思考参数注入
+  // 1. ai_engine.rs + ai_core/sampling.rs 结构体与多模态/思考参数注入
   assert.match(aiEngineRs, /pub struct ChatImageInput/);
   assert.match(aiEngineRs, /pub thinking_level:\s*Option<String>/);
   assert.match(aiEngineRs, /pub max_output_tokens:\s*Option<u32>/);
   assert.match(aiEngineRs, /pub user_images:\s*Vec<ChatImageInput>/);
-  assert.match(aiEngineRs, /reasoning_effort/);
+  assert.match(aiCoreEngine, /reasoning_effort/);
   assert.match(aiEngineRs, /image_url/);
   assert.match(aiEngineRs, /fn build_openai_messages_json/);
   assert.match(aiEngineRs, /fn apply_openai_model_options/);

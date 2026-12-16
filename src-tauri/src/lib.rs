@@ -1,3 +1,4 @@
+mod ai_core;
 mod ai_engine;
 mod commands;
 mod crypto;
@@ -7,6 +8,8 @@ mod rag;
 mod updater;
 mod web_server;
 
+use ai_core::approval::ToolApprovalState;
+use ai_core::task_core::{init_task_store, TaskRuntime};
 use commands::{ActiveStreamsState, CryptoState};
 use crypto::CryptoService;
 use db::{DbPathState, DbState};
@@ -28,8 +31,11 @@ pub fn run() {
             let conn = db::init_db(&data_dir)
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
 
+            init_task_store(&conn).map_err(std::io::Error::other)?;
+            app.manage(TaskRuntime::default());
             app.manage(CryptoState(crypto));
             app.manage(ActiveStreamsState::default());
+            app.manage(ToolApprovalState::default());
             app.manage(DbPathState(data_dir.join("zhimian.db")));
             app.manage(DbState(Mutex::new(conn)));
             app.manage(web_server::WebServerState::new(&data_dir));
@@ -37,6 +43,9 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::cancel_ai_stream,
+            commands::run_project_check,
+            commands::get_workspace_task_receipt,
+            commands::respond_tool_approval,
             commands::detect_local_ai_clis,
             commands::list_ai_providers,
             commands::save_ai_provider,
@@ -122,6 +131,9 @@ pub fn run() {
             commands::analyze_project_architecture,
             commands::resume_chat_refine,
             commands::project_chat_workspace,
+            commands::read_project_rule_files,
+            commands::read_project_sdd_state,
+            commands::init_project_sdd_constitution,
             commands::compact_project_chat,
             commands::generate_quiz_questions,
             commands::evaluate_quiz_answer,
@@ -129,6 +141,12 @@ pub fn run() {
             commands::list_quiz_sessions,
             commands::save_quiz_session,
             commands::delete_quiz_session,
+            commands::list_runtime_skills,
+            commands::load_runtime_skill,
+            commands::read_project_memory,
+            commands::write_project_memory,
+            commands::read_project_settings_and_hooks,
+            commands::save_project_settings_and_hooks,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Zhimian AI Desktop application");

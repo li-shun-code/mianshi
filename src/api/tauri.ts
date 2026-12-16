@@ -1,6 +1,7 @@
 import { invoke as tauriInvoke } from '@tauri-apps/api/core';
 import { listen as tauriListen, type UnlistenFn } from '@tauri-apps/api/event';
 import { open, save } from '@tauri-apps/plugin-dialog';
+import { sanitizeForIpc } from '../utils/unicodeSanitizer';
 
 export function isTauriRuntime(): boolean {
   return (
@@ -58,13 +59,14 @@ function getSharedEventSource(): EventSource | null {
 }
 
 async function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+  const safeArgs = args ? sanitizeForIpc(args) : undefined;
   if (isTauriRuntime()) {
-    return tauriInvoke<T>(cmd, args);
+    return tauriInvoke<T>(cmd, safeArgs);
   }
   const resp = await fetch(`/api/invoke/${encodeURIComponent(cmd)}`, {
     method: 'POST',
     headers: buildWebAuthHeaders({ 'Content-Type': 'application/json' }),
-    body: JSON.stringify(args ?? {}),
+    body: JSON.stringify(safeArgs ?? {}),
   });
   const payload = (await resp.json()) as { ok?: boolean; data?: T; error?: string };
   if (!resp.ok || payload.ok === false) {
@@ -336,6 +338,28 @@ export interface SimpleChatTurn {
   content: string;
 }
 
+export interface ProjectCheckResult {
+  status: 'succeeded' | 'failed' | 'timeout' | 'cancelled';
+  exitCode: number | null;
+  stdout: string;
+  stderr: string;
+  elapsedMs: number;
+  truncated: boolean;
+}
+
+export type ToolApprovalDecision = 'allow_once' | 'deny';
+
+export interface ToolApprovalRequestPayload {
+  sessionId: string;
+  approvalId: string;
+  toolName: string;
+  category: string;
+  summary: string;
+  detail: string;
+  riskLevel: 'low' | 'medium' | 'high' | string;
+  cwd?: string | null;
+}
+
 export interface ChatAttachmentInput {
   name: string;
   content: string;
@@ -403,8 +427,67 @@ export function isStreamCancelled(err: unknown): boolean {
   return String(err).includes(STREAM_CANCELLED_ERR);
 }
 
+const callWorkspaceChat = (params: {
+    projectId: string;
+    projectName: string;
+    projectRole: string;
+    directoryTree: string;
+    activeDocPath: string;
+    activeDocContent: string;
+    docsSnapshot: Array<{ path: string; content: string }>;
+    contextSummary?: string | null;
+    learningAnchor?: string | null;
+    history: SimpleChatTurn[];
+    userMessage: string;
+    projectPaths?: string[] | null;
+    attachments?: ChatAttachmentInput[] | null;
+    thinkingLevel?: string | null;
+    maxOutputTokens?: number | null;
+    images?: ChatImageInput[] | null;
+    assistantMode?: string | null;
+    responseVisualIntent?: import("../utils/replyVisualPolicy").ReplyVisualIntent;
+    permissionMode?: string | null;
+    sessionId?: string | null;
+    enabledRuleFiles?: string[] | null;
+    postEditHook?: string | null;
+    activePlanContext?: string | null;
+    sddPhaseHint?: string | null;
+  }) =>
+    invoke<string | { text: string; finishReason?: 'length' }>('project_chat_workspace', {
+      projectId: params.projectId,
+      projectName: params.projectName,
+      projectRole: params.projectRole,
+      directoryTree: params.directoryTree,
+      activeDocPath: params.activeDocPath,
+      activeDocContent: params.activeDocContent,
+      docsSnapshot: params.docsSnapshot,
+      contextSummary: params.contextSummary ?? null,
+      learningAnchor: params.learningAnchor ?? null,
+      history: params.history,
+      userMessage: params.userMessage,
+      projectPaths: params.projectPaths ?? null,
+      attachments: params.attachments ?? null,
+      thinkingLevel: params.thinkingLevel ?? null,
+      maxOutputTokens: params.maxOutputTokens ?? null,
+      images: params.images ?? null,
+      assistantMode: params.assistantMode ?? null,
+      responseVisualIntent: params.responseVisualIntent ?? null,
+      permissionMode: params.permissionMode ?? null,
+      sessionId: params.sessionId ?? null,
+      enabledRuleFiles: params.enabledRuleFiles ?? null,
+      postEditHook: params.postEditHook ?? null,
+      activePlanContext: params.activePlanContext ?? null,
+      sddPhaseHint: params.sddPhaseHint ?? null,
+    }).then((result): { text: string; finishReason?: 'length' } =>
+      typeof result === 'string' ? { text: result } : result);
+
 export const tauriApi = {
   // Stream Control
+  // Never forward a local task to the remote web API.
+  onProjectCheckOutput: (cb: (payload: { taskId: string; stderr: boolean; bytes: number[] }) => void) =>
+    tauriListen<{ taskId: string; stderr: boolean; bytes: number[] }>('project-check-output', ev => cb(ev.payload)),
+  runProjectCheck: (projectDir: string, taskId: string, preset: string) =>
+    tauriInvoke<ProjectCheckResult>('run_project_check', { projectDir, taskId, preset }),
   cancelAiStream: (streamKey: string) => invoke<boolean>('cancel_ai_stream', { streamKey }),
 
   // AI Providers & Local CLIs
@@ -673,42 +756,13 @@ export const tauriApi = {
   onResumeChatActivity: (cb: (payload: { delta: string }) => void): Promise<UnlistenFn> =>
     listen<{ delta: string }>('resume-chat-activity', (ev) => cb(ev.payload)),
 
-  projectChatWorkspace: (params: {
-    projectId: string;
-    projectName: string;
-    projectRole: string;
-    directoryTree: string;
-    activeDocPath: string;
-    activeDocContent: string;
-    docsSnapshot: Array<{ path: string; content: string }>;
-    contextSummary?: string | null;
-    learningAnchor?: string | null;
-    history: SimpleChatTurn[];
-    userMessage: string;
-    projectPaths?: string[] | null;
-    attachments?: ChatAttachmentInput[] | null;
-    thinkingLevel?: string | null;
-    maxOutputTokens?: number | null;
-    images?: ChatImageInput[] | null;
-  }) =>
-    invoke<string>('project_chat_workspace', {
-      projectId: params.projectId,
-      projectName: params.projectName,
-      projectRole: params.projectRole,
-      directoryTree: params.directoryTree,
-      activeDocPath: params.activeDocPath,
-      activeDocContent: params.activeDocContent,
-      docsSnapshot: params.docsSnapshot,
-      contextSummary: params.contextSummary ?? null,
-      learningAnchor: params.learningAnchor ?? null,
-      history: params.history,
-      userMessage: params.userMessage,
-      projectPaths: params.projectPaths ?? null,
-      attachments: params.attachments ?? null,
-      thinkingLevel: params.thinkingLevel ?? null,
-      maxOutputTokens: params.maxOutputTokens ?? null,
-      images: params.images ?? null,
-    }),
+  projectChatWorkspace: (params: Parameters<typeof callWorkspaceChat>[0]): Promise<string> =>
+    callWorkspaceChat(params).then((reply) => reply.text),
+  projectChatWorkspaceWithOutcome: callWorkspaceChat,
+  respondToolApproval: (approvalId: string, decision: ToolApprovalDecision, sessionId: string) =>
+    invoke<boolean>('respond_tool_approval', { approvalId, decision, sessionId }),
+  onToolApprovalRequest: (cb: (payload: ToolApprovalRequestPayload) => void): Promise<UnlistenFn> =>
+    listen<ToolApprovalRequestPayload>('tool-approval-request', (ev) => cb(ev.payload)),
   compactProjectChat: (params: {
     projectName: string;
     existingSummary?: string | null;
@@ -719,10 +773,62 @@ export const tauriApi = {
       existingSummary: params.existingSummary ?? null,
       history: params.history,
     }),
-  onProjectChatStream: (cb: (payload: { delta: string }) => void): Promise<UnlistenFn> =>
-    listen<{ delta: string }>('project-chat-stream', (ev) => cb(ev.payload)),
-  onProjectChatActivity: (cb: (payload: { delta: string }) => void): Promise<UnlistenFn> =>
-    listen<{ delta: string }>('project-chat-activity', (ev) => cb(ev.payload)),
+  onProjectChatStream: (cb: (payload: { delta: string; sessionId?: string }) => void): Promise<UnlistenFn> =>
+    listen<{ delta: string; sessionId?: string }>('project-chat-stream', (ev) => cb(ev.payload)),
+  onProjectChatActivity: (cb: (payload: { delta: string; sessionId?: string }) => void): Promise<UnlistenFn> =>
+    listen<{ delta: string; sessionId?: string }>('project-chat-activity', (ev) => cb(ev.payload)),
+  onProjectChatUsage: (
+    cb: (payload: {
+      sessionId?: string;
+      promptTokens: number;
+      completionTokens: number;
+      totalTokens: number;
+    }) => void
+  ): Promise<UnlistenFn> =>
+    listen<{
+      sessionId?: string;
+      promptTokens: number;
+      completionTokens: number;
+      totalTokens: number;
+    }>('project-chat-usage', (ev) => cb(ev.payload)),
+  readProjectRuleFiles: (projectDir: string) =>
+    invoke<
+      Array<{
+        fileName: string;
+        relativePath: string;
+        byteSize: number;
+        defaultEnabled: boolean;
+        truncated: boolean;
+        preview: string;
+        content: string;
+      }>
+    >('read_project_rule_files', { projectDir }),
+  readProjectSddState: (projectDir: string) =>
+    invoke<{
+      initialized: boolean;
+      hasConstitution: boolean;
+      constitutionPreview: string;
+      activeFeature: string | null;
+      phase: string;
+      specApproved: boolean;
+      planApproved: boolean;
+      tasksCompleted: number;
+      tasksTotal: number;
+      updatedAt: string;
+    }>('read_project_sdd_state', { projectDir }),
+  initProjectSddConstitution: (projectDir: string, content: string) =>
+    invoke<{
+      initialized: boolean;
+      hasConstitution: boolean;
+      constitutionPreview: string;
+      activeFeature: string | null;
+      phase: string;
+      specApproved: boolean;
+      planApproved: boolean;
+      tasksCompleted: number;
+      tasksTotal: number;
+      updatedAt: string;
+    }>('init_project_sdd_constitution', { projectDir, content }),
 
   // Resume + Knowledge Base Quiz & Coaching
   generateQuizQuestions: (params: {
@@ -1104,4 +1210,96 @@ export const tauriApi = {
         accessToken: params.accessToken ?? null,
       },
     ),
+  listRuntimeSkills: (projectDir?: string | null) =>
+    invoke<
+      Array<{
+        slug: string;
+        name: string;
+        description: string;
+        source: 'project' | 'user' | 'builtin';
+        path?: string | null;
+        hasResources: boolean;
+      }>
+    >('list_runtime_skills', { projectDir: projectDir ?? null }),
+  loadRuntimeSkill: (params: {
+    projectDir?: string | null;
+    slug: string;
+    resourcePath?: string | null;
+  }) =>
+    invoke<{
+      meta: {
+        slug: string;
+        name: string;
+        description: string;
+        source: string;
+        path?: string | null;
+        hasResources: boolean;
+      };
+      content: string;
+      resourcePath?: string | null;
+      availableResources: string[];
+    }>('load_runtime_skill', {
+      projectDir: params.projectDir ?? null,
+      slug: params.slug,
+      resourcePath: params.resourcePath ?? null,
+    }),
+  readProjectMemory: (projectDir: string, topic?: string | null) =>
+    invoke<{
+      index: { memoryMd: string; topics: string[]; lineCount: number; truncated: boolean };
+      topicContent?: string | null;
+    }>('read_project_memory', { projectDir, topic: topic ?? null }),
+  writeProjectMemory: (params: {
+    projectDir: string;
+    topic: string;
+    content: string;
+    summary?: string | null;
+  }) =>
+    invoke<string>('write_project_memory', {
+      projectDir: params.projectDir,
+      topic: params.topic,
+      content: params.content,
+      summary: params.summary ?? null,
+    }),
+  readProjectSettingsAndHooks: (projectDir: string) =>
+    invoke<{
+      settings: {
+        allow: string[];
+        deny: string[];
+        defaultMode?: string | null;
+        verifyCommand?: string | null;
+        loadedFiles: string[];
+        rawMergedJson: string;
+      };
+      hooks: {
+        PreToolUse: Array<{ matcher?: string | null; command: string; blocking?: boolean | null }>;
+        PostToolUse: Array<{ matcher?: string | null; command: string; blocking?: boolean | null }>;
+        Stop: Array<{ matcher?: string | null; command: string; blocking?: boolean | null }>;
+        rawJson: string;
+      };
+    }>('read_project_settings_and_hooks', { projectDir }),
+  saveProjectSettingsAndHooks: (params: {
+    projectDir: string;
+    settingsJson: string;
+    hooksJson: string;
+  }) =>
+    invoke<{
+      settings: {
+        allow: string[];
+        deny: string[];
+        defaultMode?: string | null;
+        verifyCommand?: string | null;
+        loadedFiles: string[];
+        rawMergedJson: string;
+      };
+      hooks: {
+        PreToolUse: Array<{ matcher?: string | null; command: string; blocking?: boolean | null }>;
+        PostToolUse: Array<{ matcher?: string | null; command: string; blocking?: boolean | null }>;
+        Stop: Array<{ matcher?: string | null; command: string; blocking?: boolean | null }>;
+        rawJson: string;
+      };
+    }>('save_project_settings_and_hooks', {
+      projectDir: params.projectDir,
+      settingsJson: params.settingsJson,
+      hooksJson: params.hooksJson,
+    }),
 };

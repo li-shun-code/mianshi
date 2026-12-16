@@ -10,23 +10,13 @@
         <button
           type="button"
           class="px-2 py-1 text-[11px] font-medium text-slate-600 hover:text-slate-900 hover:bg-slate-200/60 rounded-md transition-colors"
-          @click="showRaw = !showRaw"
-        >{{ showRaw ? '查看图表' : '查看配置' }}</button>
-        <button
-          type="button"
-          class="px-2 py-1 text-[11px] font-medium text-slate-600 hover:text-slate-900 hover:bg-slate-200/60 rounded-md transition-colors"
           @click="openFullscreen"
         >全屏</button>
-        <button
-          type="button"
-          class="px-2 py-1 text-[11px] font-medium text-slate-600 hover:text-slate-900 hover:bg-slate-200/60 rounded-md transition-colors"
-          @click="copySource"
-        >{{ copied ? '已复制' : '复制 JSON' }}</button>
       </div>
     </div>
 
-    <div v-if="parseError || showRaw" class="p-4 space-y-2" :class="parseError ? 'bg-amber-50/60' : 'bg-slate-50'">
-      <div v-if="parseError" class="text-xs font-medium text-amber-800">
+    <div v-if="parseError" class="p-4 space-y-2 bg-amber-50/60">
+      <div class="text-xs font-medium text-amber-800">
         图表配置解析失败或仍在流式输出中：{{ parseError }}
       </div>
       <pre class="p-3 rounded-lg bg-slate-900 text-slate-100 overflow-x-auto text-xs leading-relaxed">{{ code }}</pre>
@@ -56,6 +46,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import * as echarts from 'echarts';
+import { safeChartOption } from '../utils/replyVisualPolicy';
 
 const props = withDefaults(
   defineProps<{
@@ -72,8 +63,6 @@ const DEFAULT_COLORS = ['#336699', '#475569', '#0F766E', '#64748B', '#D97706', '
 const chartRef = ref<HTMLDivElement | null>(null);
 const fullChartRef = ref<HTMLDivElement | null>(null);
 const parseError = ref('');
-const showRaw = ref(false);
-const copied = ref(false);
 const fullscreenOpen = ref(false);
 const parsedOption = ref<Record<string, unknown> | null>(null);
 
@@ -88,48 +77,62 @@ const chartTitle = computed(() => {
   return '交互式数据图表';
 });
 
-function parseChartOption(raw: string): Record<string, unknown> | null {
-  const trimmed = raw.trim();
-  if (!trimmed) {
-    parseError.value = '空配置';
-    return null;
+function disposeMainChart() {
+  resizeObserver?.disconnect();
+  resizeObserver = null;
+  if (chartInst && !chartInst.isDisposed()) {
+    chartInst.dispose();
   }
-  try {
-    const start = trimmed.indexOf('{');
-    const end = trimmed.lastIndexOf('}');
-    const jsonSlice = start >= 0 && end > start ? trimmed.slice(start, end + 1) : trimmed;
-    const cleaned = jsonSlice.replace(/,\s*([}\]])/g, '$1');
-    const obj = JSON.parse(cleaned) as Record<string, unknown>;
-    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
-      parseError.value = 'ECharts 配置必须为 JSON 对象';
-      return null;
-    }
-    parseError.value = '';
-    return {
-      color: DEFAULT_COLORS,
-      tooltip: { trigger: 'item' },
-      ...obj,
-    };
-  } catch (err) {
-    parseError.value = err instanceof Error ? err.message : String(err);
-    return null;
-  }
+  chartInst = null;
 }
 
-function renderChart(el: HTMLDivElement | null, isFull = false) {
+function observeChartElement(el: HTMLDivElement) {
+  if (typeof ResizeObserver === 'undefined') return;
+  resizeObserver?.disconnect();
+  resizeObserver = new ResizeObserver(() => {
+    if (chartInst && !chartInst.isDisposed()) {
+      chartInst.resize();
+    }
+  });
+  resizeObserver.observe(el);
+}
+
+function parseChartOption(raw: string): Record<string, unknown> | null {
+  const option = safeChartOption(raw);
+  parseError.value = option ? '' : '仅支持标准的本地数据图表';
+  return option && { color: DEFAULT_COLORS, ...option };
+}
+
+async function renderChart(initialEl: HTMLDivElement | null, isFull = false) {
   const opt = parseChartOption(props.code);
   parsedOption.value = opt;
-  if (!opt || !el) return;
+  if (!opt) {
+    if (!isFull) disposeMainChart();
+    return;
+  }
+
+  let el = initialEl;
+  if (!isFull && !el) {
+    await nextTick();
+    el = chartRef.value;
+  }
+  if (!el) return;
 
   try {
     if (isFull) {
-      fullChartInst?.dispose();
+      if (fullChartInst && !fullChartInst.isDisposed()) {
+        fullChartInst.dispose();
+      }
       fullChartInst = echarts.init(el);
       fullChartInst.setOption(opt as echarts.EChartsCoreOption, true);
     } else {
+      if (chartInst && (chartInst.isDisposed() || chartInst.getDom() !== el)) {
+        disposeMainChart();
+      }
       if (!chartInst) {
         chartInst = echarts.init(el);
       }
+      observeChartElement(el);
       chartInst.setOption(opt as echarts.EChartsCoreOption, true);
       chartInst.resize();
     }
@@ -142,55 +145,37 @@ async function openFullscreen() {
   fullscreenOpen.value = true;
   await nextTick();
   setTimeout(() => {
-    renderChart(fullChartRef.value, true);
+    void renderChart(fullChartRef.value, true);
   }, 60);
 }
 
-async function copySource() {
-  try {
-    await navigator.clipboard.writeText(props.code);
-    copied.value = true;
-    setTimeout(() => {
-      copied.value = false;
-    }, 1500);
-  } catch {
-    // ignore
-  }
-}
-
 watch(
-  () => [props.code, showRaw.value],
+  () => props.code,
   async () => {
-    if (showRaw.value) return;
     await nextTick();
-    renderChart(chartRef.value, false);
+    await renderChart(chartRef.value, false);
   },
 );
 
 watch(fullscreenOpen, (open) => {
   if (!open) {
-    fullChartInst?.dispose();
+    if (fullChartInst && !fullChartInst.isDisposed()) {
+      fullChartInst.dispose();
+    }
     fullChartInst = null;
   }
 });
 
 onMounted(async () => {
   await nextTick();
-  renderChart(chartRef.value, false);
-  if (chartRef.value && typeof ResizeObserver !== 'undefined') {
-    resizeObserver = new ResizeObserver(() => {
-      chartInst?.resize();
-    });
-    resizeObserver.observe(chartRef.value);
-  }
+  await renderChart(chartRef.value, false);
 });
 
 onBeforeUnmount(() => {
-  resizeObserver?.disconnect();
-  resizeObserver = null;
-  chartInst?.dispose();
-  chartInst = null;
-  fullChartInst?.dispose();
+  disposeMainChart();
+  if (fullChartInst && !fullChartInst.isDisposed()) {
+    fullChartInst.dispose();
+  }
   fullChartInst = null;
 });
 </script>

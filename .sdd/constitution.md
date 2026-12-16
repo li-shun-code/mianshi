@@ -11,6 +11,9 @@
 - **TypeScript Strictness**: No type errors (`vue-tsc --noEmit` must pass cleanly).
 - **Rust Hygiene**: No `unwrap()` on untrusted network/user/file inputs in production paths; support cancellation (`STREAM_CANCELLED_ERR`) across all long-running async loops.
 - **Cross-Platform**: Any spawned CLI/git subprocess must hide console windows on Windows (`CREATE_NO_WINDOW = 0x08000000`).
+- **Session & Stream Namespace Isolation**: All streaming events, cancellation keys, frozen memory snapshots, and prompt caches MUST be scoped to `{namespace}:{sessionId}` (never a global shared key like bare `'project-chat'` or un-namespaced `sessionId`), and async completion/cancellation callbacks MUST persist replies back to their originating `(namespace, sessionId)` rather than blindly mutating the currently viewed session.
+- **Imperative DOM Instance Remount Guard**: Vue components wrapping imperative DOM/Canvas/SVG renderers (such as ECharts, Markmap, Mermaid, or XTerm) with `v-if` / `v-else` placeholder branches MUST verify `inst.isDisposed() || inst.getDom() !== el` before reusing a cached instance, dispose stale instances when unmounting or changing DOM nodes, and re-bind `ResizeObserver` to the newly mounted element.
+- **Rust Module Split Visibility & Test Ownership Gate**: Any Rust single-file-to-submodule split MUST elevate all cross-submodule shared helpers/structs (and externally constructed struct fields) to `pub(crate)`, keep each `#[cfg(test)]` block in the module defining its target functions, and pass `tests/sdd-rust-compile-integrity.test.mjs` plus `cargo check --tests` before marking `DONE`.
 
 ## 3. Security & Data Red Lines
 - API keys MUST remain AES-256-GCM encrypted at rest and never logged or sent to unauthorized endpoints.

@@ -1,4 +1,7 @@
 <script setup lang="ts">
+import SshHostFormDialog from './ssh/SshHostFormDialog.vue';
+import SshTerminalPane from './ssh/SshTerminalPane.vue';
+import SshFileBrowserPane from './ssh/SshFileBrowserPane.vue';
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
 import {
@@ -1183,7 +1186,7 @@ onBeforeUnmount(() => {
       </div>
 
       <!-- Tab 2: SSH 交互终端 -->
-      <div v-else-if="activeTab === 'exec'" class="space-y-3">
+      <SshTerminalPane v-else-if="activeTab === 'exec'" container-class="space-y-3">
         <!-- 顶部连接控制栏 -->
         <div class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2">
           <div class="flex items-center gap-2 flex-1 min-w-[240px]">
@@ -1354,7 +1357,7 @@ onBeforeUnmount(() => {
             </el-button>
           </div>
         </div>
-      </div>
+      </SshTerminalPane>
 
       <!-- Tab 3: 一键部署项目 -->
       <div v-else-if="activeTab === 'deploy'" class="space-y-3.5 max-h-[62vh] overflow-y-auto pr-1">
@@ -1446,7 +1449,7 @@ onBeforeUnmount(() => {
       </div>
 
       <!-- Tab 4: 远程文件浏览与单文件上传 -->
-      <div v-else class="space-y-3">
+      <SshFileBrowserPane v-else container-class="space-y-3">
         <div class="flex flex-wrap items-center gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2">
           <el-select v-model="selectedFilesHostId" placeholder="选择 SSH 主机" size="small" class="w-56">
             <el-option
@@ -1527,92 +1530,16 @@ onBeforeUnmount(() => {
             </div>
           </div>
         </div>
-      </div>
+      </SshFileBrowserPane>
     </div>
 
     <!-- 新增/编辑主机子弹窗 -->
-    <el-dialog
-      v-model="hostEditorVisible"
-      :title="hostForm.id ? '编辑 SSH 主机' : '手动添加 SSH 主机'"
-      width="540px"
-      append-to-body
-      destroy-on-close
-    >
-      <div class="space-y-3">
-        <!-- 快速粘贴解析栏 -->
-        <div class="rounded-xl bg-slate-50 border border-slate-200/80 p-2.5 space-y-1.5">
-          <label class="block text-[11.5px] font-medium text-slate-600">
-            快捷粘贴连接串自动填充（可选）
-          </label>
-          <div class="flex gap-2">
-            <el-input
-              v-model="quickParseInput"
-              size="small"
-              placeholder="例如：ssh -p 2222 ubuntu@10.0.1.88 -i ~/.ssh/id_ed25519"
-              @keyup.enter="applyQuickParse"
-            />
-            <el-button size="small" plain @click="applyQuickParse">解析填入</el-button>
-          </div>
-        </div>
-
-        <div class="grid grid-cols-2 gap-3">
-          <div>
-            <label class="block text-xs font-medium text-slate-600 mb-1">主机别名</label>
-            <el-input v-model="hostForm.name" placeholder="例如：prod-hk-01" />
-          </div>
-          <div>
-            <label class="block text-xs font-medium text-slate-600 mb-1">标签（逗号分隔）</label>
-            <el-input v-model="hostForm.tagsText" placeholder="prod, hk, docker" />
-          </div>
-        </div>
-        <div class="grid grid-cols-3 gap-3">
-          <div class="col-span-2">
-            <label class="block text-xs font-medium text-slate-600 mb-1">主机地址 (IP / 域名 / Host)</label>
-            <el-input v-model="hostForm.host" placeholder="10.0.1.88 或 my-server.com" />
-          </div>
-          <div>
-            <label class="block text-xs font-medium text-slate-600 mb-1">端口</label>
-            <el-input-number v-model="hostForm.port" :min="1" :max="65535" class="w-full" />
-          </div>
-        </div>
-        <div class="grid grid-cols-2 gap-3">
-          <div>
-            <label class="block text-xs font-medium text-slate-600 mb-1">用户名</label>
-            <el-input v-model="hostForm.username" placeholder="root / ubuntu / deploy" />
-          </div>
-          <div>
-            <label class="block text-xs font-medium text-slate-600 mb-1">认证方式</label>
-            <el-select v-model="hostForm.authType" class="w-full">
-              <el-option label="SSH 私钥文件" value="key" />
-              <el-option label="ssh-agent 免密" value="agent" />
-              <el-option label="~/.ssh/config 托管" value="config" />
-            </el-select>
-          </div>
-        </div>
-        <div v-if="hostForm.authType === 'key'">
-          <label class="block text-xs font-medium text-slate-600 mb-1">私钥路径（仅存路径，不上传私钥内容）</label>
-          <el-input v-model="hostForm.identityFile" placeholder="~/.ssh/id_ed25519" />
-        </div>
-        <div>
-          <label class="block text-xs font-medium text-slate-600 mb-1">默认远程部署目录</label>
-          <el-input v-model="hostForm.defaultRemoteDir" placeholder="/opt/apps/my-project" />
-        </div>
-        <div>
-          <label class="block text-xs font-medium text-slate-600 mb-1">默认部署后命令（可选）</label>
-          <el-input v-model="hostForm.postDeployCmd" placeholder="例如：docker compose up -d --build" />
-        </div>
-        <div>
-          <label class="block text-xs font-medium text-slate-600 mb-1">默认同步排除项</label>
-          <el-input v-model="hostForm.excludeText" placeholder="node_modules, .git, target" />
-        </div>
-      </div>
-      <template #footer>
-        <div class="flex justify-end gap-2">
-          <el-button @click="hostEditorVisible = false">取消</el-button>
-          <el-button plain @click="saveHost(false)">仅保存主机</el-button>
-          <el-button type="primary" :icon="Connection" @click="saveHost(true)">保存并连接终端</el-button>
-        </div>
-      </template>
-    </el-dialog>
+    <SshHostFormDialog
+      v-model:visible="hostEditorVisible"
+      :host-form="hostForm"
+      v-model:quick-parse-input="quickParseInput"
+      @apply-quick-parse="applyQuickParse"
+      @save="saveHost"
+    />
   </el-dialog>
 </template>
