@@ -19,7 +19,6 @@ import {
   type WebServerStatus,
 } from '../api/tauri';
 import {
-  STEALTH_WORD_PAIRS,
   useStealthStore,
   type UpdateProxyMode,
 } from '../utils/stealthStore';
@@ -63,8 +62,8 @@ watch(
 );
 
 const {
-  stealthMode,
-  setStealthMode,
+  appMode,
+  setAppMode,
   updateProxyMode,
   updateCustomProxy,
   setUpdateProxyConfig,
@@ -189,10 +188,13 @@ watch(
   },
 );
 
-function handleStealthChange(val: boolean | string | number) {
-  const enabled = Boolean(val);
-  setStealthMode(enabled);
-  ElMessage.success(enabled ? '已开启隐身模式，界面敏感词已自动伪装' : '已关闭隐身模式，恢复标准文案');
+function handleAppModeChange(mode: 'study' | 'interview') {
+  setAppMode(mode);
+  ElMessage.success(
+    mode === 'study'
+      ? '已切换为「学习模式」，已自动隐藏面试与简历相关菜单'
+      : '已切换为「面试模式」，已恢复完整备战功能',
+  );
 }
 
 function saveProxySettings() {
@@ -207,7 +209,7 @@ function saveProxySettings() {
 
 const navTabs: Array<{ key: SettingsTabKey; label: string; desc: string }> = [
   { key: 'model', label: '大模型设置', desc: 'API / 本地 CLI 引擎' },
-  { key: 'stealth', label: '隐身模式', desc: '职场文案伪装与快捷键' },
+  { key: 'stealth', label: '使用模式', desc: '学习模式 / 面试模式切换' },
   { key: 'web', label: 'Web 访问', desc: '浏览器打开，效果一致' },
   { key: 'update', label: '版本与更新', desc: '在线更新与 TUN 网络兼容' },
 ];
@@ -271,22 +273,23 @@ const navTabs: Array<{ key: SettingsTabKey; label: string; desc: string }> = [
           <AiSettingsView embedded @updated="emit('ai-updated')" />
         </div>
 
-        <!-- Tab 2: 隐身模式 -->
+        <!-- Tab 2: 使用模式（学习模式 / 面试模式） -->
         <div v-else-if="activeTab === 'stealth'" class="space-y-4">
-          <div class="rounded-2xl border border-slate-200/80 bg-slate-50/60 p-5 flex items-center justify-between gap-4">
-            <div class="space-y-1">
-              <div class="flex items-center gap-2">
-                <el-icon :size="18" class="text-blue-600">
-                  <Hide v-if="stealthMode" />
-                  <View v-else />
-                </el-icon>
-                <span class="text-sm font-bold text-slate-900">开启职场隐身模式</span>
-                <el-tag v-if="stealthMode" size="small" type="success" effect="light" round>已开启</el-tag>
+          <div class="rounded-2xl border border-slate-200/80 bg-slate-50/60 p-5 space-y-4">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <div class="flex items-center gap-2">
+                  <el-icon :size="18" class="text-blue-600">
+                    <Hide v-if="appMode === 'study'" />
+                    <View v-else />
+                  </el-icon>
+                  <span class="text-sm font-bold text-slate-900">选择使用模式</span>
+                </div>
+                <p class="text-xs text-slate-500 mt-1">
+                  根据当前使用场景自由切换「学习模式」或「面试模式」，界面菜单与功能入口将实时同步调整。
+                </p>
               </div>
-              <p class="text-xs text-slate-500 leading-relaxed">
-                开启后，侧边栏导航、页面标题与操作按钮中的「面试 / 简历 / 求职 / 刷题」等敏感字眼会自动替换为日常研发中性词，保留全部功能正常使用。
-              </p>
-              <div class="text-[11px] text-blue-700 bg-blue-50/80 border border-blue-100 rounded-lg px-2.5 py-1 inline-flex items-center gap-1.5 mt-1">
+              <div class="text-[11px] text-blue-700 bg-blue-50/80 border border-blue-100 rounded-lg px-2.5 py-1 inline-flex items-center gap-1.5">
                 <span>快捷秒切：</span>
                 <kbd class="px-1.5 py-0.5 rounded bg-white border border-blue-200 font-mono text-[10px] text-slate-700">Ctrl</kbd>
                 <span>+</span>
@@ -295,28 +298,45 @@ const navTabs: Array<{ key: SettingsTabKey; label: string; desc: string }> = [
                 <kbd class="px-1.5 py-0.5 rounded bg-white border border-blue-200 font-mono text-[10px] text-slate-700">H</kbd>
               </div>
             </div>
-            <el-switch
-              :model-value="stealthMode"
-              size="large"
-              @change="handleStealthChange"
-            />
-          </div>
 
-          <div class="rounded-2xl border border-slate-200/80 bg-white p-4 space-y-3">
-            <div class="flex items-center justify-between">
-              <h3 class="text-xs font-bold text-slate-800">文案伪装映射预览</h3>
-              <span class="text-[11px] text-slate-400">开启隐身模式后即时生效</span>
-            </div>
-            <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
-              <div
-                v-for="pair in STEALTH_WORD_PAIRS.slice(0, 12)"
-                :key="pair.normal"
-                class="flex items-center justify-between rounded-xl bg-slate-50/80 border border-slate-100 px-3 py-2 text-xs"
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <button
+                type="button"
+                class="text-left rounded-2xl p-4 border-2 transition cursor-pointer space-y-2"
+                :class="
+                  appMode === 'study'
+                    ? 'bg-white border-blue-600 shadow-sm'
+                    : 'bg-white/70 border-slate-200 hover:border-blue-300'
+                "
+                @click="handleAppModeChange('study')"
               >
-                <span class="text-slate-500">{{ pair.normal }}</span>
-                <span class="text-slate-300">→</span>
-                <span class="font-semibold text-blue-700">{{ pair.stealth }}</span>
-              </div>
+                <div class="flex items-center justify-between gap-2">
+                  <span class="text-sm font-bold text-slate-900">学习模式</span>
+                  <el-tag v-if="appMode === 'study'" size="small" type="primary" effect="dark" round>当前</el-tag>
+                </div>
+                <p class="text-xs text-slate-600 leading-5">
+                  聚焦项目源码梳理、多文档与流程图沉淀、本地资料库查阅。自动隐藏简历中心、模拟面试、题库刷题与求职管理菜单，项目管理中也不展示简历与面试关联内容。
+                </p>
+              </button>
+
+              <button
+                type="button"
+                class="text-left rounded-2xl p-4 border-2 transition cursor-pointer space-y-2"
+                :class="
+                  appMode === 'interview'
+                    ? 'bg-white border-blue-600 shadow-sm'
+                    : 'bg-white/70 border-slate-200 hover:border-blue-300'
+                "
+                @click="handleAppModeChange('interview')"
+              >
+                <div class="flex items-center justify-between gap-2">
+                  <span class="text-sm font-bold text-slate-900">面试模式</span>
+                  <el-tag v-if="appMode === 'interview'" size="small" type="primary" effect="dark" round>当前</el-tag>
+                </div>
+                <p class="text-xs text-slate-600 leading-5">
+                  开启全功能求职备战闭环：包含简历中心、AI 模拟面试、题库与刷题、求职日程追踪，以及项目与简历一键同步功能。
+                </p>
+              </button>
             </div>
           </div>
         </div>

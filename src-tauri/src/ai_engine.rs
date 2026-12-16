@@ -75,20 +75,30 @@ fn candidate_bin_dirs() -> Vec<PathBuf> {
 
     #[cfg(target_os = "windows")]
     {
+        if let Ok(sys_root) = std::env::var("SystemRoot") {
+            dirs_list.push(PathBuf::from(&sys_root).join("System32").join("OpenSSH"));
+            dirs_list.push(PathBuf::from(&sys_root).join("System32"));
+        }
         if let Ok(appdata) = std::env::var("APPDATA") {
             dirs_list.push(PathBuf::from(&appdata).join("npm"));
         }
         if let Ok(program_files) = std::env::var("ProgramFiles") {
             dirs_list.push(PathBuf::from(&program_files).join("nodejs"));
+            dirs_list.push(PathBuf::from(&program_files).join("OpenSSH"));
+            dirs_list.push(PathBuf::from(&program_files).join("Git").join("cmd"));
+            dirs_list.push(PathBuf::from(&program_files).join("Git").join("usr").join("bin"));
         }
         if let Ok(local_appdata) = std::env::var("LOCALAPPDATA") {
             dirs_list.push(PathBuf::from(&local_appdata).join("Programs"));
             dirs_list.push(PathBuf::from(&local_appdata).join("pnpm"));
+            dirs_list.push(PathBuf::from(&local_appdata).join("Volta").join("bin"));
             dirs_list.push(PathBuf::from(&local_appdata).join("Microsoft").join("WinGet").join("Links"));
         }
         if let Some(home) = dirs::home_dir() {
             dirs_list.push(home.join(".local").join("bin"));
             dirs_list.push(home.join(".cargo").join("bin"));
+            dirs_list.push(home.join(".volta").join("bin"));
+            dirs_list.push(home.join("scoop").join("shims"));
         }
     }
 
@@ -803,24 +813,77 @@ impl RawUtf8StreamState {
     }
 }
 
-fn process_openai_sse_line<F>(line: &str, full: &mut String, on_delta: &mut F)
-where
-    F: FnMut(&str),
-{
-    let trimmed = line.trim();
-    if trimmed.is_empty() || !trimmed.starts_with("data:") {
-        return;
-    }
-    let data = trimmed[5..].trim();
-    if data == "[DONE]" {
-        return;
-    }
-    if let Ok(json) = serde_json::from_str::<serde_json::Value>(data) {
+const MAX_CONTINUE_ROUNDS: usize = 3;
+
+#[derive(Debug, Clone, Default)]
+struct OpenAiToolCall {
+    id: String,
+    name: String,
+    arguments: String,
+}
+
+#[derive(Debug, Default)]
+struct OpenAiSseAccumulator {
+    content: String,
+    finish_reason: Option<String>,
+    tool_calls: std::collections::BTreeMap<usize, OpenAiToolCall>,
+}
+
+impl OpenAiSseAccumulator {
+    fn feed_line<F>(&mut self, line: &str, on_delta: &mut F)
+    where
+        F: FnMut(&str),
+    {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || !trimmed.starts_with("data:") {
+            return;
+        }
+        let data = trimmed[5..].trim();
+        if data == "[DONE]" {
+            return;
+        }
+        let Ok(json) = serde_json::from_str::<serde_json::Value>(data) else {
+            return;
+        };
+
+        if let Some(reason) = json
+            .pointer("/choices/0/finish_reason")
+            .and_then(|v| v.as_str())
+        {
+            if !reason.is_empty() {
+                self.finish_reason = Some(reason.to_string());
+            }
+        }
+
+        if let Some(tc_arr) = json
+            .pointer("/choices/0/delta/tool_calls")
+            .and_then(|v| v.as_array())
+        {
+            for tc in tc_arr {
+                let idx = tc.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                let entry = self.tool_calls.entry(idx).or_default();
+                if let Some(id) = tc.get("id").and_then(|v| v.as_str()) {
+                    if !id.is_empty() {
+                        entry.id = id.to_string();
+                    }
+                }
+                if let Some(name) = tc.pointer("/function/name").and_then(|v| v.as_str()) {
+                    if !name.is_empty() {
+                        entry.name.push_str(name);
+                    }
+                }
+                if let Some(args) = tc.pointer("/function/arguments").and_then(|v| v.as_str()) {
+                    entry.arguments.push_str(args);
+                }
+            }
+        }
+
+        // 仅当本轮未触发 tool_calls 时向外流式输出正文，避免工具调用前过渡语污染最终输出
         let piece = json
             .pointer("/choices/0/delta/content")
             .and_then(|v| v.as_str())
             .or_else(|| {
-                if full.is_empty() {
+                if self.content.is_empty() {
                     json.pointer("/choices/0/message/content")
                         .and_then(|v| v.as_str())
                 } else {
@@ -829,11 +892,39 @@ where
             });
         if let Some(piece) = piece {
             if !piece.is_empty() {
-                full.push_str(piece);
-                on_delta(piece);
+                self.content.push_str(piece);
+                if self.tool_calls.is_empty() {
+                    on_delta(piece);
+                }
             }
         }
     }
+
+    fn into_tool_calls(self) -> Vec<OpenAiToolCall> {
+        self.tool_calls
+            .into_values()
+            .enumerate()
+            .map(|(i, mut tc)| {
+                if tc.id.is_empty() {
+                    tc.id = format!("call_{}", i + 1);
+                }
+                tc
+            })
+            .collect()
+    }
+}
+
+fn build_length_continuation_messages(base: &[ChatMessage], partial: &str) -> Vec<ChatMessage> {
+    let mut next = base.to_vec();
+    next.push(ChatMessage {
+        role: "assistant".to_string(),
+        content: partial.to_string(),
+    });
+    next.push(ChatMessage {
+        role: "user".to_string(),
+        content: "你的上一条输出因长度限制被截断。请紧接上面的最后一个字继续输出剩余内容，不要重复已经输出过的内容。".to_string(),
+    });
+    next
 }
 
 pub const STREAM_CANCELLED_ERR: &str = "__STREAM_CANCELLED__";
@@ -946,6 +1037,77 @@ async fn wait_cancelled(cancel_rx: &mut Option<tokio::sync::watch::Receiver<bool
     std::future::pending::<()>().await
 }
 
+async fn stream_openai_api_once<F>(
+    client: &reqwest::Client,
+    base: &str,
+    api_key: &str,
+    model_name: &str,
+    messages: &[ChatMessage],
+    temperature: f32,
+    cancel_rx: &mut Option<tokio::sync::watch::Receiver<bool>>,
+    on_delta: &mut F,
+) -> Result<(String, Option<String>), String>
+where
+    F: FnMut(&str),
+{
+    let payload = serde_json::json!({
+        "model": model_name,
+        "messages": messages,
+        "temperature": temperature,
+        "stream": true
+    });
+
+    let mut req = client
+        .post(format!("{base}/chat/completions"))
+        .header("Content-Type", "application/json")
+        .header("Accept", "text/event-stream, application/json")
+        .json(&payload);
+
+    if !api_key.is_empty() {
+        req = req.header("Authorization", format!("Bearer {api_key}"));
+    }
+
+    let resp = tokio::select! {
+        _ = wait_cancelled(cancel_rx) => return Err(STREAM_CANCELLED_ERR.to_string()),
+        res = req.send() => res.map_err(|e| format!("请求大模型接口失败: {e}"))?,
+    };
+
+    let status = resp.status();
+    if !status.is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        let snippet: String = body.chars().take(280).collect();
+        return Err(format!("大模型返回 HTTP {status}: {snippet}"));
+    }
+
+    let mut acc = OpenAiSseAccumulator::default();
+    let mut byte_stream = resp.bytes_stream();
+    let mut line_buf = String::new();
+
+    loop {
+        let next_chunk = tokio::select! {
+            _ = wait_cancelled(cancel_rx) => return Err(STREAM_CANCELLED_ERR.to_string()),
+            chunk = byte_stream.next() => chunk,
+        };
+        let Some(chunk_res) = next_chunk else {
+            break;
+        };
+        let chunk = chunk_res.map_err(|e| format!("读取流式响应失败: {e}"))?;
+        let text = String::from_utf8_lossy(&chunk);
+        line_buf.push_str(&text);
+
+        while let Some(pos) = line_buf.find('\n') {
+            let line = line_buf[..pos].to_string();
+            line_buf.drain(..=pos);
+            acc.feed_line(&line, on_delta);
+        }
+    }
+    if !line_buf.trim().is_empty() {
+        acc.feed_line(&line_buf, on_delta);
+    }
+
+    Ok((acc.content, acc.finish_reason))
+}
+
 async fn stream_openai_api<F>(
     provider: &RuntimeProvider,
     messages: &[ChatMessage],
@@ -960,68 +1122,43 @@ where
     if base.is_empty() {
         return Err("尚未配置 API Base URL，请先在「AI 引擎配置」中完善。".to_string());
     }
-    if provider.model_name.trim().is_empty() {
+    let model_name = provider.model_name.trim();
+    if model_name.is_empty() {
         return Err("尚未配置模型名称。".to_string());
     }
+    let api_key = provider.api_key.trim();
 
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(provider.timeout_seconds.max(15)))
         .build()
         .map_err(|e| format!("创建 HTTP 客户端失败: {e}"))?;
 
-    let payload = serde_json::json!({
-        "model": provider.model_name.trim(),
-        "messages": messages,
-        "temperature": temperature,
-        "stream": true
-    });
-
-    let mut req = client
-        .post(format!("{base}/chat/completions"))
-        .header("Content-Type", "application/json")
-        .header("Accept", "text/event-stream, application/json")
-        .json(&payload);
-
-    if !provider.api_key.trim().is_empty() {
-        req = req.header("Authorization", format!("Bearer {}", provider.api_key.trim()));
-    }
-
-    let resp = tokio::select! {
-        _ = wait_cancelled(&mut cancel_rx) => return Err(STREAM_CANCELLED_ERR.to_string()),
-        res = req.send() => res.map_err(|e| format!("请求大模型接口失败: {e}"))?,
-    };
-
-    let status = resp.status();
-    if !status.is_success() {
-        let body = resp.text().await.unwrap_or_default();
-        let snippet: String = body.chars().take(280).collect();
-        return Err(format!("大模型返回 HTTP {status}: {snippet}"));
-    }
-
     let mut full = String::new();
-    let mut byte_stream = resp.bytes_stream();
-    let mut line_buf = String::new();
+    let mut current_msgs = messages.to_vec();
 
-    loop {
-        let next_chunk = tokio::select! {
-            _ = wait_cancelled(&mut cancel_rx) => return Err(STREAM_CANCELLED_ERR.to_string()),
-            chunk = byte_stream.next() => chunk,
-        };
-        let Some(chunk_res) = next_chunk else {
-            break;
-        };
-        let chunk = chunk_res.map_err(|e| format!("读取流式响应失败: {e}"))?;
-        let text = String::from_utf8_lossy(&chunk);
-        line_buf.push_str(&text);
+    for cont_idx in 0..=MAX_CONTINUE_ROUNDS {
+        let (piece, finish_reason) = stream_openai_api_once(
+            &client,
+            base,
+            api_key,
+            model_name,
+            &current_msgs,
+            temperature,
+            &mut cancel_rx,
+            on_delta,
+        )
+        .await?;
 
-        while let Some(pos) = line_buf.find('\n') {
-            let line = line_buf[..pos].to_string();
-            line_buf.drain(..=pos);
-            process_openai_sse_line(&line, &mut full, on_delta);
+        full.push_str(&piece);
+
+        if finish_reason.as_deref() == Some("length")
+            && cont_idx < MAX_CONTINUE_ROUNDS
+            && !piece.trim().is_empty()
+        {
+            current_msgs = build_length_continuation_messages(&current_msgs, &piece);
+            continue;
         }
-    }
-    if !line_buf.trim().is_empty() {
-        process_openai_sse_line(&line_buf, &mut full, on_delta);
+        break;
     }
 
     Ok(full)
@@ -1322,9 +1459,9 @@ fn tool_git_log(roots: &[PathBuf], limit: usize) -> String {
     }
 }
 
-fn openai_workspace_tools_schema() -> serde_json::Value {
-    serde_json::json!([
-        {
+fn openai_workspace_tools_schema(include_subagent: bool) -> serde_json::Value {
+    let mut tools = vec![
+        serde_json::json!({
             "type": "function",
             "function": {
                 "name": "list_dir",
@@ -1337,8 +1474,8 @@ fn openai_workspace_tools_schema() -> serde_json::Value {
                     }
                 }
             }
-        },
-        {
+        }),
+        serde_json::json!({
             "type": "function",
             "function": {
                 "name": "find_files",
@@ -1351,8 +1488,8 @@ fn openai_workspace_tools_schema() -> serde_json::Value {
                     }
                 }
             }
-        },
-        {
+        }),
+        serde_json::json!({
             "type": "function",
             "function": {
                 "name": "read_file",
@@ -1367,8 +1504,8 @@ fn openai_workspace_tools_schema() -> serde_json::Value {
                     "required": ["path"]
                 }
             }
-        },
-        {
+        }),
+        serde_json::json!({
             "type": "function",
             "function": {
                 "name": "search_code",
@@ -1382,8 +1519,8 @@ fn openai_workspace_tools_schema() -> serde_json::Value {
                     "required": ["query"]
                 }
             }
-        },
-        {
+        }),
+        serde_json::json!({
             "type": "function",
             "function": {
                 "name": "git_log",
@@ -1395,8 +1532,313 @@ fn openai_workspace_tools_schema() -> serde_json::Value {
                     }
                 }
             }
+        }),
+    ];
+
+    if include_subagent {
+        tools.push(serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "delegate_subagent",
+                "description": "Delegate an independent, read-only exploration or analysis subtask to an isolated sub-agent with its own context window (max depth 1). Use autonomously for multi-module or deep code exploration to keep main context clean.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "task": { "type": "string", "description": "Clear, self-contained exploration or analysis task" },
+                        "scope": { "type": "string", "description": "Optional target directory or module scope" },
+                        "expected_output": { "type": "string", "description": "Optional expected summary structure" }
+                    },
+                    "required": ["task"]
+                }
+            }
+        }));
+    }
+
+    serde_json::Value::Array(tools)
+}
+
+const MAX_AGENT_ROUNDS: usize = 32;
+const MAX_SUBAGENT_ROUNDS: usize = 12;
+const TOOL_HISTORY_CHAR_BUDGET: usize = 48_000;
+
+fn trim_tool_history_in_place(conv: &mut [serde_json::Value]) {
+    let tool_indices: Vec<usize> = conv
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, item)| {
+            if item.get("role").and_then(|v| v.as_str()) == Some("tool") {
+                Some(idx)
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    if tool_indices.len() <= 6 {
+        return;
+    }
+
+    let mut total_chars: usize = tool_indices
+        .iter()
+        .map(|&idx| {
+            conv[idx]
+                .get("content")
+                .and_then(|v| v.as_str())
+                .map(|s| s.chars().count())
+                .unwrap_or(0)
+        })
+        .sum();
+
+    if total_chars <= TOOL_HISTORY_CHAR_BUDGET {
+        return;
+    }
+
+    let protected_start = tool_indices.len().saturating_sub(6);
+    for &idx in &tool_indices[..protected_start] {
+        if total_chars <= TOOL_HISTORY_CHAR_BUDGET {
+            break;
         }
-    ])
+        let Some(content) = conv[idx].get("content").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let char_len = content.chars().count();
+        if char_len <= 520 {
+            continue;
+        }
+        let head: String = content.chars().take(240).collect();
+        let tail: String = content
+            .chars()
+            .rev()
+            .take(160)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        let compacted = format!("{head}\n...[早期工具输出已裁剪，省略中间 {} 字]...\n{tail}", char_len - 400);
+        let new_len = compacted.chars().count();
+        total_chars = total_chars.saturating_sub(char_len).saturating_add(new_len);
+        if let Some(obj) = conv[idx].as_object_mut() {
+            obj.insert("content".to_string(), serde_json::Value::String(compacted));
+        }
+    }
+}
+
+fn execute_readonly_workspace_tool(
+    roots: &[PathBuf],
+    fn_name: &str,
+    args_val: &serde_json::Value,
+    on_activity: &mut impl FnMut(&str),
+) -> String {
+    match fn_name {
+        "list_dir" => {
+            let p = args_val.get("path").and_then(|v| v.as_str()).unwrap_or(".");
+            let d = args_val.get("max_depth").and_then(|v| v.as_u64()).unwrap_or(2) as usize;
+            on_activity(&format!("list_dir: {p}"));
+            tool_list_dir(roots, p, d)
+        }
+        "find_files" => {
+            let pat = args_val.get("pattern").and_then(|v| v.as_str()).unwrap_or("");
+            let dir = args_val.get("dir").and_then(|v| v.as_str()).unwrap_or(".");
+            on_activity(&format!("find_files: {pat}"));
+            tool_find_files(roots, pat, dir)
+        }
+        "read_file" => {
+            let p = args_val.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            let s = args_val.get("start_line").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
+            let e = args_val.get("end_line").and_then(|v| v.as_u64()).unwrap_or(220) as usize;
+            on_activity(&format!("read_file: {p} ({s}-{e})"));
+            tool_read_file(roots, p, s, e)
+        }
+        "search_code" => {
+            let q = args_val.get("query").and_then(|v| v.as_str()).unwrap_or("");
+            let dir = args_val.get("dir").and_then(|v| v.as_str()).unwrap_or(".");
+            on_activity(&format!("search_code: {q}"));
+            tool_search_code(roots, q, dir)
+        }
+        "git_log" => {
+            let lim = args_val.get("limit").and_then(|v| v.as_u64()).unwrap_or(20) as usize;
+            on_activity("git_log");
+            tool_git_log(roots, lim)
+        }
+        other => format!("未知工具: {other}"),
+    }
+}
+
+async fn stream_openai_tool_round<F>(
+    client: &reqwest::Client,
+    base: &str,
+    api_key: &str,
+    model_name: &str,
+    conv: &[serde_json::Value],
+    temperature: f32,
+    tools_schema: &serde_json::Value,
+    cancel_rx: &mut Option<tokio::sync::watch::Receiver<bool>>,
+    on_delta: &mut F,
+) -> Result<Result<OpenAiSseAccumulator, (u16, String)>, String>
+where
+    F: FnMut(&str),
+{
+    let payload = serde_json::json!({
+        "model": model_name,
+        "messages": conv,
+        "temperature": temperature,
+        "tools": tools_schema,
+        "tool_choice": "auto",
+        "stream": true
+    });
+
+    let mut req = client
+        .post(format!("{base}/chat/completions"))
+        .header("Content-Type", "application/json")
+        .header("Accept", "text/event-stream, application/json")
+        .json(&payload);
+    if !api_key.is_empty() {
+        req = req.header("Authorization", format!("Bearer {api_key}"));
+    }
+
+    let resp = tokio::select! {
+        _ = wait_cancelled(cancel_rx) => return Err(STREAM_CANCELLED_ERR.to_string()),
+        res = req.send() => res.map_err(|e| format!("请求大模型接口失败: {e}"))?,
+    };
+
+    let status = resp.status();
+    if !status.is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        return Ok(Err((status.as_u16(), body)));
+    }
+
+    let mut acc = OpenAiSseAccumulator::default();
+    let mut byte_stream = resp.bytes_stream();
+    let mut line_buf = String::new();
+
+    loop {
+        let next_chunk = tokio::select! {
+            _ = wait_cancelled(cancel_rx) => return Err(STREAM_CANCELLED_ERR.to_string()),
+            chunk = byte_stream.next() => chunk,
+        };
+        let Some(chunk_res) = next_chunk else {
+            break;
+        };
+        let chunk = chunk_res.map_err(|e| format!("读取流式响应失败: {e}"))?;
+        let text = String::from_utf8_lossy(&chunk);
+        line_buf.push_str(&text);
+
+        while let Some(pos) = line_buf.find('\n') {
+            let line = line_buf[..pos].to_string();
+            line_buf.drain(..=pos);
+            acc.feed_line(&line, on_delta);
+        }
+    }
+    if !line_buf.trim().is_empty() {
+        acc.feed_line(&line_buf, on_delta);
+    }
+
+    Ok(Ok(acc))
+}
+
+async fn run_openai_subagent_task(
+    client: reqwest::Client,
+    base: String,
+    api_key: String,
+    model_name: String,
+    temperature: f32,
+    roots: Vec<PathBuf>,
+    task: String,
+    scope: String,
+    expected_output: String,
+    mut cancel_rx: Option<tokio::sync::watch::Receiver<bool>>,
+) -> Result<String, String> {
+    let tools_schema = openai_workspace_tools_schema(false);
+    let mut user_prompt = format!("【委派子任务】\n{task}");
+    if !scope.trim().is_empty() {
+        user_prompt.push_str(&format!("\n\n【限定探索范围】\n{}", scope.trim()));
+    }
+    if !expected_output.trim().is_empty() {
+        user_prompt.push_str(&format!("\n\n【期望输出格式】\n{}", expected_output.trim()));
+    }
+
+    let mut conv = vec![
+        serde_json::json!({
+            "role": "system",
+            "content": "你是隔离上下文的只读代码探索子 Agent。请使用提供的只读工具高效定位并阅读目标代码/文档，然后直接返回精炼、准确、带文件路径与关键符号的事实性摘要（控制在 3500 字以内），不要编造未读取到的内容。"
+        }),
+        serde_json::json!({
+            "role": "user",
+            "content": user_prompt
+        }),
+    ];
+
+    let mut noop_delta = |_: &str| {};
+    let mut noop_act = |_: &str| {};
+
+    for _round in 0..MAX_SUBAGENT_ROUNDS {
+        let round_res = stream_openai_tool_round(
+            &client,
+            &base,
+            &api_key,
+            &model_name,
+            &conv,
+            temperature,
+            &tools_schema,
+            &mut cancel_rx,
+            &mut noop_delta,
+        )
+        .await?;
+
+        let acc = match round_res {
+            Ok(a) => a,
+            Err((code, body)) => {
+                let snippet: String = body.chars().take(200).collect();
+                return Err(format!("子 Agent 请求返回 HTTP {code}: {snippet}"));
+            }
+        };
+
+        let content = acc.content.clone();
+        let tool_calls = acc.into_tool_calls();
+
+        if tool_calls.is_empty() {
+            let trimmed = content.trim();
+            if trimmed.is_empty() {
+                return Ok("子 Agent 已完成探索，但未返回文本摘要。".to_string());
+            }
+            return Ok(trimmed.chars().take(4000).collect());
+        }
+
+        let assistant_tool_calls: Vec<serde_json::Value> = tool_calls
+            .iter()
+            .map(|tc| {
+                serde_json::json!({
+                    "id": tc.id,
+                    "type": "function",
+                    "function": {
+                        "name": tc.name,
+                        "arguments": if tc.arguments.trim().is_empty() { "{}" } else { tc.arguments.as_str() }
+                    }
+                })
+            })
+            .collect();
+
+        conv.push(serde_json::json!({
+            "role": "assistant",
+            "content": if content.is_empty() { serde_json::Value::Null } else { serde_json::Value::String(content) },
+            "tool_calls": assistant_tool_calls
+        }));
+
+        for tc in &tool_calls {
+            let args_val: serde_json::Value =
+                serde_json::from_str(&tc.arguments).unwrap_or_else(|_| serde_json::json!({}));
+            let output = execute_readonly_workspace_tool(&roots, &tc.name, &args_val, &mut noop_act);
+            conv.push(serde_json::json!({
+                "role": "tool",
+                "tool_call_id": tc.id,
+                "content": output
+            }));
+        }
+
+        trim_tool_history_in_place(&mut conv);
+    }
+
+    Ok("子 Agent 达到最大探索轮次，已停止深入，请主模型基于已获取信息继续。".to_string())
 }
 
 async fn run_openai_tool_agent<F, A>(
@@ -1415,9 +1857,11 @@ where
     if base.is_empty() {
         return Err("尚未配置 API Base URL，请先在「AI 引擎配置」中完善。".to_string());
     }
-    if provider.model_name.trim().is_empty() {
+    let model_name = provider.model_name.trim();
+    if model_name.is_empty() {
         return Err("尚未配置模型名称。".to_string());
     }
+    let api_key = provider.api_key.trim();
 
     let roots: Vec<PathBuf> = opts
         .workspace_dirs
@@ -1438,142 +1882,223 @@ where
         .iter()
         .map(|m| serde_json::json!({ "role": m.role, "content": m.content }))
         .collect();
-    let tools_schema = openai_workspace_tools_schema();
+    let tools_schema = openai_workspace_tools_schema(true);
 
-    for round in 0..14 {
-        let payload = serde_json::json!({
-            "model": provider.model_name.trim(),
-            "messages": conv,
-            "temperature": opts.temperature,
-            "tools": tools_schema,
-            "tool_choice": "auto",
-            "stream": false
-        });
+    for round in 0..MAX_AGENT_ROUNDS {
+        let round_res = stream_openai_tool_round(
+            &client,
+            base,
+            api_key,
+            model_name,
+            &conv,
+            opts.temperature,
+            &tools_schema,
+            &mut cancel_rx,
+            on_delta,
+        )
+        .await?;
 
-        let mut req = client
-            .post(format!("{base}/chat/completions"))
-            .header("Content-Type", "application/json")
-            .json(&payload);
-        if !provider.api_key.trim().is_empty() {
-            req = req.header("Authorization", format!("Bearer {}", provider.api_key.trim()));
-        }
-
-        let resp = tokio::select! {
-            _ = wait_cancelled(&mut cancel_rx) => return Err(STREAM_CANCELLED_ERR.to_string()),
-            res = req.send() => res.map_err(|e| format!("请求大模型接口失败: {e}"))?,
-        };
-
-        let status = resp.status();
-        if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            // 若模型/网关不支持 tools 参数，第一轮即平滑回退为附带顶层目录的普通流式请求
-            if round == 0 && (status.as_u16() == 400 || status.as_u16() == 422) {
-                on_activity("当前 API 不支持 Function Calling，切换为目录摘要流式分析...");
-                let mut fallback_msgs = messages.to_vec();
-                let tree = tool_list_dir(&roots, ".", 3);
-                fallback_msgs.push(ChatMessage {
-                    role: "user".to_string(),
-                    content: format!("【项目目录结构】\n{tree}"),
-                });
-                return stream_openai_api(
-                    provider,
-                    &fallback_msgs,
-                    opts.temperature,
-                    cancel_rx,
-                    on_delta,
-                )
-                .await;
+        let acc = match round_res {
+            Ok(a) => a,
+            Err((status_code, body)) => {
+                // 若模型/网关不支持 tools 参数，第一轮即平滑回退为附带顶层目录的普通流式请求
+                if round == 0 && (status_code == 400 || status_code == 422) {
+                    on_activity("当前 API 不支持 Function Calling，切换为目录摘要流式分析...");
+                    let mut fallback_msgs = messages.to_vec();
+                    let tree = tool_list_dir(&roots, ".", 3);
+                    fallback_msgs.push(ChatMessage {
+                        role: "user".to_string(),
+                        content: format!("【项目目录结构】\n{tree}"),
+                    });
+                    return stream_openai_api(
+                        provider,
+                        &fallback_msgs,
+                        opts.temperature,
+                        cancel_rx,
+                        on_delta,
+                    )
+                    .await;
+                }
+                let snippet: String = body.chars().take(280).collect();
+                return Err(format!("大模型返回 HTTP {status_code}: {snippet}"));
             }
-            let snippet: String = body.chars().take(280).collect();
-            return Err(format!("大模型返回 HTTP {status}: {snippet}"));
-        }
-
-        let json: serde_json::Value = resp
-            .json()
-            .await
-            .map_err(|e| format!("解析模型响应 JSON 失败: {e}"))?;
-        let Some(msg) = json.pointer("/choices/0/message").cloned() else {
-            return Err("大模型未返回有效消息结构".to_string());
         };
 
-        let tool_calls = msg
-            .get("tool_calls")
-            .and_then(|v| v.as_array())
-            .cloned()
-            .unwrap_or_default();
+        let finish_reason = acc.finish_reason.clone();
+        let content = acc.content.clone();
+        let tool_calls = acc.into_tool_calls();
 
         if tool_calls.is_empty() {
-            let content = msg
-                .get("content")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim()
-                .to_string();
-            if !content.is_empty() {
-                on_delta(&content);
+            let mut full = content;
+            if finish_reason.as_deref() == Some("length") && !full.trim().is_empty() {
+                let mut cont_msgs: Vec<ChatMessage> = conv
+                    .iter()
+                    .filter_map(|v| {
+                        let role = v.get("role")?.as_str()?;
+                        let text = v.get("content")?.as_str()?;
+                        if role == "tool" {
+                            Some(ChatMessage {
+                                role: "user".to_string(),
+                                content: format!("[工具结果]\n{text}"),
+                            })
+                        } else {
+                            Some(ChatMessage {
+                                role: role.to_string(),
+                                content: text.to_string(),
+                            })
+                        }
+                    })
+                    .collect();
+
+                let mut last_piece = full.clone();
+                for cont_idx in 0..MAX_CONTINUE_ROUNDS {
+                    on_activity(&format!(
+                        "continue: 检测到输出受长度限制截断，正在自动续写 ({}/{})...",
+                        cont_idx + 1,
+                        MAX_CONTINUE_ROUNDS
+                    ));
+                    cont_msgs = build_length_continuation_messages(&cont_msgs, &last_piece);
+                    let (piece, next_reason) = stream_openai_api_once(
+                        &client,
+                        base,
+                        api_key,
+                        model_name,
+                        &cont_msgs,
+                        opts.temperature,
+                        &mut cancel_rx,
+                        on_delta,
+                    )
+                    .await?;
+                    full.push_str(&piece);
+                    if next_reason.as_deref() != Some("length") || piece.trim().is_empty() {
+                        break;
+                    }
+                    last_piece = piece;
+                }
             }
-            return Ok(content);
+            return Ok(full.trim().to_string());
         }
 
-        conv.push(msg);
+        let assistant_tool_calls: Vec<serde_json::Value> = tool_calls
+            .iter()
+            .map(|tc| {
+                serde_json::json!({
+                    "id": tc.id,
+                    "type": "function",
+                    "function": {
+                        "name": tc.name,
+                        "arguments": if tc.arguments.trim().is_empty() { "{}" } else { tc.arguments.as_str() }
+                    }
+                })
+            })
+            .collect();
 
-        for tc in tool_calls {
-            let tc_id = tc.get("id").and_then(|v| v.as_str()).unwrap_or("call_1");
-            let fn_name = tc
-                .pointer("/function/name")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            let args_raw = tc
-                .pointer("/function/arguments")
-                .and_then(|v| v.as_str())
-                .unwrap_or("{}");
+        conv.push(serde_json::json!({
+            "role": "assistant",
+            "content": if content.is_empty() { serde_json::Value::Null } else { serde_json::Value::String(content) },
+            "tool_calls": assistant_tool_calls
+        }));
+
+        let mut subagent_tasks = Vec::new();
+        let mut tool_outputs: Vec<(String, String)> = vec![(String::new(), String::new()); tool_calls.len()];
+
+        for (idx, tc) in tool_calls.iter().enumerate() {
             let args_val: serde_json::Value =
-                serde_json::from_str(args_raw).unwrap_or_else(|_| serde_json::json!({}));
+                serde_json::from_str(&tc.arguments).unwrap_or_else(|_| serde_json::json!({}));
+            if tc.name == "delegate_subagent" {
+                let task = args_val
+                    .get("task")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let scope = args_val
+                    .get("scope")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let expected_output = args_val
+                    .get("expected_output")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let label: String = if scope.is_empty() {
+                    task.chars().take(48).collect()
+                } else {
+                    format!("{} ({scope})", task.chars().take(32).collect::<String>())
+                };
+                on_activity(&format!("subagent: {label}"));
+                subagent_tasks.push((idx, tc.id.clone(), label, task, scope, expected_output));
+            } else {
+                let output = execute_readonly_workspace_tool(&roots, &tc.name, &args_val, on_activity);
+                tool_outputs[idx] = (tc.id.clone(), output);
+            }
+        }
 
-            let output = match fn_name {
-                "list_dir" => {
-                    let p = args_val.get("path").and_then(|v| v.as_str()).unwrap_or(".");
-                    let d = args_val.get("max_depth").and_then(|v| v.as_u64()).unwrap_or(2) as usize;
-                    on_activity(&format!("list_dir: {p}"));
-                    tool_list_dir(&roots, p, d)
+        if !subagent_tasks.is_empty() {
+            let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(3));
+            let futs = subagent_tasks.into_iter().map(|(idx, tc_id, label, task, scope, expected)| {
+                let sem = std::sync::Arc::clone(&sem);
+                let client = client.clone();
+                let base = base.to_string();
+                let api_key = api_key.to_string();
+                let model_name = model_name.to_string();
+                let roots = roots.clone();
+                let cancel_rx = cancel_rx.clone();
+                let temperature = opts.temperature;
+                async move {
+                    let _permit = sem.acquire().await.map_err(|e| format!("并发信号量异常: {e}"))?;
+                    let res = run_openai_subagent_task(
+                        client,
+                        base,
+                        api_key,
+                        model_name,
+                        temperature,
+                        roots,
+                        task,
+                        scope,
+                        expected,
+                        cancel_rx,
+                    )
+                    .await;
+                    Ok::<_, String>((idx, tc_id, label, res))
                 }
-                "find_files" => {
-                    let pat = args_val.get("pattern").and_then(|v| v.as_str()).unwrap_or("");
-                    let dir = args_val.get("dir").and_then(|v| v.as_str()).unwrap_or(".");
-                    on_activity(&format!("find_files: {pat}"));
-                    tool_find_files(&roots, pat, dir)
-                }
-                "read_file" => {
-                    let p = args_val.get("path").and_then(|v| v.as_str()).unwrap_or("");
-                    let s = args_val.get("start_line").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
-                    let e = args_val.get("end_line").and_then(|v| v.as_u64()).unwrap_or(220) as usize;
-                    on_activity(&format!("read_file: {p} ({s}-{e})"));
-                    tool_read_file(&roots, p, s, e)
-                }
-                "search_code" => {
-                    let q = args_val.get("query").and_then(|v| v.as_str()).unwrap_or("");
-                    let dir = args_val.get("dir").and_then(|v| v.as_str()).unwrap_or(".");
-                    on_activity(&format!("search_code: {q}"));
-                    tool_search_code(&roots, q, dir)
-                }
-                "git_log" => {
-                    let lim = args_val.get("limit").and_then(|v| v.as_u64()).unwrap_or(20) as usize;
-                    on_activity("git_log");
-                    tool_git_log(&roots, lim)
-                }
-                other => format!("未知工具: {other}"),
-            };
+            });
 
+            let results = futures_util::future::join_all(futs).await;
+            for item in results {
+                let (idx, tc_id, label, res) = item?;
+                match res {
+                    Ok(summary) => {
+                        on_activity(&format!("subagent_done: {label}"));
+                        tool_outputs[idx] = (tc_id, summary);
+                    }
+                    Err(e) if e == STREAM_CANCELLED_ERR => {
+                        return Err(STREAM_CANCELLED_ERR.to_string());
+                    }
+                    Err(e) => {
+                        on_activity(&format!("subagent_error: {label}"));
+                        tool_outputs[idx] = (tc_id, format!("子 Agent 执行失败: {e}"));
+                    }
+                }
+            }
+        }
+
+        for (tc_id, output) in tool_outputs {
             conv.push(serde_json::json!({
                 "role": "tool",
                 "tool_call_id": tc_id,
                 "content": output
             }));
         }
+
+        trim_tool_history_in_place(&mut conv);
     }
 
     // 达到工具调用轮次上限，最后做一次流式总结输出
-    on_activity("正在整理最终分析报告...");
+    on_activity("continue: 已达到 32 轮工具探索上限，正在汇总最终分析报告...");
     let summary_msgs: Vec<ChatMessage> = conv
         .iter()
         .filter_map(|v| {
@@ -1770,7 +2295,10 @@ where
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .env("NO_COLOR", "1")
-        .env("FORCE_COLOR", "0");
+        .env("FORCE_COLOR", "0")
+        .env("PYTHONIOENCODING", "utf-8")
+        .env("PYTHONUTF8", "1")
+        .env("LANG", "C.UTF-8");
 
     let cli_label = match provider.provider_type.as_str() {
         "claude_code" => "Claude Code",
@@ -1780,14 +2308,18 @@ where
     };
     on_activity(&format!("status: 正在启动 {cli_label}..."));
 
+    cmd.kill_on_drop(true);
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("启动本地 AI 进程 `{}` 失败: {e}", resolved.display()))?;
 
     if use_stdin {
         if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(prompt.as_bytes()).await;
-            let _ = stdin.shutdown().await;
+            let payload = prompt.as_bytes().to_vec();
+            tokio::spawn(async move {
+                let _ = stdin.write_all(&payload).await;
+                let _ = stdin.shutdown().await;
+            });
         }
     }
 
@@ -2117,5 +2649,102 @@ mod tests {
 
         assert_eq!(full, text);
         assert!(chunks.len() >= 2);
+    }
+
+    #[test]
+    fn openai_sse_aggregates_chunked_tool_calls() {
+        let lines = [
+            r#"data: {"choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_a","type":"function","function":{"name":"read_file","arguments":"{\"path\":"}}]}}]}"#,
+            r#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"src/main.rs\"}"}},{"index":1,"id":"call_b","type":"function","function":{"name":"search_code","arguments":"{\"query\":\"App\"}"}}]}}]}"#,
+            r#"data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
+            "data: [DONE]",
+        ];
+
+        let mut acc = OpenAiSseAccumulator::default();
+        let mut streamed = Vec::new();
+        for l in lines {
+            acc.feed_line(l, &mut |d| streamed.push(d.to_string()));
+        }
+
+        assert!(streamed.is_empty());
+        assert_eq!(acc.finish_reason.as_deref(), Some("tool_calls"));
+        let calls = acc.into_tool_calls();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].id, "call_a");
+        assert_eq!(calls[0].name, "read_file");
+        assert_eq!(calls[0].arguments, r#"{"path":"src/main.rs"}"#);
+        assert_eq!(calls[1].id, "call_b");
+        assert_eq!(calls[1].name, "search_code");
+        assert_eq!(calls[1].arguments, r#"{"query":"App"}"#);
+    }
+
+    #[test]
+    fn openai_sse_streams_content_and_detects_length_truncation() {
+        let lines = [
+            r#"data: {"choices":[{"index":0,"delta":{"content":"第一段"}}]}"#,
+            r#"data: {"choices":[{"index":0,"delta":{"content":"未完待续"},"finish_reason":"length"}]}"#,
+            "data: [DONE]",
+        ];
+
+        let mut acc = OpenAiSseAccumulator::default();
+        let mut deltas = Vec::new();
+        for l in lines {
+            acc.feed_line(l, &mut |d| deltas.push(d.to_string()));
+        }
+
+        assert_eq!(deltas, vec!["第一段", "未完待续"]);
+        assert_eq!(acc.content, "第一段未完待续");
+        assert_eq!(acc.finish_reason.as_deref(), Some("length"));
+    }
+
+    #[test]
+    fn openai_sse_builds_length_continuation_messages() {
+        let base = vec![
+            ChatMessage {
+                role: "system".to_string(),
+                content: "你是架构师".to_string(),
+            },
+            ChatMessage {
+                role: "user".to_string(),
+                content: "请详细分析".to_string(),
+            },
+        ];
+        let next = build_length_continuation_messages(&base, "已经输出的一半");
+        assert_eq!(next.len(), 4);
+        assert_eq!(next[2].role, "assistant");
+        assert_eq!(next[2].content, "已经输出的一半");
+        assert_eq!(next[3].role, "user");
+        assert!(next[3].content.contains("继续"));
+    }
+
+    #[test]
+    fn openai_workspace_tools_schema_toggles_delegate_subagent() {
+        let with_sub = openai_workspace_tools_schema(true);
+        let with_arr = with_sub.as_array().unwrap();
+        assert!(with_arr.iter().any(|t| t.pointer("/function/name").and_then(|v| v.as_str()) == Some("delegate_subagent")));
+
+        let without_sub = openai_workspace_tools_schema(false);
+        let without_arr = without_sub.as_array().unwrap();
+        assert!(!without_arr.iter().any(|t| t.pointer("/function/name").and_then(|v| v.as_str()) == Some("delegate_subagent")));
+    }
+
+    #[test]
+    fn trim_tool_history_in_place_preserves_recent_and_truncates_old() {
+        let big = "a".repeat(8000);
+        let mut conv = vec![serde_json::json!({"role": "system", "content": "sys"})];
+        for i in 0..10 {
+            conv.push(serde_json::json!({
+                "role": "tool",
+                "tool_call_id": format!("c{i}"),
+                "content": big
+            }));
+        }
+        trim_tool_history_in_place(&mut conv);
+        for i in 5..=10 {
+            assert_eq!(conv[i]["content"].as_str().unwrap().len(), 8000);
+        }
+        let old_text = conv[1]["content"].as_str().unwrap();
+        assert!(old_text.len() < 1000);
+        assert!(old_text.contains("早期工具输出已裁剪"));
     }
 }

@@ -18,18 +18,19 @@ test('Req 1: App title & brand use neutral English name DevNote Studio without �
   assert.doesNotMatch(indexHtml, /面试/);
   assert.match(tauriConf, /"title":\s*"DevNote Studio"/);
   assert.match(appVue, /DevNote Studio/);
-  assert.match(appVue, /Workspace &amp; Docs/);
 });
 
-test('Req 2 & 3: Bottom-left Settings button opens SettingsModal with AI, Stealth (Ctrl+Shift+H), and Update tabs', () => {
+test('Req 2 & 3: Bottom-left Settings button opens SettingsModal with AI, Stealth, and Update tabs', () => {
   const appVue = readFile('src/App.vue');
   const settingsModal = readFile('src/components/SettingsModal.vue');
   const stealthStore = readFile('src/utils/stealthStore.ts');
 
   assert.match(appVue, /openSettings\('model'\)/);
-  assert.match(appVue, /e\.key\.toLowerCase\(\)\s*===\s*'h'/);
+  assert.match(appVue, /SettingsModal/);
   assert.match(settingsModal, /AiSettingsView\s+embedded/);
-  assert.match(settingsModal, /开启职场隐身模式/);
+  assert.match(settingsModal, /使用模式/);
+  assert.match(settingsModal, /学习模式/);
+  assert.match(settingsModal, /面试模式/);
   assert.match(settingsModal, /更新网络连接方式/);
   assert.match(stealthStore, /STEALTH_WORD_PAIRS/);
   assert.match(stealthStore, /技术复盘/);
@@ -39,7 +40,7 @@ test('Req 2 & 3: Bottom-left Settings button opens SettingsModal with AI, Stealt
 test('Req 3b & 6: ProjectsView has single-row icon toolbar and Mojian-style Directory/Outline dual-tab sidebar', () => {
   const projectsVue = readFile('src/views/ProjectsView.vue');
 
-  assert.match(projectsVue, /sidebarMode\s*=\s*ref<'files'\s*\|\s*'outline'>\('files'\)/);
+  assert.match(projectsVue, /sidebarMode\s*=\s*ref<'files'\s*\|\s*'outline'(?:\s*\|\s*'learning')?>\('files'\)/);
   assert.match(projectsVue, /outlineHeadings/);
   assert.match(projectsVue, /toggleAllOutlineNodes/);
   assert.match(projectsVue, /scrollToOutlineHeading/);

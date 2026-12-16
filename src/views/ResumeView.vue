@@ -53,6 +53,7 @@ import {
   mergeProjectIntoResumeContent,
   type ProjectRecord,
 } from '../utils/projectStore';
+import CollapsibleAiMessage from '../components/CollapsibleAiMessage.vue';
 import ModelSwitcher from '../components/ModelSwitcher.vue';
 import ToolActivityTimeline from '../components/ToolActivityTimeline.vue';
 
@@ -2171,7 +2172,9 @@ onBeforeUnmount(() => {
                 />
 
                 <div v-if="m.role === 'user'" class="whitespace-pre-wrap">{{ m.content }}</div>
-                <div v-else class="md-body text-xs" v-html="renderMd(m.content)" />
+                <CollapsibleAiMessage v-else :streaming="false">
+                  <div class="md-body text-xs" v-html="renderMd(m.content)" />
+                </CollapsibleAiMessage>
 
                 <div v-if="m.cancelled" class="mt-1.5 text-[10px] text-amber-600">（本次回复已手动停止）</div>
 

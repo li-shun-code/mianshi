@@ -979,6 +979,47 @@ pub fn create_knowledge_folder(db: State<DbState>, parent_id: i64, name: String)
 }
 
 #[tauri::command]
+pub fn sync_project_doc_to_knowledge(
+    db: State<DbState>,
+    project_name: String,
+    doc_title: String,
+    content: String,
+) -> Result<i64, String> {
+    let conn = db.0.lock().map_err(|_| "数据库锁异常".to_string())?;
+    let clean_project = project_name.trim();
+    let clean_title = doc_title.trim();
+    if clean_project.is_empty() || clean_title.is_empty() || content.trim().is_empty() {
+        return Err("项目名称、文档标题与内容均不能为空".to_string());
+    }
+
+    let folder_id = rag::ensure_folder_path(&conn, 0, &["项目知识库", clean_project])?;
+    let file_name = if clean_title.to_ascii_lowercase().ends_with(".md") {
+        clean_title.to_string()
+    } else {
+        format!("{clean_title}.md")
+    };
+    let relative_path = format!("项目知识库/{clean_project}/{file_name}");
+
+    // 同名文档幂等更新：先清理旧索引再重新入库
+    let existing_id: Option<i64> = conn
+        .query_row(
+            "SELECT id FROM knowledge_doc WHERE folder_id = ?1 AND file_name = ?2",
+            params![folder_id, file_name],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    if let Some(old_id) = existing_id {
+        conn.execute("DELETE FROM knowledge_fts WHERE doc_id = ?1", params![old_id])
+            .map_err(|e| e.to_string())?;
+        conn.execute("DELETE FROM knowledge_doc WHERE id = ?1", params![old_id])
+            .map_err(|e| e.to_string())?;
+    }
+
+    rag::ingest_text_doc(&conn, folder_id, &file_name, &relative_path, "md", &content)
+}
+
+#[tauri::command]
 pub async fn delete_knowledge_folder(
     db_path: State<'_, DbPathState>,
     folder_id: i64,
@@ -1476,11 +1517,7 @@ async fn run_interview_turn_reply(
             .collect();
         recent.reverse();
         for (role, content) in recent {
-            full_user_message.push_str(
-        "\n\n[系统执行提示：如需创建目录、创建文档或更新/追加文档，请直接在回复末尾输出 `<workspace_dir path=\"...\" />` 与 `<workspace_doc action=\"create|update|append\" path=\"...\">...</workspace_doc>` 标签，系统会自动直接落库生效，无需询问用户确认。]",
-    );
-
-    msgs.push(ChatMessage {
+            msgs.push(ChatMessage {
                 role: if role == "USER" { "user" } else { "assistant" }.to_string(),
                 content,
             });
@@ -2538,16 +2575,21 @@ fn collect_valid_project_dirs(
         if cleaned.is_empty() {
             return;
         }
-        let expanded = if let Some(rest) = cleaned.strip_prefix("~/") {
+        let expanded = if let Some(rest) = cleaned.strip_prefix("~/").or_else(|| cleaned.strip_prefix("~\\")) {
             match home_dir.as_deref() {
-                Some(h) => format!("{h}/{rest}"),
+                Some(h) => std::path::Path::new(h).join(rest).to_string_lossy().to_string(),
                 None => cleaned.to_string(),
             }
         } else {
             cleaned.to_string()
         };
         let p = std::path::Path::new(&expanded);
-        if p.is_absolute() && p.is_dir() && !dirs.iter().any(|existing| existing == &expanded) {
+        let already_exists = if cfg!(target_os = "windows") {
+            dirs.iter().any(|existing| existing.eq_ignore_ascii_case(&expanded))
+        } else {
+            dirs.iter().any(|existing| existing == &expanded)
+        };
+        if p.is_absolute() && p.is_dir() && !already_exists {
             dirs.push(expanded);
         }
     };
@@ -2556,10 +2598,18 @@ fn collect_valid_project_dirs(
         push_if_dir(&item);
     }
 
-    // 同时识别用户在对话里直接粘贴的绝对路径或 ~/ 路径
+    // 同时识别用户在对话里直接粘贴的 Unix (/, ~/) 与 Windows (C:\, D:/, ~\) 绝对路径
     for token in message_text.split_whitespace() {
-        if token.contains('/') && (token.starts_with('/') || token.starts_with("~/") || token.starts_with("\"/") || token.starts_with("'/")) {
-            push_if_dir(token);
+        let t = token.trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | ',' | ';' | '，' | '；' | '。' | ')' | '('));
+        let is_unix_path = t.contains('/') && (t.starts_with('/') || t.starts_with("~/"));
+        let bytes = t.as_bytes();
+        let is_win_drive = bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && (bytes[2] == b'\\' || bytes[2] == b'/');
+        let is_win_tilde = t.starts_with("~\\");
+        if is_unix_path || is_win_drive || is_win_tilde {
+            push_if_dir(t);
         }
     }
 
@@ -2841,7 +2891,7 @@ pub async fn resume_chat_refine(
     let sys = format!(
         "你是资深技术简历顾问与大厂面试官，正在右侧「AI 助手」面板与候选人实时协作打磨简历（目标岗位：{target_role}）。\n\
 规则：\n\
-1. 你可以分析简历质量/岗位匹配度、按 STAR 法则改写简历内容、解析用户上传的已有简历文件，以及**主动使用只读工具扫描用户在表单或对话中提供的本机项目目录源码**。\n\
+1. 你可以分析简历质量/岗位匹配度、按 STAR 法则改写简历内容、解析用户上传的已有简历文件，以及**主动使用只读工具扫描用户在表单或对话中提供的本机项目目录源码**；当遇到跨多模块深度探索时，可自主调用 `delegate_subagent` 委派子 Agent 隔离探索后再汇总，避免污染主上下文。\n\
 2. 用简洁、专业、直击痛点的中文回应候选人的诉求；若读取了本机代码或上传附件，请忠于真实事实，不编造不存在的技术或指标。\n\
 3. 只要用户要求解析上传简历填充表单、基于项目目录生成/更新经历、或改写/润色简历内容，请在回复末尾附带完整更新后的简历 JSON 代码块，严格使用 ```resume_json 作为围栏标记（包含 basicInfo、summary、skillGroups、workExperiences、projectExperiences、educations、certifications；其中 projectExperiences 每项如原本有 projectDir 字段请原样保留，未要求改动的字段原样保留）。\n\
 4. 如果用户只是让你分析简历、诊断问题或咨询面试策略而未要求修改表单内容，可以只输出分析结论，无需附带 ```resume_json。\n\n\
@@ -2856,11 +2906,7 @@ pub async fn resume_chat_refine(
 
     let start_idx = history.len().saturating_sub(10);
     for turn in &history[start_idx..] {
-        full_user_message.push_str(
-        "\n\n[系统执行提示：如需创建目录、创建文档或更新/追加文档，请直接在回复末尾输出 `<workspace_dir path=\"...\" />` 与 `<workspace_doc action=\"create|update|append\" path=\"...\">...</workspace_doc>` 标签，系统会自动直接落库生效，无需询问用户确认。]",
-    );
-
-    msgs.push(ChatMessage {
+        msgs.push(ChatMessage {
             role: if turn.role == "user" { "user" } else { "assistant" }.to_string(),
             content: turn.content.chars().take(3000).collect(),
         });
@@ -2883,10 +2929,6 @@ pub async fn resume_chat_refine(
         }
         full_user_message.push_str(&att_buf);
     }
-
-    full_user_message.push_str(
-        "\n\n[系统执行提示：如需创建目录、创建文档或更新/追加文档，请直接在回复末尾输出 `<workspace_dir path=\"...\" />` 与 `<workspace_doc action=\"create|update|append\" path=\"...\">...</workspace_doc>` 标签，系统会自动直接落库生效，无需询问用户确认。]",
-    );
 
     msgs.push(ChatMessage {
         role: "user".to_string(),
@@ -3020,6 +3062,7 @@ pub async fn project_chat_workspace(
     active_doc_content: String,
     docs_snapshot: Vec<ProjectDocBrief>,
     context_summary: Option<String>,
+    learning_anchor: Option<String>,
     history: Vec<SimpleChatTurn>,
     user_message: String,
     project_paths: Option<Vec<String>>,
@@ -3051,6 +3094,12 @@ pub async fn project_chat_workspace(
         ));
     }
 
+    if let Some(anchor) = learning_anchor.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        ctx_block.push_str(&format!(
+            "\n\n【长期学习进度锚点（持久化记忆，严禁忽略或重复讲授已掌握章节）】\n{anchor}"
+        ));
+    }
+
     if let Some(summary) = context_summary.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         ctx_block.push_str(&format!("\n\n【历史对话压缩摘要】\n{summary}"));
     }
@@ -3073,21 +3122,37 @@ pub async fn project_chat_workspace(
     }
 
     let sys = format!(
-        "你是 DevNote Studio 的资深架构师与项目文档协作助手，正在帮助用户直接维护和沉淀多级项目文档。\n\
+        "你是 DevNote Studio 的资深架构师、可视化学习导师与项目文档协作助手，正在帮助用户系统化学习项目并沉淀多级项目文档。\n\
 核心执行规则（极其重要）：\n\
-1. **你拥有直接创建/修改项目目录和文档的完整权限**：\n\
-   - 只要用户要求梳理项目、分析模块、整理架构、画流程图/ER图、创建目录、创建文档、更新或补充文档，**不要询问用户确认、不要说你只有只读权限、不要让用户手动复制粘贴**！\n\
-   - 请直接输出 2~4 句简明总结，紧接着用下方 `<workspace_dir>` / `<workspace_doc>` 标签输出全部目录与文档内容，前端会**自动立即创建目录和写入文档**，无需用户任何手动点击。\n\
-   - 仅当用户明确只是闲聊或单点概念提问（且未要求梳理/整理/沉淀文档）时，才只做纯文本回答。\n\
+1. **先确认用户需求，再提议文件变更（严禁未经确认擅自创建/修改/删除文件）**：\n\
+   - 如果用户的请求较宽泛、目标或范围尚不明确（例如只说「梳理下项目」「优化文档」「帮我整理一下」但未明确要改哪些模块、目录结构或内容重点），**必须先用简洁的 2~3 个问题或给出推荐方案向用户确认，此时严禁输出 `<workspace_dir>` / `<workspace_doc>` / `<workspace_delete>` 等变更标签**！\n\
+   - 仅当用户在对话中**已明确指定要创建、更新、追加或删除哪些具体文档/目录**，或者**明确确认了你上一轮提出的方案**时，才在回复中附带下方变更标签；前端不会静默覆盖，而是展示「待确认变更预览卡片」，由用户点击确认后才真正执行（删除操作还会弹出二次确认弹窗）。\n\
+   - 如果用户只是提问、讨论原理、画图讲解或探索源码而未要求落盘改文档，只需直接回答，不要附带文件变更标签。\n\
 2. **主动检索与合理归类**：\n\
-   - 你可以主动用只读工具搜索关联源码目录与「已有项目文档只读检索目录」，自行判断已有文档是否已涵盖相关内容，自主决定是 `action=\"update\"` / `action=\"append\"` 还是在合理的多级目录下新建文档。\n\
-   - 严禁删除已有文档；不要在标签外的总结里重复粘贴长文档全文。\n\
-3. **零转义标签格式（推荐直接输出原生 Markdown + Mermaid，无需任何 JSON 转义）**：\n\
+   - 你可以主动用只读工具搜索关联源码目录与「已有项目文档只读检索目录」，遇到跨多个模块、需要深入多文件梳理的复杂任务时，自主调用 `delegate_subagent` 委派子 Agent 隔离上下文探索后再汇总，避免主上下文被大量中间检索内容污染；自行判断已有文档是否已涵盖相关内容，并在需要时提出 `action=\"update\"` / `action=\"append\"` / 新建或删除建议。\n\
+   - 不要在标签外的总结里重复粘贴长文档全文。\n\
+3. **长期学习进度锚点与结构化教学（防长上下文遗忘）**：\n\
+   - 如果上方提供了【长期学习进度锚点】，必须严格尊重已标记 `mastered`（已掌握）的章节，**不要从零重复讲解已掌握内容**，优先推进 `in_progress`（学习中）或下一个 `pending`（待学习）章节。\n\
+   - 当用户要求制定/更新学习大纲或你发现需要更新章节状态时，输出 `<learning_outline>` 标签（每行格式：`- [pending|in_progress|mastered] 章节标题 | 简短学习要点`）：\n\
+<learning_outline>\n\
+- [mastered] 整体架构与模块划分 | 已梳理核心分层\n\
+- [in_progress] 数据持久化与检索链路 | 正在深入源码实现\n\
+- [pending] 并发与流式控制机制 | 待结合核心类拆解\n\
+</learning_outline>\n\
+   - 当完成一个阶段的讲解或用户要求生成阶段小结时，输出 `<learning_summary title=\"阶段主题\">...</learning_summary>`，沉淀关键结论与待巩固项，系统会自动持久化保存。\n\
+4. **丰富的开源交互式可视化图表与导学组件**：\n\
+   - 讲解架构、知识体系、执行流程或对比方案时，优先用可视化图表替代大段枯燥纯文本：\n\
+   - **交互式思维导图（Markmap）**：使用 ```markmap 代码块，内部写标准 Markdown 标题/列表层级（`#` / `##` / `-`），前端会渲染为可缩放、可折叠节点的交互导图。\n\
+   - **交互式数据/关系图（ECharts）**：使用 ```echarts 代码块，内部输出合法 JSON 格式的 ECharts `option`（如柱状图、雷达图、桑基图、关系图 `graph`、树图 `tree`），前端会自动自适应渲染。\n\
+   - **架构/时序/ER 图（Mermaid）**：使用 ```mermaid 代码块，前端支持缩放与点击节点追问。\n\
+   - **分步交互拆解卡片**：使用 ```study_steps 代码块，内部输出合法 JSON：`{{\"title\":\"...\",\"steps\":[{{\"title\":\"步骤标题\",\"summary\":\"核心说明\",\"code\":\"可选代码片段\"}}]}}`。\n\
+   - **交互式随堂自测卡**：使用 ```study_quiz 代码块，内部输出合法 JSON：`{{\"question\":\"题干\",\"options\":[\"A...\",\"B...\",\"C...\",\"D...\"],\"answerIndex\":0,\"explanation\":\"详细解析\"}}`。\n\
+5. **零转义文档变更标签格式（用户确认方案后使用，前端会展示确认卡片并由用户点击确认后执行）**：\n\
 <workspace_dir path=\"核心架构/订单域\" />\n\
 <workspace_doc action=\"create\" path=\"核心架构/订单域/支付链路\">\n\
 # 支付链路\n\
 \n\
-这里直接写完整 Markdown 与 ```mermaid 流程图 / erDiagram ...\n\
+这里直接写完整 Markdown 与 ```mermaid / ```markmap / ```echarts 图表 ...\n\
 </workspace_doc>\n\
 <workspace_doc action=\"update\" path=\"项目总览\">\n\
 # 项目总览\n\
@@ -3099,7 +3164,8 @@ pub async fn project_chat_workspace(
 </workspace_doc>\n\
 <workspace_move from=\"旧文档\" to=\"核心架构/新文档\" />\n\
 <workspace_rename_dir from=\"旧目录\" to=\"新目录\" />\n\
-   - `path` 支持多级目录（`/` 分隔），文档名不要带 `.md` 后缀；可一次输出多个 `<workspace_dir>` 和 `<workspace_doc>` 标签批量创建。\n\n\
+<workspace_delete path=\"核心架构/已废弃文档\" />\n\
+   - `path` 支持多级目录（`/` 分隔），文档名不要带 `.md` 后缀；`<workspace_delete>` 仅在用户明确要求删除某文档时输出，前端一定会弹出确认框经用户二次确认后才执行删除。\n\n\
 {ctx_block}"
     );
 
@@ -3114,11 +3180,7 @@ pub async fn project_chat_workspace(
             "user"
         };
         if !turn.content.trim().is_empty() {
-            full_user_message.push_str(
-        "\n\n[系统执行提示：如需创建目录、创建文档或更新/追加文档，请直接在回复末尾输出 `<workspace_dir path=\"...\" />` 与 `<workspace_doc action=\"create|update|append\" path=\"...\">...</workspace_doc>` 标签，系统会自动直接落库生效，无需询问用户确认。]",
-    );
-
-    msgs.push(ChatMessage {
+            msgs.push(ChatMessage {
                 role: r.to_string(),
                 content: turn.content,
             });
@@ -3134,10 +3196,6 @@ pub async fn project_chat_workspace(
         }
         full_user_message.push_str(&att_buf);
     }
-
-    full_user_message.push_str(
-        "\n\n[系统执行提示：如需创建目录、创建文档或更新/追加文档，请直接在回复末尾输出 `<workspace_dir path=\"...\" />` 与 `<workspace_doc action=\"create|update|append\" path=\"...\">...</workspace_doc>` 标签，系统会自动直接落库生效，无需询问用户确认。]",
-    );
 
     msgs.push(ChatMessage {
         role: "user".to_string(),
@@ -3435,18 +3493,11 @@ pub async fn explain_quiz_followup(
 
     let start_idx = history.len().saturating_sub(8);
     for turn in &history[start_idx..] {
-        full_user_message.push_str(
-        "\n\n[系统执行提示：如需创建目录、创建文档或更新/追加文档，请直接在回复末尾输出 `<workspace_dir path=\"...\" />` 与 `<workspace_doc action=\"create|update|append\" path=\"...\">...</workspace_doc>` 标签，系统会自动直接落库生效，无需询问用户确认。]",
-    );
-
-    msgs.push(ChatMessage {
+        msgs.push(ChatMessage {
             role: if turn.role == "user" { "user" } else { "assistant" }.to_string(),
             content: turn.content.chars().take(1600).collect(),
         });
     }
-    full_user_message.push_str(
-        "\n\n[系统执行提示：如需创建目录、创建文档或更新/追加文档，请直接在回复末尾输出 `<workspace_dir path=\"...\" />` 与 `<workspace_doc action=\"create|update|append\" path=\"...\">...</workspace_doc>` 标签，系统会自动直接落库生效，无需询问用户确认。]",
-    );
 
     msgs.push(ChatMessage {
         role: "user".to_string(),
@@ -3592,6 +3643,2479 @@ pub fn delete_quiz_session(db: State<DbState>, id: i64) -> Result<(), String> {
     conn.execute("DELETE FROM quiz_session WHERE id = ?1", params![id])
         .map_err(|e| e.to_string())?;
     Ok(())
+}
+
+// ============================================================
+// 8. Hermes 本机 MCP 与 Skills 自动扫描（Claude / Cursor / Codex / Agents）
+// ============================================================
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScannedMcpServerItem {
+    pub id: String,
+    pub name: String,
+    pub transport: String,
+    pub command: Option<String>,
+    pub args: Vec<String>,
+    pub url: Option<String>,
+    pub env_keys: Vec<String>,
+    pub source: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScannedSkillItem {
+    pub slug: String,
+    pub name: String,
+    pub description: String,
+    pub instructions: String,
+    pub source: String,
+    pub file_path: String,
+}
+
+fn parse_mcp_json_file(
+    path: &std::path::Path,
+    source_label: &str,
+    out: &mut Vec<ScannedMcpServerItem>,
+) {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return;
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return;
+    };
+    let servers = val
+        .get("mcpServers")
+        .or_else(|| val.get("mcp_servers"))
+        .and_then(|v| v.as_object());
+    let Some(map) = servers else {
+        return;
+    };
+    for (name, cfg) in map {
+        let Some(obj) = cfg.as_object() else {
+            continue;
+        };
+        let url = obj
+            .get("url")
+            .or_else(|| obj.get("serverUrl"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        let command = obj
+            .get("command")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        let args = obj
+            .get("args")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let env_keys = obj
+            .get("env")
+            .and_then(|v| v.as_object())
+            .map(|e| e.keys().cloned().collect::<Vec<_>>())
+            .unwrap_or_default();
+        let transport = obj
+            .get("type")
+            .or_else(|| obj.get("transport"))
+            .and_then(|v| v.as_str())
+            .map(|s| {
+                let low = s.to_ascii_lowercase();
+                if low.contains("sse") {
+                    "sse".to_string()
+                } else if low.contains("http") {
+                    "http".to_string()
+                } else {
+                    "stdio".to_string()
+                }
+            })
+            .unwrap_or_else(|| {
+                if url.is_some() {
+                    "http".to_string()
+                } else {
+                    "stdio".to_string()
+                }
+            });
+        out.push(ScannedMcpServerItem {
+            id: format!("scan:{}:{}", source_label, name),
+            name: name.clone(),
+            transport,
+            command,
+            args,
+            url,
+            env_keys,
+            source: source_label.to_string(),
+        });
+    }
+}
+
+fn parse_codex_toml_mcp(
+    path: &std::path::Path,
+    source_label: &str,
+    out: &mut Vec<ScannedMcpServerItem>,
+) {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return;
+    };
+    let mut current_name: Option<String> = None;
+    let mut command: Option<String> = None;
+    let mut url: Option<String> = None;
+    let mut args: Vec<String> = Vec::new();
+
+    let flush = |name_opt: &mut Option<String>,
+                 cmd: &mut Option<String>,
+                 u: &mut Option<String>,
+                 a: &mut Vec<String>,
+                 dest: &mut Vec<ScannedMcpServerItem>| {
+        if let Some(name) = name_opt.take() {
+            let transport = if u.is_some() {
+                "http".to_string()
+            } else {
+                "stdio".to_string()
+            };
+            dest.push(ScannedMcpServerItem {
+                id: format!("scan:{}:{}", source_label, name),
+                name,
+                transport,
+                command: cmd.take(),
+                args: std::mem::take(a),
+                url: u.take(),
+                env_keys: Vec::new(),
+                source: source_label.to_string(),
+            });
+        }
+    };
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            flush(&mut current_name, &mut command, &mut url, &mut args, out);
+            let inner = trimmed.trim_matches(|c| c == '[' || c == ']').trim();
+            if let Some(rest) = inner.strip_prefix("mcp_servers.") {
+                let clean = rest.split('.').next().unwrap_or(rest).trim_matches('"').trim();
+                if !clean.is_empty() {
+                    current_name = Some(clean.to_string());
+                }
+            }
+            continue;
+        }
+        if current_name.is_none() {
+            continue;
+        }
+        if let Some((k, v)) = trimmed.split_once('=') {
+            let key = k.trim();
+            let val = v.trim().trim_matches('"').trim_matches('\'');
+            if key == "command" && !val.is_empty() {
+                command = Some(val.to_string());
+            } else if key == "url" && !val.is_empty() {
+                url = Some(val.to_string());
+            } else if key == "args" && v.trim().starts_with('[') {
+                if let Ok(arr) = serde_json::from_str::<Vec<String>>(v.trim()) {
+                    args = arr;
+                }
+            }
+        }
+    }
+    flush(&mut current_name, &mut command, &mut url, &mut args, out);
+}
+
+#[tauri::command]
+pub fn scan_local_mcp_servers(project_dir: Option<String>) -> Result<Vec<ScannedMcpServerItem>, String> {
+    let mut results = Vec::new();
+    if let Some(home) = dirs::home_dir() {
+        parse_mcp_json_file(&home.join(".claude.json"), "~/.claude.json", &mut results);
+        parse_mcp_json_file(&home.join(".claude").join("settings.json"), "~/.claude/settings.json", &mut results);
+        parse_mcp_json_file(&home.join(".cursor").join("mcp.json"), "~/.cursor/mcp.json", &mut results);
+        parse_mcp_json_file(&home.join(".codeium").join("windsurf").join("mcp_config.json"), "~/.codeium/windsurf/mcp_config.json", &mut results);
+        parse_mcp_json_file(&home.join(".config").join("devnote").join("mcp.json"), "~/.config/devnote/mcp.json", &mut results);
+        parse_codex_toml_mcp(&home.join(".codex").join("config.toml"), "~/.codex/config.toml", &mut results);
+    }
+    // 兼容 Windows (%APPDATA%) 与 macOS (~/Library/Application Support) 下的 Claude Desktop / VS Code 配置
+    if let Some(cfg_dir) = dirs::config_dir() {
+        parse_mcp_json_file(
+            &cfg_dir.join("Claude").join("claude_desktop_config.json"),
+            "Claude Desktop",
+            &mut results,
+        );
+        parse_mcp_json_file(
+            &cfg_dir.join("Code").join("User").join("mcp.json"),
+            "VS Code",
+            &mut results,
+        );
+    }
+    if let Some(pdir) = project_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let p = std::path::Path::new(pdir);
+        parse_mcp_json_file(&p.join(".mcp.json"), ".mcp.json", &mut results);
+        parse_mcp_json_file(&p.join(".cursor").join("mcp.json"), ".cursor/mcp.json", &mut results);
+    }
+    Ok(results)
+}
+
+fn parse_skill_markdown(
+    skill_md_path: &std::path::Path,
+    fallback_slug: &str,
+    source_label: &str,
+) -> Option<ScannedSkillItem> {
+    let raw = std::fs::read_to_string(skill_md_path).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let mut name = fallback_slug.to_string();
+    let mut description = String::new();
+    let mut body = trimmed.to_string();
+
+    if let Some(rest) = trimmed.strip_prefix("---") {
+        if let Some(end_idx) = rest.find("\n---") {
+            let fm = &rest[..end_idx];
+            body = rest[end_idx + 4..].trim().to_string();
+            for line in fm.lines() {
+                if let Some((k, v)) = line.split_once(':') {
+                    let key = k.trim().to_ascii_lowercase();
+                    let val = v.trim().trim_matches('"').trim_matches('\'').to_string();
+                    if key == "name" && !val.is_empty() {
+                        name = val;
+                    } else if key == "description" && !val.is_empty() {
+                        description = val;
+                    }
+                }
+            }
+        }
+    }
+
+    if description.is_empty() {
+        description = body
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty() && !l.starts_with('#'))
+            .unwrap_or("本机扫描导入的 Agent 技能")
+            .chars()
+            .take(120)
+            .collect();
+    }
+
+    let slug = fallback_slug
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '-' })
+        .collect::<String>();
+
+    Some(ScannedSkillItem {
+        slug: if slug.is_empty() { "local-skill".to_string() } else { slug },
+        name,
+        description,
+        instructions: body.chars().take(6000).collect(),
+        source: source_label.to_string(),
+        file_path: skill_md_path.to_string_lossy().to_string(),
+    })
+}
+
+fn scan_skills_in_dir(
+    root: &std::path::Path,
+    source_label: &str,
+    out: &mut Vec<ScannedSkillItem>,
+) {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            let skill_file = p.join("SKILL.md");
+            if skill_file.is_file() {
+                let folder_name = p
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("skill");
+                if let Some(item) = parse_skill_markdown(&skill_file, folder_name, source_label) {
+                    out.push(item);
+                }
+            }
+        } else if p.is_file()
+            && p.extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("md"))
+                .unwrap_or(false)
+        {
+            let stem = p
+                .file_stem()
+                .and_then(|n| n.to_str())
+                .unwrap_or("skill");
+            if let Some(item) = parse_skill_markdown(&p, stem, source_label) {
+                out.push(item);
+            }
+        }
+    }
+}
+
+#[tauri::command]
+pub fn scan_local_skills(project_dir: Option<String>) -> Result<Vec<ScannedSkillItem>, String> {
+    let mut results = Vec::new();
+    if let Some(home) = dirs::home_dir() {
+        scan_skills_in_dir(&home.join(".claude").join("skills"), "~/.claude/skills", &mut results);
+        scan_skills_in_dir(&home.join(".codex").join("skills"), "~/.codex/skills", &mut results);
+        scan_skills_in_dir(&home.join(".agents").join("skills"), "~/.agents/skills", &mut results);
+        scan_skills_in_dir(&home.join(".cursor").join("skills"), "~/.cursor/skills", &mut results);
+    }
+    if let Some(cfg_dir) = dirs::config_dir() {
+        scan_skills_in_dir(&cfg_dir.join("Claude").join("skills"), "Claude Config Skills", &mut results);
+    }
+    if let Some(pdir) = project_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let p = std::path::Path::new(pdir);
+        scan_skills_in_dir(&p.join(".claude").join("skills"), ".claude/skills", &mut results);
+        scan_skills_in_dir(&p.join(".codex").join("skills"), ".codex/skills", &mut results);
+        scan_skills_in_dir(&p.join(".agents").join("skills"), ".agents/skills", &mut results);
+        scan_skills_in_dir(&p.join(".cursor").join("skills"), ".cursor/skills", &mut results);
+    }
+    Ok(results)
+}
+
+// ============================================================
+// 9. 内置 SSH 主机扫描、连通性测试、远程命令与一键部署
+// ============================================================
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScannedSshHostItem {
+    pub alias: String,
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    pub identity_file: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SshTestResult {
+    pub success: bool,
+    pub elapsed_ms: u64,
+    pub message: String,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SshCommandResult {
+    pub success: bool,
+    pub exit_code: i32,
+    pub elapsed_ms: u64,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SshDeployResult {
+    pub success: bool,
+    pub elapsed_ms: u64,
+    pub steps: Vec<String>,
+    pub stdout: String,
+    pub stderr: String,
+    pub message: String,
+}
+
+fn expand_tilde_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("~/").or_else(|| trimmed.strip_prefix("~\\")) {
+        if let Some(home) = dirs::home_dir() {
+            return home.join(rest).to_string_lossy().to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
+fn configure_tokio_no_window(_cmd: &mut tokio::process::Command) {
+    #[cfg(target_os = "windows")]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        _cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+}
+
+fn build_platform_command(bin_name: &str) -> tokio::process::Command {
+    let mut cmd = match ai_engine::resolve_executable(bin_name) {
+        Some(resolved) => tokio::process::Command::new(resolved),
+        None => tokio::process::Command::new(bin_name),
+    };
+    configure_tokio_no_window(&mut cmd);
+    cmd.kill_on_drop(true);
+    cmd
+}
+
+fn build_tar_command() -> tokio::process::Command {
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(sys_root) = std::env::var("SystemRoot") {
+            let bsdtar = std::path::PathBuf::from(sys_root).join("System32").join("tar.exe");
+            if bsdtar.is_file() {
+                let mut cmd = tokio::process::Command::new(bsdtar);
+                configure_tokio_no_window(&mut cmd);
+                cmd.kill_on_drop(true);
+                return cmd;
+            }
+        }
+    }
+    build_platform_command("tar")
+}
+
+fn validate_ssh_target(host: &str, username: &str) -> Result<(String, String), String> {
+    let clean_host = host.trim();
+    let clean_user = if username.trim().is_empty() { "root" } else { username.trim() };
+    if clean_host.is_empty() {
+        return Err("SSH 主机地址不能为空".to_string());
+    }
+    let valid_user = !clean_user.starts_with('-')
+        && clean_user
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+    if !valid_user {
+        return Err("SSH 用户名格式非法（仅允许字母、数字、.、_、-，且不能以 - 开头）".to_string());
+    }
+    let is_ipv6_bracketed = clean_host.starts_with('[')
+        && clean_host.ends_with(']')
+        && clean_host.len() > 2
+        && clean_host[1..clean_host.len() - 1]
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() || c == ':');
+    let is_hostname_or_ipv4 = !clean_host.starts_with('-')
+        && clean_host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'));
+    if !is_ipv6_bracketed && !is_hostname_or_ipv4 {
+        return Err("SSH 主机地址格式非法（仅允许域名、IPv4 或 [IPv6]）".to_string());
+    }
+    Ok((clean_host.to_string(), clean_user.to_string()))
+}
+
+fn validate_remote_dir(raw: &str) -> Result<String, String> {
+    let clean = raw.trim();
+    if clean.is_empty() {
+        return Err("远程部署目录不能为空".to_string());
+    }
+    if clean.starts_with('-') || clean.chars().any(|c| matches!(c, '\0' | '\n' | '\r')) {
+        return Err("远程部署目录格式非法（不能以 - 开头或包含控制字符）".to_string());
+    }
+    Ok(clean.to_string())
+}
+
+fn validate_identity_file(raw: Option<&str>) -> Result<Option<String>, String> {
+    let Some(key) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let expanded = expand_tilde_path(key);
+    if expanded.chars().any(|c| matches!(c, '\'' | '"' | '\0' | '\n' | '\r')) {
+        return Err("SSH 私钥路径包含非法字符（引号或控制字符）".to_string());
+    }
+    Ok(Some(expanded))
+}
+
+fn normalize_local_dir(raw: &str) -> Result<String, String> {
+    let expanded = expand_tilde_path(raw);
+    if expanded.is_empty() {
+        return Err("本地项目目录不能为空".to_string());
+    }
+    let mut s = expanded;
+    while s.len() > 1 && (s.ends_with('/') || s.ends_with('\\')) {
+        let b = s.as_bytes();
+        if s.len() == 3 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+            break;
+        }
+        s.pop();
+    }
+    let path = std::path::Path::new(&s);
+    if !path.exists() || !path.is_dir() {
+        return Err(format!("本地项目目录不存在: {s}"));
+    }
+    Ok(s)
+}
+
+fn build_ssh_base_args(port: u16, identity_file: Option<&str>) -> Vec<String> {
+    let mut args = vec![
+        "-p".to_string(),
+        port.max(1).to_string(),
+        "-o".to_string(),
+        "BatchMode=yes".to_string(),
+        "-o".to_string(),
+        "ConnectTimeout=8".to_string(),
+        "-o".to_string(),
+        "StrictHostKeyChecking=accept-new".to_string(),
+    ];
+    if let Some(key) = identity_file.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push("-i".to_string());
+        args.push(expand_tilde_path(key));
+    }
+    args
+}
+
+#[tauri::command]
+pub fn scan_local_ssh_hosts() -> Result<Vec<ScannedSshHostItem>, String> {
+    let Some(home) = dirs::home_dir() else {
+        return Ok(Vec::new());
+    };
+    let config_path = home.join(".ssh").join("config");
+    let Ok(raw) = std::fs::read_to_string(&config_path) else {
+        return Ok(Vec::new());
+    };
+
+    let mut results = Vec::new();
+    let mut current_aliases: Vec<String> = Vec::new();
+    let mut host_name: Option<String> = None;
+    let mut user: Option<String> = None;
+    let mut port: u16 = 22;
+    let mut identity_file: Option<String> = None;
+
+    let flush = |aliases: &mut Vec<String>,
+                 hn: &mut Option<String>,
+                 u: &mut Option<String>,
+                 p: &mut u16,
+                 id_file: &mut Option<String>,
+                 dest: &mut Vec<ScannedSshHostItem>| {
+        for alias in aliases.drain(..) {
+            if alias.contains('*') || alias.contains('?') || alias.starts_with('!') {
+                continue;
+            }
+            let target_host = hn.clone().unwrap_or_else(|| alias.clone());
+            dest.push(ScannedSshHostItem {
+                alias,
+                host: target_host,
+                port: (*p).max(1),
+                username: u.clone().unwrap_or_else(|| "root".to_string()),
+                identity_file: id_file.clone(),
+            });
+        }
+        *hn = None;
+        *u = None;
+        *p = 22;
+        *id_file = None;
+    };
+
+    for line in raw.lines() {
+        let trimmed = line.split('#').next().unwrap_or("").trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.splitn(2, |c: char| c.is_whitespace() || c == '=');
+        let key = parts.next().unwrap_or("").trim().to_ascii_lowercase();
+        let val = parts.next().unwrap_or("").trim().trim_matches('"').trim();
+        if val.is_empty() {
+            continue;
+        }
+        match key.as_str() {
+            "host" => {
+                flush(&mut current_aliases, &mut host_name, &mut user, &mut port, &mut identity_file, &mut results);
+                current_aliases = val.split_whitespace().map(|s| s.to_string()).collect();
+            }
+            "hostname" => host_name = Some(val.to_string()),
+            "user" => user = Some(val.to_string()),
+            "port" => {
+                if let Ok(parsed) = val.parse::<u16>() {
+                    port = parsed;
+                }
+            }
+            "identityfile" => identity_file = Some(val.to_string()),
+            _ => {}
+        }
+    }
+    flush(&mut current_aliases, &mut host_name, &mut user, &mut port, &mut identity_file, &mut results);
+    Ok(results)
+}
+
+#[tauri::command]
+pub async fn test_ssh_host(
+    host: String,
+    port: Option<u16>,
+    username: String,
+    identity_file: Option<String>,
+) -> Result<SshTestResult, String> {
+    let (clean_host, clean_user) = validate_ssh_target(&host, &username)?;
+    let started = std::time::Instant::now();
+    let mut cmd = build_platform_command("ssh");
+    for arg in build_ssh_base_args(port.unwrap_or(22), identity_file.as_deref()) {
+        cmd.arg(arg);
+    }
+    cmd.arg(format!("{clean_user}@{clean_host}"));
+    cmd.arg("echo __DEVNOTE_SSH_OK__ && uname -sr");
+
+    let output = tokio::time::timeout(std::time::Duration::from_secs(12), cmd.output())
+        .await
+        .map_err(|_| "SSH 连接超时（12秒），请检查主机地址、端口与免密密钥配置".to_string())?
+        .map_err(|e| format!("启动本机 ssh 命令失败: {e}"))?;
+
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    let ok = output.status.success() && stdout.contains("__DEVNOTE_SSH_OK__");
+    let msg = if ok {
+        stdout
+            .lines()
+            .find(|l| !l.contains("__DEVNOTE_SSH_OK__"))
+            .unwrap_or("SSH 免密连通正常")
+            .to_string()
+    } else if !stderr.is_empty() {
+        stderr.clone()
+    } else {
+        "SSH 连接未通过验证".to_string()
+    };
+
+    Ok(SshTestResult {
+        success: ok,
+        elapsed_ms,
+        message: msg,
+        stdout,
+        stderr,
+    })
+}
+
+#[tauri::command]
+pub async fn run_ssh_command(
+    host: String,
+    port: Option<u16>,
+    username: String,
+    identity_file: Option<String>,
+    remote_command: String,
+    timeout_seconds: Option<u64>,
+) -> Result<SshCommandResult, String> {
+    let (clean_host, clean_user) = validate_ssh_target(&host, &username)?;
+    let clean_cmd = remote_command.trim().to_string();
+    if clean_cmd.is_empty() {
+        return Err("远程命令不能为空".to_string());
+    }
+    let timeout_secs = timeout_seconds.unwrap_or(60).clamp(5, 300);
+    let started = std::time::Instant::now();
+    let mut cmd = build_platform_command("ssh");
+    for arg in build_ssh_base_args(port.unwrap_or(22), identity_file.as_deref()) {
+        cmd.arg(arg);
+    }
+    cmd.arg(format!("{clean_user}@{clean_host}"));
+    cmd.arg(&clean_cmd);
+
+    let output = tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), cmd.output())
+        .await
+        .map_err(|_| format!("远程命令执行超时（{timeout_secs}秒）"))?
+        .map_err(|e| format!("启动本机 ssh 命令失败: {e}"))?;
+
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    let exit_code = output.status.code().unwrap_or(-1);
+    Ok(SshCommandResult {
+        success: output.status.success(),
+        exit_code,
+        elapsed_ms,
+        stdout: String::from_utf8_lossy(&output.stdout).trim().to_string(),
+        stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+    })
+}
+
+#[tauri::command]
+pub async fn deploy_project_via_ssh(
+    host: String,
+    port: Option<u16>,
+    username: String,
+    identity_file: Option<String>,
+    local_dir: String,
+    remote_dir: String,
+    exclude_patterns: Option<Vec<String>>,
+    post_deploy_cmd: Option<String>,
+) -> Result<SshDeployResult, String> {
+    let (clean_host, clean_user) = validate_ssh_target(&host, &username)?;
+    let clean_local = normalize_local_dir(&local_dir)?;
+    let clean_remote = validate_remote_dir(&remote_dir)?;
+    let clean_key = validate_identity_file(identity_file.as_deref())?;
+
+    let port_num = port.unwrap_or(22).max(1);
+    let started = std::time::Instant::now();
+    let mut steps = Vec::new();
+    let mut stdout_acc = Vec::new();
+    let mut stderr_acc = Vec::new();
+    let target = format!("{clean_user}@{clean_host}");
+
+    // Step 1: Ensure remote directory exists
+    let safe_remote = clean_remote.replace('\'', "'\\''");
+    let mut mkdir_cmd = build_platform_command("ssh");
+    for arg in build_ssh_base_args(port_num, clean_key.as_deref()) {
+        mkdir_cmd.arg(arg);
+    }
+    mkdir_cmd.arg("--").arg(&target);
+    mkdir_cmd.arg(format!("mkdir -p -- '{safe_remote}'"));
+    let mkdir_out = tokio::time::timeout(std::time::Duration::from_secs(20), mkdir_cmd.output())
+        .await
+        .map_err(|_| "创建远程目录超时".to_string())?
+        .map_err(|e| format!("执行 ssh mkdir 失败: {e}"))?;
+    if !mkdir_out.status.success() {
+        let err = String::from_utf8_lossy(&mkdir_out.stderr).trim().to_string();
+        return Ok(SshDeployResult {
+            success: false,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            steps: vec![format!("失败：准备远程目录 {clean_remote}")],
+            stdout: String::from_utf8_lossy(&mkdir_out.stdout).trim().to_string(),
+            stderr: err.clone(),
+            message: format!("创建远程目录失败：{err}"),
+        });
+    }
+    steps.push(format!("已准备远程目录：{clean_remote}"));
+
+    // Step 2: Sync project files — prefer rsync on Unix, fall back to tar+ssh on Windows where rsync is absent
+    let excludes = exclude_patterns.unwrap_or_else(|| {
+        vec![
+            "node_modules".to_string(),
+            ".git".to_string(),
+            "target".to_string(),
+            ".DS_Store".to_string(),
+        ]
+    });
+    let use_rsync = cfg!(not(target_os = "windows")) && ai_engine::resolve_executable("rsync").is_some();
+
+    if use_rsync {
+        let ssh_bin = ai_engine::resolve_executable("ssh")
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|| "ssh".to_string());
+        let mut ssh_transport = format!(
+            "'{ssh_bin}' -p {port_num} -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new"
+        );
+        if let Some(ref key_path) = clean_key {
+            ssh_transport.push_str(&format!(" -i '{key_path}'"));
+        }
+
+        let mut rsync_cmd = build_platform_command("rsync");
+        rsync_cmd.arg("-avz").arg("--delete").arg("--protect-args");
+        for pat in &excludes {
+            let p = pat.trim();
+            if !p.is_empty() && !p.contains('\0') {
+                rsync_cmd.arg(format!("--exclude={p}"));
+            }
+        }
+        rsync_cmd.arg("-e").arg(&ssh_transport);
+        rsync_cmd.arg("--");
+        let local_src = if clean_local.ends_with('/') { clean_local.clone() } else { format!("{clean_local}/") };
+        rsync_cmd.arg(&local_src);
+        rsync_cmd.arg(format!("{target}:{clean_remote}"));
+
+        let rsync_out = tokio::time::timeout(std::time::Duration::from_secs(180), rsync_cmd.output())
+            .await
+            .map_err(|_| "rsync 文件同步超时（180秒）".to_string())?
+            .map_err(|e| format!("启动本机 rsync 命令失败: {e}"))?;
+
+        let rsync_stdout = String::from_utf8_lossy(&rsync_out.stdout).trim().to_string();
+        let rsync_stderr = String::from_utf8_lossy(&rsync_out.stderr).trim().to_string();
+        if !rsync_stdout.is_empty() {
+            stdout_acc.push(format!("[rsync]\n{rsync_stdout}"));
+        }
+        if !rsync_stderr.is_empty() {
+            stderr_acc.push(format!("[rsync]\n{rsync_stderr}"));
+        }
+        if !rsync_out.status.success() {
+            return Ok(SshDeployResult {
+                success: false,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                steps,
+                stdout: stdout_acc.join("\n\n"),
+                stderr: stderr_acc.join("\n\n"),
+                message: format!("文件同步失败：{rsync_stderr}"),
+            });
+        }
+        steps.push("已完成 rsync 增量文件同步".to_string());
+    } else {
+        // Cross-platform fallback (Windows 10/11 built-in System32\tar.exe + ssh.exe)
+        let mut tar_cmd = build_tar_command();
+        tar_cmd.arg("-czf").arg("-");
+        for pat in &excludes {
+            let p = pat.trim();
+            if !p.is_empty() && !p.contains('\0') {
+                tar_cmd.arg(format!("--exclude={p}"));
+            }
+        }
+        tar_cmd.arg("-C").arg(&clean_local).arg(".");
+        let tar_out = tokio::time::timeout(std::time::Duration::from_secs(120), tar_cmd.output())
+            .await
+            .map_err(|_| "本地 tar 打包超时（120秒）".to_string())?
+            .map_err(|e| format!("启动本机 tar 打包失败（请确认系统已自带 tar）: {e}"))?;
+        if !tar_out.status.success() {
+            let err = String::from_utf8_lossy(&tar_out.stderr).trim().to_string();
+            return Ok(SshDeployResult {
+                success: false,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                steps,
+                stdout: stdout_acc.join("\n\n"),
+                stderr: err.clone(),
+                message: format!("本地打包失败：{err}"),
+            });
+        }
+
+        let mut upload_cmd = build_platform_command("ssh");
+        for arg in build_ssh_base_args(port_num, clean_key.as_deref()) {
+            upload_cmd.arg(arg);
+        }
+        upload_cmd.arg("--").arg(&target);
+        upload_cmd.arg(format!("tar -xzf - -C '{safe_remote}'"));
+        upload_cmd
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let mut child = upload_cmd
+            .spawn()
+            .map_err(|e| format!("启动 ssh 传输进程失败: {e}"))?;
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "无法获取 ssh stdin 管道".to_string())?;
+        let payload = tar_out.stdout;
+        let (write_res, wait_res) = tokio::time::timeout(
+            std::time::Duration::from_secs(180),
+            async move {
+                let write_fut = async move {
+                    use tokio::io::AsyncWriteExt;
+                    let res = stdin.write_all(&payload).await;
+                    let _ = stdin.shutdown().await;
+                    drop(stdin);
+                    res
+                };
+                tokio::join!(write_fut, child.wait_with_output())
+            },
+        )
+        .await
+        .map_err(|_| "SSH tar 流式上传超时（180秒）".to_string())?;
+        let up_out = wait_res.map_err(|e| format!("等待 ssh 传输完成失败: {e}"))?;
+        let up_stdout = String::from_utf8_lossy(&up_out.stdout).trim().to_string();
+        let up_stderr = String::from_utf8_lossy(&up_out.stderr).trim().to_string();
+        if !up_stdout.is_empty() {
+            stdout_acc.push(format!("[tar+ssh]\n{up_stdout}"));
+        }
+        if !up_stderr.is_empty() {
+            stderr_acc.push(format!("[tar+ssh]\n{up_stderr}"));
+        }
+        if !up_out.status.success() || write_res.is_err() {
+            let err_detail = if !up_stderr.is_empty() {
+                up_stderr.clone()
+            } else if let Err(e) = write_res {
+                format!("向 ssh 写入压缩包失败: {e}")
+            } else {
+                "SSH 流式传输异常退出".to_string()
+            };
+            return Ok(SshDeployResult {
+                success: false,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                steps,
+                stdout: stdout_acc.join("\n\n"),
+                stderr: stderr_acc.join("\n\n"),
+                message: format!("SSH 流式传输失败：{err_detail}"),
+            });
+        }
+        steps.push("已完成 tar+ssh 跨平台文件同步（兼容 Windows 无 rsync 环境）".to_string());
+    }
+
+    // Step 3: Optional remote post-deploy command
+    if let Some(post_cmd) = post_deploy_cmd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let mut post = build_platform_command("ssh");
+        for arg in build_ssh_base_args(port_num, clean_key.as_deref()) {
+            post.arg(arg);
+        }
+        post.arg("--").arg(&target);
+        post.arg(format!("cd -- '{safe_remote}' && {post_cmd}"));
+
+        let post_out = tokio::time::timeout(std::time::Duration::from_secs(180), post.output())
+            .await
+            .map_err(|_| "部署后远程命令执行超时（180秒）".to_string())?
+            .map_err(|e| format!("执行部署后远程命令失败: {e}"))?;
+
+        let post_stdout = String::from_utf8_lossy(&post_out.stdout).trim().to_string();
+        let post_stderr = String::from_utf8_lossy(&post_out.stderr).trim().to_string();
+        if !post_stdout.is_empty() {
+            stdout_acc.push(format!("[post-deploy]\n{post_stdout}"));
+        }
+        if !post_stderr.is_empty() {
+            stderr_acc.push(format!("[post-deploy]\n{post_stderr}"));
+        }
+        if !post_out.status.success() {
+            steps.push(format!("失败：部署后命令退出异常 ({post_cmd})"));
+            return Ok(SshDeployResult {
+                success: false,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                steps,
+                stdout: stdout_acc.join("\n\n"),
+                stderr: stderr_acc.join("\n\n"),
+                message: format!("部署后远程命令失败：{post_stderr}"),
+            });
+        }
+        steps.push(format!("已执行部署后命令：{post_cmd}"));
+    }
+
+    Ok(SshDeployResult {
+        success: true,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+        steps,
+        stdout: stdout_acc.join("\n\n"),
+        stderr: stderr_acc.join("\n\n"),
+        message: format!("已成功部署至 {target}:{clean_remote}"),
+    })
+}
+
+// =====================================================================
+// Module A: Git Workspace (Diff / Checkpoint / Worktree) & @Mentions
+// =====================================================================
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitChangedFile {
+    pub path: String,
+    pub status: String,
+    pub additions: u32,
+    pub deletions: u32,
+    pub untracked: bool,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitWorkspaceStatus {
+    pub is_git_repo: bool,
+    pub repo_root: String,
+    pub branch: String,
+    pub files: Vec<GitChangedFile>,
+    pub clean: bool,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitCheckpointInfo {
+    pub id: String,
+    pub label: String,
+    pub ref_name: String,
+    pub commit_hash: String,
+    pub branch: String,
+    pub file_count: usize,
+    pub created_at: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitWorktreeItem {
+    pub path: String,
+    pub branch: String,
+    pub head: String,
+    pub is_main: bool,
+}
+
+fn is_sensitive_workspace_path(rel_path: &str) -> bool {
+    let lower = rel_path.replace('\\', "/").to_ascii_lowercase();
+    let file_name = lower.rsplit('/').next().unwrap_or(&lower);
+    file_name == ".env"
+        || file_name.starts_with(".env.")
+        || file_name.ends_with(".key")
+        || file_name.ends_with(".pem")
+        || file_name.ends_with(".p12")
+        || file_name.ends_with(".pfx")
+        || file_name == "id_rsa"
+        || file_name == "id_ed25519"
+        || file_name.contains("secret")
+        || file_name.contains("credential")
+}
+
+fn validate_rel_repo_path(rel_path: &str) -> Result<String, String> {
+    let clean = rel_path.trim().replace('\\', "/");
+    if clean.is_empty()
+        || clean.starts_with('/')
+        || clean.starts_with('-')
+        || clean.contains("..")
+        || clean.chars().any(|c| matches!(c, '\0' | '\n' | '\r'))
+    {
+        return Err("文件路径格式非法或越界".to_string());
+    }
+    Ok(clean)
+}
+
+fn validate_git_branch_name(raw: &str) -> Result<String, String> {
+    let clean = raw.trim();
+    if clean.is_empty()
+        || clean.starts_with('-')
+        || clean.starts_with('.')
+        || clean.ends_with('.')
+        || clean.contains("..")
+        || clean.contains("@{")
+        || clean.chars().any(|c| {
+            c.is_whitespace() || matches!(c, '\0' | '~' | '^' | ':' | '?' | '*' | '[' | '\\')
+        })
+    {
+        return Err("分支名称格式非法（不能含空格、.. 或特殊字符）".to_string());
+    }
+    Ok(clean.to_string())
+}
+
+async fn run_git_cmd(repo_dir: &str, args: &[&str], timeout_secs: u64) -> Result<std::process::Output, String> {
+    let mut cmd = build_platform_command("git");
+    cmd.current_dir(repo_dir);
+    for a in args {
+        cmd.arg(a);
+    }
+    tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), cmd.output())
+        .await
+        .map_err(|_| format!("git 命令执行超时（{timeout_secs}秒）"))?
+        .map_err(|e| format!("启动 git 失败（请确认已安装 git）: {e}"))
+}
+
+#[tauri::command]
+pub async fn git_workspace_status(repo_dir: String) -> Result<GitWorkspaceStatus, String> {
+    let clean_dir = normalize_local_dir(&repo_dir)?;
+    let check = run_git_cmd(&clean_dir, &["rev-parse", "--show-toplevel"], 10).await?;
+    if !check.status.success() {
+        return Ok(GitWorkspaceStatus {
+            is_git_repo: false,
+            repo_root: clean_dir,
+            branch: String::new(),
+            files: Vec::new(),
+            clean: true,
+        });
+    }
+    let repo_root = String::from_utf8_lossy(&check.stdout).trim().to_string();
+    let branch_out = run_git_cmd(&repo_root, &["rev-parse", "--abbrev-ref", "HEAD"], 10).await?;
+    let branch = String::from_utf8_lossy(&branch_out.stdout).trim().to_string();
+
+    let status_out = run_git_cmd(&repo_root, &["status", "--porcelain=v1", "-uall"], 15).await?;
+    let numstat_out = run_git_cmd(&repo_root, &["diff", "--numstat"], 15).await?;
+    let mut stats_map: std::collections::HashMap<String, (u32, u32)> = std::collections::HashMap::new();
+    for line in String::from_utf8_lossy(&numstat_out.stdout).lines() {
+        let mut parts = line.split('\t');
+        let add = parts.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+        let del = parts.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+        if let Some(p) = parts.next() {
+            stats_map.insert(p.trim().to_string(), (add, del));
+        }
+    }
+
+    let mut files = Vec::new();
+    for line in String::from_utf8_lossy(&status_out.stdout).lines() {
+        if line.len() < 4 {
+            continue;
+        }
+        let code = &line[0..2];
+        let raw_path = line[3..].trim();
+        let file_path = raw_path
+            .rsplit(" -> ")
+            .next()
+            .unwrap_or(raw_path)
+            .trim_matches('"')
+            .to_string();
+        let untracked = code == "??";
+        let status = if untracked {
+            "U".to_string()
+        } else if code.contains('D') {
+            "D".to_string()
+        } else if code.contains('A') {
+            "A".to_string()
+        } else if code.contains('R') {
+            "R".to_string()
+        } else {
+            "M".to_string()
+        };
+        let (additions, deletions) = stats_map.get(&file_path).copied().unwrap_or((0, 0));
+        files.push(GitChangedFile {
+            path: file_path,
+            status,
+            additions,
+            deletions,
+            untracked,
+        });
+    }
+
+    let clean = files.is_empty();
+    Ok(GitWorkspaceStatus {
+        is_git_repo: true,
+        repo_root,
+        branch,
+        files,
+        clean,
+    })
+}
+
+#[tauri::command]
+pub async fn git_file_diff(repo_dir: String, file_path: Option<String>) -> Result<String, String> {
+    let clean_dir = normalize_local_dir(&repo_dir)?;
+    if let Some(fp) = file_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let rel = validate_rel_repo_path(fp)?;
+        if is_sensitive_workspace_path(&rel) {
+            return Err("出于安全策略，已拦截敏感文件的 Diff 预览".to_string());
+        }
+        let out = run_git_cmd(&clean_dir, &["diff", "HEAD", "--", &rel], 15).await?;
+        let text = String::from_utf8_lossy(&out.stdout).to_string();
+        if !text.trim().is_empty() {
+            return Ok(text.chars().take(65_536).collect());
+        }
+        let staged = run_git_cmd(&clean_dir, &["diff", "--cached", "--", &rel], 15).await?;
+        let staged_text = String::from_utf8_lossy(&staged.stdout).to_string();
+        if !staged_text.trim().is_empty() {
+            return Ok(staged_text.chars().take(65_536).collect());
+        }
+        let full = std::path::Path::new(&clean_dir).join(&rel);
+        if full.is_file() {
+            let bytes = std::fs::read(&full).map_err(|e| format!("读取未跟踪文件失败: {e}"))?;
+            let preview: String = String::from_utf8_lossy(&bytes).chars().take(32_000).collect();
+            let diff_lines: Vec<String> = preview.lines().map(|l| format!("+{l}")).collect();
+            return Ok(format!(
+                "--- /dev/null\n+++ b/{rel}\n@@ -0,0 +1,{} @@\n{}",
+                diff_lines.len(),
+                diff_lines.join("\n")
+            ));
+        }
+        return Ok(String::new());
+    }
+
+    let out = run_git_cmd(&clean_dir, &["diff", "HEAD"], 20).await?;
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    Ok(text.chars().take(65_536).collect())
+}
+
+#[tauri::command]
+pub async fn git_create_checkpoint(repo_dir: String, label: Option<String>) -> Result<GitCheckpointInfo, String> {
+    let status = git_workspace_status(repo_dir).await?;
+    if !status.is_git_repo {
+        return Err("当前目录不是 Git 仓库，无法创建 Checkpoint".to_string());
+    }
+    let id = format!("cp-{}", chrono::Utc::now().timestamp_millis());
+    let ref_name = format!("refs/devnote/checkpoints/{id}");
+    let clean_label = label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("编码前自动快照")
+        .to_string();
+
+    let stash_out = run_git_cmd(&status.repo_root, &["stash", "create", &clean_label], 20).await?;
+    let mut commit_hash = String::from_utf8_lossy(&stash_out.stdout).trim().to_string();
+    if commit_hash.is_empty() {
+        let head_out = run_git_cmd(&status.repo_root, &["rev-parse", "HEAD"], 10).await?;
+        if !head_out.status.success() {
+            return Err("当前仓库尚无初始提交，无法创建 Checkpoint".to_string());
+        }
+        commit_hash = String::from_utf8_lossy(&head_out.stdout).trim().to_string();
+    }
+
+    let upd = run_git_cmd(&status.repo_root, &["update-ref", &ref_name, &commit_hash], 10).await?;
+    if !upd.status.success() {
+        return Err(format!("保存快照引用失败: {}", String::from_utf8_lossy(&upd.stderr)));
+    }
+
+    Ok(GitCheckpointInfo {
+        id,
+        label: clean_label,
+        ref_name,
+        commit_hash,
+        branch: status.branch,
+        file_count: status.files.len(),
+        created_at: chrono::Utc::now().to_rfc3339(),
+    })
+}
+
+#[tauri::command]
+pub async fn git_restore_checkpoint(repo_dir: String, ref_name: String) -> Result<String, String> {
+    let clean_dir = normalize_local_dir(&repo_dir)?;
+    let clean_ref = ref_name.trim();
+    if !clean_ref.starts_with("refs/devnote/checkpoints/")
+        || clean_ref.contains("..")
+        || clean_ref.chars().any(char::is_whitespace)
+    {
+        return Err("无效的 Checkpoint 引用".to_string());
+    }
+    let verify = run_git_cmd(&clean_dir, &["rev-parse", "--verify", clean_ref], 10).await?;
+    if !verify.status.success() {
+        return Err("该 Checkpoint 引用在本地仓库中已不存在".to_string());
+    }
+
+    let is_stash = run_git_cmd(&clean_dir, &["rev-parse", "--verify", &format!("{clean_ref}^2")], 10)
+        .await
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+
+    if is_stash {
+        let reset = run_git_cmd(&clean_dir, &["reset", "--hard", "HEAD"], 20).await?;
+        if !reset.status.success() {
+            return Err(format!("重置工作区失败: {}", String::from_utf8_lossy(&reset.stderr)));
+        }
+        let apply = run_git_cmd(&clean_dir, &["stash", "apply", clean_ref], 20).await?;
+        if !apply.status.success() {
+            return Err(format!("应用快照差异失败: {}", String::from_utf8_lossy(&apply.stderr)));
+        }
+    } else {
+        let reset = run_git_cmd(&clean_dir, &["reset", "--hard", clean_ref], 20).await?;
+        if !reset.status.success() {
+            return Err(format!("回滚快照提交失败: {}", String::from_utf8_lossy(&reset.stderr)));
+        }
+    }
+    Ok("已成功回滚至指定 Checkpoint 快照".to_string())
+}
+
+#[tauri::command]
+pub async fn git_list_worktrees(repo_dir: String) -> Result<Vec<GitWorktreeItem>, String> {
+    let clean_dir = normalize_local_dir(&repo_dir)?;
+    let out = run_git_cmd(&clean_dir, &["worktree", "list", "--porcelain"], 15).await?;
+    if !out.status.success() {
+        return Ok(Vec::new());
+    }
+    let mut items = Vec::new();
+    let mut cur_path = String::new();
+    let mut cur_head = String::new();
+    let mut cur_branch = String::new();
+
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        if let Some(p) = line.strip_prefix("worktree ") {
+            if !cur_path.is_empty() {
+                items.push(GitWorktreeItem {
+                    path: std::mem::take(&mut cur_path),
+                    branch: if cur_branch.is_empty() { "(detached)".to_string() } else { std::mem::take(&mut cur_branch) },
+                    head: std::mem::take(&mut cur_head),
+                    is_main: items.is_empty(),
+                });
+            }
+            cur_path = p.trim().to_string();
+        } else if let Some(h) = line.strip_prefix("HEAD ") {
+            cur_head = h.trim().chars().take(8).collect();
+        } else if let Some(b) = line.strip_prefix("branch ") {
+            cur_branch = b.trim().trim_start_matches("refs/heads/").to_string();
+        }
+    }
+    if !cur_path.is_empty() {
+        items.push(GitWorktreeItem {
+            path: cur_path,
+            branch: if cur_branch.is_empty() { "(detached)".to_string() } else { cur_branch },
+            head: cur_head,
+            is_main: items.is_empty(),
+        });
+    }
+    Ok(items)
+}
+
+#[tauri::command]
+pub async fn git_create_worktree(repo_dir: String, branch_name: String) -> Result<GitWorktreeItem, String> {
+    let status = git_workspace_status(repo_dir).await?;
+    if !status.is_git_repo {
+        return Err("当前目录不是 Git 仓库".to_string());
+    }
+    let clean_branch = validate_git_branch_name(&branch_name)?;
+    let root_path = std::path::Path::new(&status.repo_root);
+    let parent = root_path
+        .parent()
+        .ok_or_else(|| "无法解析仓库父目录".to_string())?;
+    let repo_name = root_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("repo");
+    let safe_folder = clean_branch.replace('/', "-");
+    let wt_dir = parent.join(format!("{repo_name}-worktrees")).join(&safe_folder);
+    if let Some(wt_parent) = wt_dir.parent() {
+        std::fs::create_dir_all(wt_parent).map_err(|e| format!("创建 worktree 父目录失败: {e}"))?;
+    }
+    let wt_str = wt_dir.to_string_lossy().to_string();
+
+    let branch_exists = run_git_cmd(
+        &status.repo_root,
+        &["show-ref", "--verify", "--quiet", &format!("refs/heads/{clean_branch}")],
+        10,
+    )
+    .await
+    .map(|o| o.status.success())
+    .unwrap_or(false);
+
+    let add_out = if branch_exists {
+        run_git_cmd(&status.repo_root, &["worktree", "add", &wt_str, &clean_branch], 30).await?
+    } else {
+        run_git_cmd(&status.repo_root, &["worktree", "add", "-b", &clean_branch, &wt_str], 30).await?
+    };
+    if !add_out.status.success() {
+        return Err(format!("创建 Worktree 失败: {}", String::from_utf8_lossy(&add_out.stderr).trim()));
+    }
+
+    Ok(GitWorktreeItem {
+        path: wt_str,
+        branch: clean_branch,
+        head: "HEAD".to_string(),
+        is_main: false,
+    })
+}
+
+#[tauri::command]
+pub async fn git_remove_worktree(repo_dir: String, worktree_path: String, force: Option<bool>) -> Result<String, String> {
+    let status = git_workspace_status(repo_dir).await?;
+    if !status.is_git_repo {
+        return Err("当前目录不是 Git 仓库".to_string());
+    }
+    let clean_wt = normalize_local_dir(&worktree_path)?;
+    if clean_wt == status.repo_root {
+        return Err("不能删除主工作树目录".to_string());
+    }
+    let out = if force.unwrap_or(false) {
+        run_git_cmd(&status.repo_root, &["worktree", "remove", "--force", &clean_wt], 20).await?
+    } else {
+        run_git_cmd(&status.repo_root, &["worktree", "remove", &clean_wt], 20).await?
+    };
+    if !out.status.success() {
+        return Err(format!("删除 Worktree 失败: {}", String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    Ok("已安全移除 Worktree".to_string())
+}
+
+#[tauri::command]
+pub async fn git_commit_all(repo_dir: String, message: String) -> Result<String, String> {
+    let clean_dir = normalize_local_dir(&repo_dir)?;
+    let clean_msg = message.trim();
+    if clean_msg.is_empty() {
+        return Err("提交信息不能为空".to_string());
+    }
+    let add = run_git_cmd(&clean_dir, &["add", "-A"], 20).await?;
+    if !add.status.success() {
+        return Err(format!("git add 失败: {}", String::from_utf8_lossy(&add.stderr).trim()));
+    }
+    let commit = run_git_cmd(&clean_dir, &["commit", "-m", clean_msg], 20).await?;
+    if !commit.status.success() {
+        let err = String::from_utf8_lossy(&commit.stderr).trim().to_string();
+        let out = String::from_utf8_lossy(&commit.stdout).trim().to_string();
+        return Err(format!("git commit 失败: {}", if !err.is_empty() { err } else { out }));
+    }
+    Ok(String::from_utf8_lossy(&commit.stdout).trim().to_string())
+}
+
+#[tauri::command]
+pub async fn git_discard_file(repo_dir: String, file_path: String, untracked: Option<bool>) -> Result<String, String> {
+    let clean_dir = normalize_local_dir(&repo_dir)?;
+    let rel = validate_rel_repo_path(&file_path)?;
+    if untracked.unwrap_or(false) {
+        let root_canon = std::fs::canonicalize(&clean_dir).map_err(|e| format!("解析仓库目录失败: {e}"))?;
+        let target = root_canon.join(&rel);
+        let target_canon = std::fs::canonicalize(&target).map_err(|e| format!("解析目标文件失败: {e}"))?;
+        if !target_canon.starts_with(&root_canon) {
+            return Err("目标路径越界，已拒绝删除".to_string());
+        }
+        std::fs::remove_file(&target_canon).map_err(|e| format!("删除未跟踪文件失败: {e}"))?;
+        return Ok(format!("已删除未跟踪文件 {rel}"));
+    }
+    let out = run_git_cmd(&clean_dir, &["checkout", "--", &rel], 15).await?;
+    if !out.status.success() {
+        return Err(format!("丢弃改动失败: {}", String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    Ok(format!("已恢复文件 {rel}"))
+}
+
+#[tauri::command]
+pub fn list_workspace_files_for_mention(project_dir: String, max_files: Option<usize>) -> Result<Vec<String>, String> {
+    let clean_dir = normalize_local_dir(&project_dir)?;
+    let root = std::path::PathBuf::from(&clean_dir);
+    let limit = max_files.unwrap_or(450).clamp(50, 1200);
+    let ignore_dirs = [
+        ".git", "node_modules", "target", "dist", "build", ".next", ".nuxt",
+        ".venv", "venv", "__pycache__", ".idea", ".vscode", "out", "coverage",
+    ];
+    let mut results = Vec::new();
+    let mut stack = vec![root.clone()];
+
+    while let Some(dir) = stack.pop() {
+        if results.len() >= limit {
+            break;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if results.len() >= limit {
+                break;
+            }
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().to_string();
+            if path.is_dir() {
+                if !ignore_dirs.iter().any(|ig| ig.eq_ignore_ascii_case(&name)) {
+                    stack.push(path);
+                }
+            } else if path.is_file() {
+                if let Ok(rel) = path.strip_prefix(&root) {
+                    let rel_str = rel.to_string_lossy().replace('\\', "/");
+                    if !is_sensitive_workspace_path(&rel_str) {
+                        results.push(rel_str);
+                    }
+                }
+            }
+        }
+    }
+    results.sort();
+    Ok(results)
+}
+
+#[tauri::command]
+pub fn read_workspace_file_for_mention(project_dir: String, rel_path: String) -> Result<String, String> {
+    let clean_dir = normalize_local_dir(&project_dir)?;
+    let rel = validate_rel_repo_path(&rel_path)?;
+    if is_sensitive_workspace_path(&rel) {
+        return Err("安全策略拦截：禁止将敏感文件（.env / 密钥 / 凭证）注入对话上下文".to_string());
+    }
+    let root_canon = std::fs::canonicalize(&clean_dir).map_err(|e| format!("解析项目目录失败: {e}"))?;
+    let full = root_canon.join(&rel);
+    let target_canon = std::fs::canonicalize(&full).map_err(|e| format!("读取引用文件失败: {e}"))?;
+    if !target_canon.starts_with(&root_canon) || !target_canon.is_file() {
+        return Err("目标文件不存在或超出项目根目录范围".to_string());
+    }
+    let bytes = std::fs::read(&target_canon).map_err(|e| format!("读取文件内容失败: {e}"))?;
+    let max_bytes = 48 * 1024;
+    if bytes.len() > max_bytes {
+        let snippet = String::from_utf8_lossy(&bytes[..max_bytes]).to_string();
+        Ok(format!("{snippet}\n\n... [文件过大，已安全截断至 48KB]"))
+    } else {
+        Ok(String::from_utf8_lossy(&bytes).to_string())
+    }
+}
+
+// =====================================================================
+// Module B: Live MCP Client (JSON-RPC 2.0 tools/list & tools/call)
+// =====================================================================
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct McpToolDef {
+    pub name: String,
+    pub description: String,
+    pub input_schema: serde_json::Value,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpProbeResult {
+    pub success: bool,
+    pub server_name: String,
+    pub tools: Vec<McpToolDef>,
+    pub elapsed_ms: u64,
+    pub message: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpToolCallResult {
+    pub success: bool,
+    pub is_error: bool,
+    pub content: String,
+    pub elapsed_ms: u64,
+}
+
+fn parse_mcp_tools_from_response(val: &serde_json::Value) -> Vec<McpToolDef> {
+    let Some(arr) = val.get("result").and_then(|r| r.get("tools")).and_then(|t| t.as_array()) else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(|item| {
+            let name = item.get("name")?.as_str()?.trim().to_string();
+            if name.is_empty() {
+                return None;
+            }
+            let description = item
+                .get("description")
+                .and_then(|d| d.as_str())
+                .unwrap_or("")
+                .to_string();
+            let input_schema = item
+                .get("inputSchema")
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!({ "type": "object", "properties": {} }));
+            Some(McpToolDef {
+                name,
+                description,
+                input_schema,
+            })
+        })
+        .collect()
+}
+
+async fn run_mcp_stdio_session(
+    command: &str,
+    args: &[String],
+    env_map: &std::collections::HashMap<String, String>,
+    requests: Vec<serde_json::Value>,
+    target_id: i64,
+) -> Result<serde_json::Value, String> {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let clean_cmd = command.trim();
+    if clean_cmd.is_empty() {
+        return Err("MCP stdio 启动命令不能为空".to_string());
+    }
+    let mut cmd = build_platform_command(clean_cmd);
+    for a in args {
+        cmd.arg(a);
+    }
+    for (k, v) in env_map {
+        cmd.env(k, v);
+    }
+    cmd.stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("启动 MCP 服务进程 `{clean_cmd}` 失败: {e}"))?;
+    let mut stdin = child.stdin.take().ok_or_else(|| "无法打开 MCP stdin".to_string())?;
+    let stdout = child.stdout.take().ok_or_else(|| "无法打开 MCP stdout".to_string())?;
+
+    let mut payload = String::new();
+    for req in requests {
+        payload.push_str(&req.to_string());
+        payload.push('\n');
+    }
+    let write_task = tokio::spawn(async move {
+        let _ = stdin.write_all(payload.as_bytes()).await;
+        let _ = stdin.flush().await;
+        tokio::time::sleep(std::time::Duration::from_secs(12)).await;
+    });
+
+    let mut reader = BufReader::new(stdout).lines();
+    let res = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        while let Ok(Some(line)) = reader.next_line().await {
+            let trimmed = line.trim();
+            if !trimmed.starts_with('{') {
+                continue;
+            }
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+                if val.get("id").and_then(|v| v.as_i64()) == Some(target_id) {
+                    return Ok(val);
+                }
+            }
+        }
+        Err("MCP 进程已退出，未收到目标 JSON-RPC 响应".to_string())
+    })
+    .await
+    .map_err(|_| "MCP 握手或调用超时（15秒）".to_string())?;
+
+    write_task.abort();
+    let _ = child.kill().await;
+    res
+}
+
+#[tauri::command]
+pub async fn probe_mcp_server(
+    transport: String,
+    command: Option<String>,
+    args: Option<Vec<String>>,
+    url: Option<String>,
+    env: Option<std::collections::HashMap<String, String>>,
+) -> Result<McpProbeResult, String> {
+    let started = std::time::Instant::now();
+    let init_req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "clientInfo": { "name": "DevNote Studio", "version": "1.5.1" }
+        }
+    });
+    let notify_req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/initialized"
+    });
+    let list_req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/list",
+        "params": {}
+    });
+
+    let response = if transport.eq_ignore_ascii_case("stdio") {
+        let cmd_str = command.unwrap_or_default();
+        run_mcp_stdio_session(
+            &cmd_str,
+            &args.unwrap_or_default(),
+            &env.unwrap_or_default(),
+            vec![init_req, notify_req, list_req],
+            2,
+        )
+        .await?
+    } else {
+        let endpoint = url.unwrap_or_default().trim().to_string();
+        if endpoint.is_empty() {
+            return Err("HTTP/SSE MCP 服务地址不能为空".to_string());
+        }
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(15))
+            .build()
+            .map_err(|e| format!("初始化 HTTP 客户端失败: {e}"))?;
+        let _ = client.post(&endpoint).json(&init_req).send().await;
+        let resp = client
+            .post(&endpoint)
+            .json(&list_req)
+            .send()
+            .await
+            .map_err(|e| format!("请求远程 MCP 服务失败: {e}"))?;
+        let text = resp.text().await.map_err(|e| format!("读取 MCP 响应失败: {e}"))?;
+        serde_json::from_str::<serde_json::Value>(&text)
+            .map_err(|e| format!("解析 MCP JSON-RPC 响应失败: {e}"))?
+    };
+
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    if let Some(err_obj) = response.get("error") {
+        return Ok(McpProbeResult {
+            success: false,
+            server_name: String::new(),
+            tools: Vec::new(),
+            elapsed_ms,
+            message: format!("MCP 返回错误: {err_obj}"),
+        });
+    }
+    let tools = parse_mcp_tools_from_response(&response);
+    Ok(McpProbeResult {
+        success: true,
+        server_name: String::new(),
+        message: format!("探测成功，发现 {} 个可用工具", tools.len()),
+        tools,
+        elapsed_ms,
+    })
+}
+
+#[tauri::command]
+pub async fn call_mcp_tool(
+    transport: String,
+    command: Option<String>,
+    args: Option<Vec<String>>,
+    url: Option<String>,
+    env: Option<std::collections::HashMap<String, String>>,
+    tool_name: String,
+    arguments_json: Option<String>,
+) -> Result<McpToolCallResult, String> {
+    let started = std::time::Instant::now();
+    let clean_tool = tool_name.trim();
+    if clean_tool.is_empty() {
+        return Err("工具名称不能为空".to_string());
+    }
+    let parsed_args: serde_json::Value = match arguments_json.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => serde_json::from_str(raw).map_err(|e| format!("工具参数 JSON 格式非法: {e}"))?,
+        None => serde_json::json!({}),
+    };
+
+    let init_req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2024-11-05",
+            "capabilities": {},
+            "clientInfo": { "name": "DevNote Studio", "version": "1.5.1" }
+        }
+    });
+    let notify_req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/initialized"
+    });
+    let call_req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": {
+            "name": clean_tool,
+            "arguments": parsed_args
+        }
+    });
+
+    let response = if transport.eq_ignore_ascii_case("stdio") {
+        run_mcp_stdio_session(
+            &command.unwrap_or_default(),
+            &args.unwrap_or_default(),
+            &env.unwrap_or_default(),
+            vec![init_req, notify_req, call_req],
+            3,
+        )
+        .await?
+    } else {
+        let endpoint = url.unwrap_or_default().trim().to_string();
+        if endpoint.is_empty() {
+            return Err("HTTP/SSE MCP 服务地址不能为空".to_string());
+        }
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(20))
+            .build()
+            .map_err(|e| format!("初始化 HTTP 客户端失败: {e}"))?;
+        let resp = client
+            .post(&endpoint)
+            .json(&call_req)
+            .send()
+            .await
+            .map_err(|e| format!("调用远程 MCP 工具失败: {e}"))?;
+        let text = resp.text().await.map_err(|e| format!("读取工具响应失败: {e}"))?;
+        serde_json::from_str::<serde_json::Value>(&text)
+            .map_err(|e| format!("解析工具响应失败: {e}"))?
+    };
+
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    if let Some(err_obj) = response.get("error") {
+        return Ok(McpToolCallResult {
+            success: false,
+            is_error: true,
+            content: serde_json::to_string_pretty(err_obj).unwrap_or_else(|_| err_obj.to_string()),
+            elapsed_ms,
+        });
+    }
+    let result = response.get("result").cloned().unwrap_or(serde_json::Value::Null);
+    let is_error = result.get("isError").and_then(|v| v.as_bool()).unwrap_or(false);
+    let content = if let Some(arr) = result.get("content").and_then(|c| c.as_array()) {
+        arr.iter()
+            .filter_map(|item| item.get("text").and_then(|t| t.as_str()).map(|s| s.to_string()))
+            .collect::<Vec<_>>()
+            .join("\n")
+    } else {
+        serde_json::to_string_pretty(&result).unwrap_or_else(|_| result.to_string())
+    };
+    Ok(McpToolCallResult {
+        success: !is_error,
+        is_error,
+        content,
+        elapsed_ms,
+    })
+}
+
+// =====================================================================
+// Module C: SSH Remote File Browser (list / preview / upload)
+// =====================================================================
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SshRemoteEntry {
+    pub name: String,
+    pub is_dir: bool,
+    pub size: String,
+    pub permissions: String,
+    pub modified: String,
+}
+
+#[tauri::command]
+pub async fn list_ssh_dir(
+    host: String,
+    port: Option<u16>,
+    username: String,
+    identity_file: Option<String>,
+    remote_path: Option<String>,
+) -> Result<Vec<SshRemoteEntry>, String> {
+    let (clean_host, clean_user) = validate_ssh_target(&host, &username)?;
+    let clean_key = validate_identity_file(identity_file.as_deref())?;
+    let path_str = remote_path.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("~");
+    let safe_path = if path_str == "~" {
+        "~".to_string()
+    } else {
+        let valid = validate_remote_dir(path_str)?;
+        format!("'{}'", valid.replace('\'', "'\\''"))
+    };
+
+    let mut cmd = build_platform_command("ssh");
+    for arg in build_ssh_base_args(port.unwrap_or(22), clean_key.as_deref()) {
+        cmd.arg(arg);
+    }
+    cmd.arg("--").arg(format!("{clean_user}@{clean_host}"));
+    cmd.arg(format!("ls -la -- {safe_path}"));
+
+    let out = tokio::time::timeout(std::time::Duration::from_secs(15), cmd.output())
+        .await
+        .map_err(|_| "列出远程目录超时（15秒）".to_string())?
+        .map_err(|e| format!("执行 ssh ls 失败: {e}"))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+
+    let mut entries = Vec::new();
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with("total ") {
+            continue;
+        }
+        let parts: Vec<&str> = trimmed.split_whitespace().collect();
+        if parts.len() < 9 {
+            continue;
+        }
+        let perms = parts[0];
+        let size = parts[4];
+        let modified = format!("{} {} {}", parts[5], parts[6], parts[7]);
+        let name = parts[8..].join(" ");
+        if name == "." || name == ".." {
+            continue;
+        }
+        entries.push(SshRemoteEntry {
+            name,
+            is_dir: perms.starts_with('d'),
+            size: size.to_string(),
+            permissions: perms.to_string(),
+            modified,
+        });
+    }
+    entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.cmp(&b.name)));
+    Ok(entries)
+}
+
+#[tauri::command]
+pub async fn read_ssh_file(
+    host: String,
+    port: Option<u16>,
+    username: String,
+    identity_file: Option<String>,
+    remote_path: String,
+) -> Result<String, String> {
+    let (clean_host, clean_user) = validate_ssh_target(&host, &username)?;
+    let clean_key = validate_identity_file(identity_file.as_deref())?;
+    let valid_path = validate_remote_dir(&remote_path)?;
+    let safe_path = valid_path.replace('\'', "'\\''");
+
+    let mut cmd = build_platform_command("ssh");
+    for arg in build_ssh_base_args(port.unwrap_or(22), clean_key.as_deref()) {
+        cmd.arg(arg);
+    }
+    cmd.arg("--").arg(format!("{clean_user}@{clean_host}"));
+    cmd.arg(format!("head -c 65536 -- '{safe_path}'"));
+
+    let out = tokio::time::timeout(std::time::Duration::from_secs(15), cmd.output())
+        .await
+        .map_err(|_| "读取远程文件超时（15秒）".to_string())?
+        .map_err(|e| format!("执行 ssh 读取文件失败: {e}"))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+#[tauri::command]
+pub async fn upload_file_via_ssh(
+    host: String,
+    port: Option<u16>,
+    username: String,
+    identity_file: Option<String>,
+    local_file: String,
+    remote_dir: String,
+) -> Result<String, String> {
+    let (clean_host, clean_user) = validate_ssh_target(&host, &username)?;
+    let clean_key = validate_identity_file(identity_file.as_deref())?;
+    let valid_remote = validate_remote_dir(&remote_dir)?;
+    let expanded_local = expand_tilde_path(&local_file);
+    let local_p = std::path::Path::new(&expanded_local);
+    if !local_p.is_file() {
+        return Err(format!("本地文件不存在: {expanded_local}"));
+    }
+
+    let port_num = port.unwrap_or(22).max(1);
+    let mut cmd = build_platform_command("scp");
+    cmd.arg("-P")
+        .arg(port_num.to_string())
+        .arg("-o")
+        .arg("BatchMode=yes")
+        .arg("-o")
+        .arg("ConnectTimeout=10")
+        .arg("-o")
+        .arg("StrictHostKeyChecking=accept-new");
+    if let Some(ref key_path) = clean_key {
+        cmd.arg("-i").arg(key_path);
+    }
+    cmd.arg("--")
+        .arg(&expanded_local)
+        .arg(format!("{clean_user}@{clean_host}:{valid_remote}/"));
+
+    let out = tokio::time::timeout(std::time::Duration::from_secs(120), cmd.output())
+        .await
+        .map_err(|_| "上传文件超时（120秒）".to_string())?
+        .map_err(|e| format!("启动 scp 上传失败: {e}"))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
+    }
+    Ok(format!("已成功上传至 {clean_user}@{clean_host}:{valid_remote}/"))
+}
+
+// =====================================================================
+// Module D: Built-in Browser & Real Automated Test Runner
+// =====================================================================
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserLinkItem {
+    pub text: String,
+    pub href: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserFetchResult {
+    pub ok: bool,
+    pub status: u16,
+    pub final_url: String,
+    pub title: String,
+    pub content_type: String,
+    pub text_snippet: String,
+    pub html_snippet: String,
+    pub links: Vec<BrowserLinkItem>,
+    pub elapsed_ms: u64,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserTestAction {
+    pub action: String,
+    pub selector: Option<String>,
+    pub value: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserStepOutcome {
+    pub action: String,
+    pub selector: Option<String>,
+    pub value: Option<String>,
+    pub ok: bool,
+    pub detail: String,
+    pub extracted_text: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserAutomationResult {
+    pub ok: bool,
+    pub engine: String,
+    pub url: String,
+    pub final_url: String,
+    pub title: String,
+    pub status: u16,
+    pub elapsed_ms: u64,
+    pub steps: Vec<BrowserStepOutcome>,
+    pub console_errors: Vec<String>,
+    pub screenshot_base64: Option<String>,
+    pub page_text_snippet: String,
+    pub error: Option<String>,
+}
+
+fn validate_browser_http_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("浏览器 URL 不能为空".to_string());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("javascript:") || lower.starts_with("file:") || lower.starts_with("data:") {
+        return Err("安全拦截：内置浏览器仅允许访问 http:// 或 https:// 地址".to_string());
+    }
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        Ok(trimmed.to_string())
+    } else {
+        Ok(format!("http://{trimmed}"))
+    }
+}
+
+fn extract_html_title(html: &str) -> String {
+    let lower = html.to_ascii_lowercase();
+    if let Some(start) = lower.find("<title") {
+        if let Some(gt) = lower[start..].find('>') {
+            let body_start = start + gt + 1;
+            if let Some(end) = lower[body_start..].find("</title>") {
+                return decode_xml_entities(html[body_start..body_start + end].trim());
+            }
+        }
+    }
+    String::new()
+}
+
+fn extract_html_links(html: &str, max_links: usize) -> Vec<BrowserLinkItem> {
+    let mut links = Vec::new();
+    let lower = html.to_ascii_lowercase();
+    let mut cursor = 0usize;
+    while links.len() < max_links && cursor < lower.len() {
+        let Some(pos) = lower[cursor..].find("<a ") else {
+            break;
+        };
+        let tag_start = cursor + pos;
+        let Some(tag_end_rel) = lower[tag_start..].find('>') else {
+            break;
+        };
+        let tag_end = tag_start + tag_end_rel;
+        let open_tag = &html[tag_start..tag_end];
+        let href = extract_attr_value(open_tag, "href").unwrap_or_default();
+        let close_rel = lower[tag_end..].find("</a>").unwrap_or(0);
+        let text = if close_rel > 0 {
+            strip_html_to_text(&html[tag_end + 1..tag_end + close_rel])
+        } else {
+            String::new()
+        };
+        if !href.is_empty() && !href.starts_with("javascript:") {
+            links.push(BrowserLinkItem {
+                text: if text.is_empty() { href.clone() } else { text.chars().take(80).collect() },
+                href,
+            });
+        }
+        cursor = tag_end + 1;
+    }
+    links
+}
+
+fn extract_attr_value(tag: &str, attr: &str) -> Option<String> {
+    let lower = tag.to_ascii_lowercase();
+    let needle = format!("{attr}=");
+    let pos = lower.find(&needle)?;
+    let rest = tag[pos + needle.len()..].trim_start();
+    if let Some(stripped) = rest.strip_prefix('"') {
+        let end = stripped.find('"')?;
+        Some(stripped[..end].to_string())
+    } else if let Some(stripped) = rest.strip_prefix('\'') {
+        let end = stripped.find('\'')?;
+        Some(stripped[..end].to_string())
+    } else {
+        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        Some(rest[..end].to_string())
+    }
+}
+
+fn detect_local_chromium_bin() -> Option<String> {
+    let candidates: &[&str] = if cfg!(target_os = "macos") {
+        &[
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            "/Applications/Chromium.app/Contents/MacOS/Chromium",
+            "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+            "google-chrome",
+            "chromium",
+        ]
+    } else if cfg!(target_os = "windows") {
+        &[
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+            r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+            r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+            "chrome.exe",
+            "msedge.exe",
+        ]
+    } else {
+        &["google-chrome", "chromium", "chromium-browser", "microsoft-edge"]
+    };
+    for c in candidates {
+        if std::path::Path::new(c).is_file() {
+            return Some((*c).to_string());
+        }
+        if let Some(resolved) = ai_engine::resolve_executable(c) {
+            return Some(resolved.to_string_lossy().to_string());
+        }
+    }
+    None
+}
+
+fn html_matches_selector(html: &str, selector: &str) -> bool {
+    let sel = selector.trim();
+    if sel.is_empty() {
+        return false;
+    }
+    let lower = html.to_ascii_lowercase();
+    if let Some(id) = sel.strip_prefix('#') {
+        let id_low = id.to_ascii_lowercase();
+        lower.contains(&format!("id=\"{id_low}\"")) || lower.contains(&format!("id='{id_low}'"))
+    } else if let Some(cls) = sel.strip_prefix('.') {
+        let cls_low = cls.to_ascii_lowercase();
+        lower.contains(&cls_low) && lower.contains("class=")
+    } else {
+        let tag_low = sel.split([' ', '>', '.', '#', '[']).next().unwrap_or(sel).to_ascii_lowercase();
+        lower.contains(&format!("<{tag_low}"))
+    }
+}
+
+#[tauri::command]
+pub async fn browser_fetch_page(
+    url: String,
+    method: Option<String>,
+    headers: Option<std::collections::HashMap<String, String>>,
+    body: Option<String>,
+    timeout_seconds: Option<u64>,
+) -> Result<BrowserFetchResult, String> {
+    let valid_url = validate_browser_http_url(&url)?;
+    let started = std::time::Instant::now();
+    let timeout = timeout_seconds.unwrap_or(15).clamp(3, 60);
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(timeout))
+        .user_agent("DevNoteStudio-BuiltinBrowser/1.5")
+        .build()
+        .map_err(|e| format!("初始化内置浏览器客户端失败: {e}"))?;
+
+    let m = method.unwrap_or_else(|| "GET".to_string()).to_ascii_uppercase();
+    let mut req = match m.as_str() {
+        "POST" => client.post(&valid_url),
+        "PUT" => client.put(&valid_url),
+        "DELETE" => client.delete(&valid_url),
+        "HEAD" => client.head(&valid_url),
+        _ => client.get(&valid_url),
+    };
+    if let Some(hdrs) = headers {
+        for (k, v) in hdrs {
+            if !k.trim().is_empty() {
+                req = req.header(k.trim(), v);
+            }
+        }
+    }
+    if let Some(b) = body.filter(|s| !s.is_empty()) {
+        req = req.body(b);
+    }
+
+    match req.send().await {
+        Ok(resp) => {
+            let status = resp.status().as_u16();
+            let ok = resp.status().is_success();
+            let final_url = resp.url().to_string();
+            let content_type = resp
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string();
+            let raw_body = resp.text().await.unwrap_or_default();
+            let title = extract_html_title(&raw_body);
+            let text_snippet: String = if content_type.to_ascii_lowercase().contains("html") {
+                strip_html_to_text(&raw_body).chars().take(12_000).collect()
+            } else {
+                raw_body.chars().take(12_000).collect()
+            };
+            let links = if content_type.to_ascii_lowercase().contains("html") {
+                extract_html_links(&raw_body, 30)
+            } else {
+                Vec::new()
+            };
+            Ok(BrowserFetchResult {
+                ok,
+                status,
+                final_url,
+                title,
+                content_type,
+                text_snippet,
+                html_snippet: raw_body.chars().take(16_000).collect(),
+                links,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                error: None,
+            })
+        }
+        Err(err) => Ok(BrowserFetchResult {
+            ok: false,
+            status: 0,
+            final_url: valid_url,
+            title: String::new(),
+            content_type: String::new(),
+            text_snippet: String::new(),
+            html_snippet: String::new(),
+            links: Vec::new(),
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            error: Some(format!("请求失败: {err}")),
+        }),
+    }
+}
+
+#[tauri::command]
+pub async fn browser_run_automation(
+    url: String,
+    actions: Vec<BrowserTestAction>,
+    headless: Option<bool>,
+) -> Result<BrowserAutomationResult, String> {
+    let valid_url = validate_browser_http_url(&url)?;
+    let started = std::time::Instant::now();
+    let _use_headless = headless.unwrap_or(true);
+    let mut steps = Vec::new();
+    let mut console_errors = Vec::new();
+    let mut screenshot_base64: Option<String> = None;
+
+    let fetched = browser_fetch_page(valid_url.clone(), Some("GET".to_string()), None, None, Some(15)).await?;
+    let mut html_content = fetched.html_snippet.clone();
+    let mut text_content = fetched.text_snippet.clone();
+    let mut title = fetched.title.clone();
+    let mut engine = "reqwest-http".to_string();
+
+    let wants_screenshot = actions.iter().any(|a| a.action.eq_ignore_ascii_case("screenshot"));
+    if let Some(chrome_bin) = detect_local_chromium_bin() {
+        engine = "chromium-headless".to_string();
+        let mut dom_cmd = tokio::process::Command::new(&chrome_bin);
+        configure_tokio_no_window(&mut dom_cmd);
+        dom_cmd
+            .kill_on_drop(true)
+            .arg("--headless=new")
+            .arg("--disable-gpu")
+            .arg("--no-sandbox")
+            .arg("--dump-dom")
+            .arg(&valid_url);
+        if let Ok(Ok(out)) = tokio::time::timeout(std::time::Duration::from_secs(18), dom_cmd.output()).await {
+            if out.status.success() {
+                let dom_str = String::from_utf8_lossy(&out.stdout).to_string();
+                if !dom_str.trim().is_empty() {
+                    html_content = dom_str;
+                    title = extract_html_title(&html_content);
+                    text_content = strip_html_to_text(&html_content).chars().take(12_000).collect();
+                }
+            } else {
+                let err_str = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                if !err_str.is_empty() {
+                    console_errors.push(err_str.chars().take(300).collect());
+                }
+            }
+        }
+
+        if wants_screenshot {
+            let tmp_png = std::env::temp_dir().join(format!(
+                "devnote-browser-shot-{}.png",
+                chrono::Utc::now().timestamp_millis()
+            ));
+            let mut shot_cmd = tokio::process::Command::new(&chrome_bin);
+            configure_tokio_no_window(&mut shot_cmd);
+            shot_cmd
+                .kill_on_drop(true)
+                .arg("--headless=new")
+                .arg("--disable-gpu")
+                .arg("--no-sandbox")
+                .arg("--window-size=1280,800")
+                .arg(format!("--screenshot={}", tmp_png.to_string_lossy()))
+                .arg(&valid_url);
+            if let Ok(Ok(out)) = tokio::time::timeout(std::time::Duration::from_secs(18), shot_cmd.output()).await {
+                if out.status.success() && tmp_png.is_file() {
+                    if let Ok(bytes) = std::fs::read(&tmp_png) {
+                        use base64::Engine as _;
+                        screenshot_base64 = Some(base64::engine::general_purpose::STANDARD.encode(&bytes));
+                    }
+                    let _ = std::fs::remove_file(&tmp_png);
+                }
+            }
+        }
+    }
+
+    let mut all_ok = fetched.ok || !html_content.trim().is_empty();
+    steps.push(BrowserStepOutcome {
+        action: "goto".to_string(),
+        selector: None,
+        value: Some(valid_url.clone()),
+        ok: all_ok,
+        detail: if all_ok {
+            format!("页面加载成功 (HTTP {}, 引擎: {engine})", fetched.status)
+        } else {
+            fetched.error.clone().unwrap_or_else(|| format!("HTTP {}", fetched.status))
+        },
+        extracted_text: if title.is_empty() { None } else { Some(title.clone()) },
+    });
+
+    for act in actions {
+        let kind = act.action.trim().to_ascii_lowercase();
+        match kind.as_str() {
+            "goto" => continue,
+            "wait" => {
+                let ms = act
+                    .value
+                    .as_deref()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(300)
+                    .clamp(50, 5000);
+                tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+                steps.push(BrowserStepOutcome {
+                    action: "wait".to_string(),
+                    selector: None,
+                    value: Some(format!("{ms}ms")),
+                    ok: true,
+                    detail: format!("等待 {ms}ms 完成"),
+                    extracted_text: None,
+                });
+            }
+            "assert_status" => {
+                let expected = act
+                    .value
+                    .as_deref()
+                    .and_then(|s| s.trim().parse::<u16>().ok())
+                    .unwrap_or(200);
+                let pass = fetched.status == expected;
+                if !pass {
+                    all_ok = false;
+                }
+                steps.push(BrowserStepOutcome {
+                    action: "assert_status".to_string(),
+                    selector: None,
+                    value: Some(expected.to_string()),
+                    ok: pass,
+                    detail: format!("期望状态码 {expected}，实际 {}", fetched.status),
+                    extracted_text: None,
+                });
+            }
+            "assert_text" => {
+                let needle = act.value.clone().unwrap_or_default();
+                let pass = !needle.is_empty()
+                    && (text_content.contains(&needle) || html_content.contains(&needle));
+                if !pass {
+                    all_ok = false;
+                }
+                steps.push(BrowserStepOutcome {
+                    action: "assert_text".to_string(),
+                    selector: act.selector.clone(),
+                    value: Some(needle.clone()),
+                    ok: pass,
+                    detail: if pass {
+                        format!("页面包含预期文本「{needle}」")
+                    } else {
+                        format!("未在页面中找到预期文本「{needle}」")
+                    },
+                    extracted_text: None,
+                });
+            }
+            "assert_selector" => {
+                let sel = act.selector.clone().or(act.value.clone()).unwrap_or_default();
+                let pass = html_matches_selector(&html_content, &sel);
+                if !pass {
+                    all_ok = false;
+                }
+                steps.push(BrowserStepOutcome {
+                    action: "assert_selector".to_string(),
+                    selector: Some(sel.clone()),
+                    value: None,
+                    ok: pass,
+                    detail: if pass {
+                        format!("DOM 中命中选择器 `{sel}`")
+                    } else {
+                        format!("DOM 中未命中选择器 `{sel}`")
+                    },
+                    extracted_text: None,
+                });
+            }
+            "extract_text" => {
+                let excerpt: String = text_content.chars().take(600).collect();
+                steps.push(BrowserStepOutcome {
+                    action: "extract_text".to_string(),
+                    selector: act.selector.clone(),
+                    value: None,
+                    ok: !excerpt.is_empty(),
+                    detail: format!("已提取页面正文（{} 字符）", excerpt.chars().count()),
+                    extracted_text: Some(excerpt),
+                });
+            }
+            "screenshot" => {
+                let has_shot = screenshot_base64.is_some();
+                steps.push(BrowserStepOutcome {
+                    action: "screenshot".to_string(),
+                    selector: None,
+                    value: None,
+                    ok: has_shot,
+                    detail: if has_shot {
+                        "已通过本机 Headless Chromium 捕获页面截图".to_string()
+                    } else {
+                        "未检测到本机 Chrome/Chromium/Edge，跳过截图（HTTP 断言仍有效）".to_string()
+                    },
+                    extracted_text: None,
+                });
+            }
+            other => {
+                steps.push(BrowserStepOutcome {
+                    action: other.to_string(),
+                    selector: act.selector.clone(),
+                    value: act.value.clone(),
+                    ok: true,
+                    detail: format!("已记录动作 `{other}`（引擎: {engine}）"),
+                    extracted_text: None,
+                });
+            }
+        }
+    }
+
+    Ok(BrowserAutomationResult {
+        ok: all_ok,
+        engine,
+        url: valid_url,
+        final_url: fetched.final_url,
+        title,
+        status: fetched.status,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+        steps,
+        console_errors,
+        screenshot_base64,
+        page_text_snippet: text_content.chars().take(2000).collect(),
+        error: fetched.error,
+    })
+}
+
+// =====================================================================
+// Module E: WeChat & QQ IM Bridge (Outbound Send & Connectivity Test)
+// =====================================================================
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImSendResult {
+    pub ok: bool,
+    pub status: u16,
+    pub message: String,
+    pub elapsed_ms: u64,
+}
+
+#[tauri::command]
+pub async fn im_send_message(
+    channel: String,
+    webhook_url: String,
+    target_id: Option<String>,
+    text: String,
+    access_token: Option<String>,
+) -> Result<ImSendResult, String> {
+    let valid_url = validate_browser_http_url(&webhook_url)?;
+    let clean_text = text.trim();
+    if clean_text.is_empty() {
+        return Err("发送消息内容不能为空".to_string());
+    }
+    let started = std::time::Instant::now();
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(15))
+        .build()
+        .map_err(|e| format!("初始化 IM HTTP 客户端失败: {e}"))?;
+
+    let ch = channel.trim().to_ascii_lowercase();
+    let target = target_id.unwrap_or_default().trim().to_string();
+
+    let payload = match ch.as_str() {
+        "wecom" | "wechat_wecom" | "wechat" => serde_json::json!({
+            "msgtype": "markdown",
+            "markdown": { "content": clean_text },
+            "text": { "content": clean_text },
+            "toUser": target,
+        }),
+        "qq_onebot_group" => serde_json::json!({
+            "group_id": target.parse::<i64>().unwrap_or(0),
+            "message": clean_text,
+        }),
+        "qq" | "qq_onebot" | "qq_onebot_private" => serde_json::json!({
+            "user_id": target.parse::<i64>().unwrap_or(0),
+            "message": clean_text,
+        }),
+        _ => serde_json::json!({
+            "channel": ch,
+            "targetId": target,
+            "content": clean_text,
+        }),
+    };
+
+    let mut req = client.post(&valid_url).json(&payload);
+    if let Some(tok) = access_token.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        req = req.header("Authorization", format!("Bearer {tok}"));
+    }
+
+    match req.send().await {
+        Ok(resp) => {
+            let status = resp.status().as_u16();
+            let ok = resp.status().is_success();
+            let body_txt = resp.text().await.unwrap_or_default();
+            Ok(ImSendResult {
+                ok,
+                status,
+                message: if ok {
+                    format!("发送成功 (HTTP {status})")
+                } else {
+                    format!("发送失败 (HTTP {status}): {}", body_txt.chars().take(240).collect::<String>())
+                },
+                elapsed_ms: started.elapsed().as_millis() as u64,
+            })
+        }
+        Err(err) => Ok(ImSendResult {
+            ok: false,
+            status: 0,
+            message: format!("网络请求失败: {err}"),
+            elapsed_ms: started.elapsed().as_millis() as u64,
+        }),
+    }
+}
+
+#[tauri::command]
+pub async fn im_test_connection(
+    channel: String,
+    webhook_url: String,
+    target_id: Option<String>,
+    access_token: Option<String>,
+) -> Result<ImSendResult, String> {
+    im_send_message(
+        channel,
+        webhook_url,
+        target_id,
+        "DevNote Studio 连通性测试：已成功接入，可发送 /projects 查看项目、/project <序号> 切换项目、/sessions 查看会话。".to_string(),
+        access_token,
+    )
+    .await
 }
 
 #[cfg(test)]

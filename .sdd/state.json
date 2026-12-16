@@ -1,25 +1,6 @@
 {
-  "active_feature": "workspace-consolidation-and-closed-loop-redesign",
+  "activeFeature": "coding-workflow-git-diff-at-mentions-context",
   "phase": "DONE",
-  "spec_approved": true,
-  "red_verified": true,
-  "green_verified": true,
-  "updated_at": "2026-12-15T03:00:00+08:00",
-  "history": [
-    {
-      "feature": "resume-chat-history-and-ui-polish",
-      "completed_at": "2026-12-15T02:11:00+08:00",
-      "status": "DONE"
-    },
-    {
-      "feature": "project-multi-docs-workspace",
-      "completed_at": "2026-12-15T02:40:00+08:00",
-      "status": "DONE"
-    },
-    {
-      "feature": "workspace-consolidation-and-closed-loop-redesign",
-      "completed_at": "2026-12-15T03:00:00+08:00",
-      "status": "DONE"
-    }
-  ]
+  "updatedAt": "2026-12-15T17:30:00-08:00",
+  "summary": "Completed Full Scope Modules A, B, C, D (Built-in Browser), and E (WeChat/QQ Bridge & Project/Session Command Switching) with 63/63 tests passing and clean production build."
 }

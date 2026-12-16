@@ -1,10 +1,12 @@
 import { computed, ref } from 'vue';
 
+export type AppMode = 'study' | 'interview';
+export type UpdateProxyMode = 'auto' | 'direct' | 'custom';
+
+const APP_MODE_KEY = 'devnote.app.mode';
 const STEALTH_KEY = 'devnote.stealth.mode';
 const UPDATE_PROXY_MODE_KEY = 'devnote.update.proxyMode';
 const UPDATE_CUSTOM_PROXY_KEY = 'devnote.update.customProxy';
-
-export type UpdateProxyMode = 'auto' | 'direct' | 'custom';
 
 export interface StealthWordPair {
   normal: string;
@@ -12,9 +14,9 @@ export interface StealthWordPair {
 }
 
 export const STEALTH_WORD_PAIRS: StealthWordPair[] = [
-  { normal: '备战工作台', stealth: '研发工作台' },
-  { normal: '今日总览', stealth: '今日工作台' },
-  { normal: '项目管理', stealth: '项目文档' },
+  { normal: '备战工作台', stealth: '学习工作台' },
+  { normal: '今日总览', stealth: '今日总览' },
+  { normal: '项目管理', stealth: '项目管理' },
   { normal: '简历中心', stealth: '个人档案' },
   { normal: '模拟面试', stealth: '技术复盘' },
   { normal: '题库与刷题', stealth: '知识巩固' },
@@ -30,12 +32,17 @@ export const STEALTH_WORD_PAIRS: StealthWordPair[] = [
   { normal: '面试', stealth: '复盘' },
 ];
 
-function readBool(key: string): boolean {
+function readInitialAppMode(): AppMode {
   try {
-    return typeof localStorage !== 'undefined' && localStorage.getItem(key) === '1';
+    if (typeof localStorage === 'undefined') return 'interview';
+    const saved = localStorage.getItem(APP_MODE_KEY);
+    if (saved === 'study' || saved === 'interview') return saved;
+    const legacy = localStorage.getItem(STEALTH_KEY);
+    if (legacy === '1') return 'study';
   } catch {
-    return false;
+    // ignore
   }
+  return 'interview';
 }
 
 function readProxyMode(): UpdateProxyMode {
@@ -56,22 +63,33 @@ function readCustomProxy(): string {
   }
 }
 
-const stealthMode = ref<boolean>(readBool(STEALTH_KEY));
+const appMode = ref<AppMode>(readInitialAppMode());
+const stealthMode = computed(() => appMode.value === 'study');
 const updateProxyMode = ref<UpdateProxyMode>(readProxyMode());
 const updateCustomProxy = ref<string>(readCustomProxy());
 
-function setStealthMode(enabled: boolean) {
-  stealthMode.value = enabled;
+function setAppMode(mode: AppMode) {
+  appMode.value = mode;
   try {
-    localStorage.setItem(STEALTH_KEY, enabled ? '1' : '0');
+    localStorage.setItem(APP_MODE_KEY, mode);
+    localStorage.setItem(STEALTH_KEY, mode === 'study' ? '1' : '0');
   } catch {
     // ignore
   }
 }
 
+function toggleAppMode(): AppMode {
+  const next: AppMode = appMode.value === 'study' ? 'interview' : 'study';
+  setAppMode(next);
+  return next;
+}
+
+function setStealthMode(enabled: boolean) {
+  setAppMode(enabled ? 'study' : 'interview');
+}
+
 function toggleStealthMode(): boolean {
-  setStealthMode(!stealthMode.value);
-  return stealthMode.value;
+  return toggleAppMode() === 'study';
 }
 
 function setUpdateProxyConfig(mode: UpdateProxyMode, customProxy?: string) {
@@ -101,15 +119,22 @@ export function maskStealthText(text: string, enabled = stealthMode.value): stri
 }
 
 export function useStealthStore() {
-  const isStealth = computed(() => stealthMode.value);
+  const isStudyMode = computed(() => appMode.value === 'study');
+  const isInterviewMode = computed(() => appMode.value === 'interview');
+  const isStealth = computed(() => appMode.value === 'study');
 
   function t(normal: string, stealth?: string): string {
-    if (!stealthMode.value) return normal;
+    if (appMode.value !== 'study') return normal;
     if (stealth !== undefined) return stealth;
     return maskStealthText(normal, true);
   }
 
   return {
+    appMode,
+    isStudyMode,
+    isInterviewMode,
+    setAppMode,
+    toggleAppMode,
     stealthMode,
     isStealth,
     setStealthMode,

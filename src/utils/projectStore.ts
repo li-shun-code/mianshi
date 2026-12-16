@@ -18,6 +18,32 @@ export interface ProjectDocRecord {
   snapshots?: ProjectDocSnapshot[];
 }
 
+export type LearningNodeStatus = 'pending' | 'in_progress' | 'mastered';
+
+export interface LearningOutlineNode {
+  id: string;
+  title: string;
+  goal: string;
+  status: LearningNodeStatus;
+  summary?: string;
+  updatedAt: string;
+}
+
+export interface LearningSummaryRecord {
+  id: string;
+  title: string;
+  takeaways: string;
+  openQuestions?: string;
+  createdAt: string;
+}
+
+export interface ProjectLearningState {
+  outline: LearningOutlineNode[];
+  summaries: LearningSummaryRecord[];
+  currentTopic?: string;
+  updatedAt: string;
+}
+
 export interface ProjectRecord {
   id: string;
   name: string;
@@ -34,6 +60,7 @@ export interface ProjectRecord {
   docs: ProjectDocRecord[];
   activeDocId: string;
   linkedResumeIds: number[];
+  learningState?: ProjectLearningState;
   createdAt: string;
   updatedAt: string;
 }
@@ -51,6 +78,7 @@ export interface ProjectInput {
   docs?: ProjectDocRecord[];
   activeDocId?: string;
   linkedResumeIds?: number[];
+  learningState?: ProjectLearningState;
 }
 
 export type ProjectWorkspaceAction =
@@ -59,10 +87,11 @@ export type ProjectWorkspaceAction =
   | { type: 'update_doc'; path?: string; directory?: string; title?: string; content: string }
   | { type: 'append_doc'; path?: string; directory?: string; title?: string; content: string }
   | { type: 'move_doc'; fromPath: string; toPath?: string; toDirectory?: string; toTitle?: string }
-  | { type: 'rename_dir'; fromPath: string; toPath: string };
+  | { type: 'rename_dir'; fromPath: string; toPath: string }
+  | { type: 'delete_doc'; path: string; directory?: string; title?: string };
 
 export interface ProjectChangeItem {
-  kind: 'create_dir' | 'create_doc' | 'update_doc' | 'append_doc' | 'move_doc' | 'rename_dir';
+  kind: 'create_dir' | 'create_doc' | 'update_doc' | 'append_doc' | 'move_doc' | 'rename_dir' | 'delete_doc';
   label: string;
   path: string;
   docId?: string;
@@ -306,6 +335,7 @@ export function loadProjects(storage?: StorageLike): ProjectRecord[] {
           docs,
           activeDocId,
           linkedResumeIds: normalizeLinkedIds(p.linkedResumeIds),
+          learningState: normalizeLearningState(p.learningState, updatedAt),
           createdAt: typeof p.createdAt === 'string' ? p.createdAt : updatedAt,
           updatedAt,
         };
@@ -348,6 +378,7 @@ export function createProject(input: ProjectInput, storage?: StorageLike): Proje
     docs,
     activeDocId,
     linkedResumeIds: normalizeLinkedIds(input.linkedResumeIds),
+    learningState: normalizeLearningState(input.learningState, ts),
     createdAt: ts,
     updatedAt: ts,
   };
@@ -397,6 +428,7 @@ export function updateProject(
       activeDocId: nextActiveDocId,
       businessNotes: syncBusinessNotesFromDocs(nextDocs),
       ...(patch.linkedResumeIds !== undefined ? { linkedResumeIds: normalizeLinkedIds(patch.linkedResumeIds) } : {}),
+      ...(patch.learningState !== undefined ? { learningState: normalizeLearningState(patch.learningState, ts) } : {}),
       updatedAt: ts,
     };
     return updated;
@@ -804,6 +836,23 @@ export function applyProjectAiActions(
       if (to) for (const anc of expandDirectoryAncestors(to)) nextDirs.add(anc);
       dirSet = nextDirs;
       items.push({ kind: 'rename_dir', label: `重命名目录「${from}」→「${to || '根目录'}」`, path: to });
+      continue;
+    }
+
+    if (act.type === 'delete_doc') {
+      const target = splitDocPath(act.path || '', act.directory, act.title);
+      const idx = findDocByPath(target.directory, target.title);
+      if (idx < 0) continue;
+      const removed = docs[idx];
+      const fullPath = formatDocFullPath(removed);
+      docs.splice(idx, 1);
+      if (docs.length === 0) {
+        docs.push(makeDefaultOverviewDoc('', ts));
+      }
+      if (nextActiveDocId === removed.id || !docs.some((d) => d.id === nextActiveDocId)) {
+        nextActiveDocId = docs[0].id;
+      }
+      items.push({ kind: 'delete_doc', label: `删除文档「${fullPath}」`, path: fullPath });
     }
   }
 
@@ -974,4 +1023,220 @@ export function mergeProjectIntoResumeContent(
     ...content,
     projectExperiences: list,
   };
+}
+
+// ==================== Hermes 式持久化学习记忆（大纲 + 小结 + 锚点） ====================
+
+function makeLearningId(prefix: string): string {
+  return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+}
+
+function normalizeLearningStatus(raw: unknown): LearningNodeStatus {
+  const s = String(raw || '').toLowerCase();
+  if (s === 'mastered' || s === 'done') return 'mastered';
+  if (s === 'in_progress' || s === 'learning') return 'in_progress';
+  return 'pending';
+}
+
+export function normalizeLearningState(raw: unknown, fallbackTs = nowIso()): ProjectLearningState {
+  const obj = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+  const rawOutline = Array.isArray(obj.outline) ? obj.outline : [];
+  const outline: LearningOutlineNode[] = rawOutline
+    .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+    .map((item) => ({
+      id: typeof item.id === 'string' && item.id.trim() ? item.id.trim() : makeLearningId('node'),
+      title: String(item.title || '').trim(),
+      goal: String(item.goal || '').trim(),
+      status: normalizeLearningStatus(item.status),
+      summary: typeof item.summary === 'string' && item.summary.trim() ? item.summary.trim() : undefined,
+      updatedAt: typeof item.updatedAt === 'string' && item.updatedAt ? item.updatedAt : fallbackTs,
+    }))
+    .filter((item) => Boolean(item.title));
+
+  const rawSummaries = Array.isArray(obj.summaries) ? obj.summaries : [];
+  const summaries: LearningSummaryRecord[] = rawSummaries
+    .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+    .map((item) => ({
+      id: typeof item.id === 'string' && item.id.trim() ? item.id.trim() : makeLearningId('sum'),
+      title: String(item.title || '阶段学习小结').trim(),
+      takeaways: String(item.takeaways || '').trim(),
+      openQuestions:
+        typeof item.openQuestions === 'string' && item.openQuestions.trim()
+          ? item.openQuestions.trim()
+          : undefined,
+      createdAt: typeof item.createdAt === 'string' && item.createdAt ? item.createdAt : fallbackTs,
+    }))
+    .filter((item) => Boolean(item.takeaways))
+    .slice(0, 30);
+
+  return {
+    outline,
+    summaries,
+    currentTopic: typeof obj.currentTopic === 'string' && obj.currentTopic.trim() ? obj.currentTopic.trim() : undefined,
+    updatedAt: typeof obj.updatedAt === 'string' && obj.updatedAt ? obj.updatedAt : fallbackTs,
+  };
+}
+
+export function upsertProjectLearningOutline(
+  projectId: string,
+  items: Array<{ title: string; goal?: string; status?: LearningNodeStatus; summary?: string }>,
+  replace = false,
+  storage?: StorageLike,
+): ProjectRecord | null {
+  const existing = loadProjects(storage).find((p) => p.id === projectId);
+  if (!existing || !items.length) return null;
+  const ts = nowIso();
+  const cur = normalizeLearningState(existing.learningState, ts);
+  const nextOutline: LearningOutlineNode[] = replace ? [] : cur.outline.map((n) => ({ ...n }));
+
+  for (const item of items) {
+    const cleanTitle = (item.title || '').trim();
+    if (!cleanTitle) continue;
+    const idx = nextOutline.findIndex((n) => n.title.toLowerCase() === cleanTitle.toLowerCase());
+    if (idx >= 0) {
+      nextOutline[idx] = {
+        ...nextOutline[idx],
+        goal: item.goal?.trim() || nextOutline[idx].goal,
+        status: item.status ? normalizeLearningStatus(item.status) : nextOutline[idx].status,
+        summary: item.summary?.trim() || nextOutline[idx].summary,
+        updatedAt: ts,
+      };
+    } else {
+      nextOutline.push({
+        id: makeLearningId('node'),
+        title: cleanTitle,
+        goal: (item.goal || '').trim(),
+        status: normalizeLearningStatus(item.status || 'pending'),
+        summary: item.summary?.trim() || undefined,
+        updatedAt: ts,
+      });
+    }
+  }
+
+  const activeNode = nextOutline.find((n) => n.status === 'in_progress') || nextOutline.find((n) => n.status === 'pending');
+  return updateProject(
+    projectId,
+    {
+      learningState: {
+        ...cur,
+        outline: nextOutline,
+        currentTopic: activeNode?.title || cur.currentTopic,
+        updatedAt: ts,
+      },
+    },
+    storage,
+  );
+}
+
+export function setLearningOutlineNodeStatus(
+  projectId: string,
+  nodeId: string,
+  status: LearningNodeStatus,
+  storage?: StorageLike,
+): ProjectRecord | null {
+  const existing = loadProjects(storage).find((p) => p.id === projectId);
+  if (!existing) return null;
+  const ts = nowIso();
+  const cur = normalizeLearningState(existing.learningState, ts);
+  const nextOutline = cur.outline.map((n) =>
+    n.id === nodeId ? { ...n, status, updatedAt: ts } : n,
+  );
+  const activeNode = nextOutline.find((n) => n.status === 'in_progress') || nextOutline.find((n) => n.status === 'pending');
+  return updateProject(
+    projectId,
+    {
+      learningState: {
+        ...cur,
+        outline: nextOutline,
+        currentTopic: activeNode?.title || cur.currentTopic,
+        updatedAt: ts,
+      },
+    },
+    storage,
+  );
+}
+
+export function deleteLearningOutlineNode(
+  projectId: string,
+  nodeId: string,
+  storage?: StorageLike,
+): ProjectRecord | null {
+  const existing = loadProjects(storage).find((p) => p.id === projectId);
+  if (!existing) return null;
+  const ts = nowIso();
+  const cur = normalizeLearningState(existing.learningState, ts);
+  return updateProject(
+    projectId,
+    {
+      learningState: {
+        ...cur,
+        outline: cur.outline.filter((n) => n.id !== nodeId),
+        updatedAt: ts,
+      },
+    },
+    storage,
+  );
+}
+
+export function addProjectLearningSummary(
+  projectId: string,
+  input: { title: string; takeaways: string; openQuestions?: string },
+  storage?: StorageLike,
+): ProjectRecord | null {
+  const existing = loadProjects(storage).find((p) => p.id === projectId);
+  const takeaways = (input.takeaways || '').trim();
+  if (!existing || !takeaways) return null;
+  const ts = nowIso();
+  const cur = normalizeLearningState(existing.learningState, ts);
+  const nextSummary: LearningSummaryRecord = {
+    id: makeLearningId('sum'),
+    title: (input.title || '').trim() || '阶段学习小结',
+    takeaways,
+    openQuestions: input.openQuestions?.trim() || undefined,
+    createdAt: ts,
+  };
+  return updateProject(
+    projectId,
+    {
+      learningState: {
+        ...cur,
+        summaries: [nextSummary, ...cur.summaries].slice(0, 30),
+        updatedAt: ts,
+      },
+    },
+    storage,
+  );
+}
+
+export function buildLearningAnchorText(project: Pick<ProjectRecord, 'name' | 'learningState'> | null): string {
+  if (!project?.learningState) return '';
+  const { outline, summaries, currentTopic } = project.learningState;
+  if (!outline.length && !summaries.length) return '';
+
+  const lines: string[] = [];
+  const mastered = outline.filter((n) => n.status === 'mastered');
+  const inProgress = outline.filter((n) => n.status === 'in_progress');
+  const pending = outline.filter((n) => n.status === 'pending');
+
+  lines.push(`【持久化学习进度锚点（共 ${outline.length} 节：已掌握 ${mastered.length} / 学习中 ${inProgress.length} / 待学 ${pending.length}）】`);
+  if (currentTopic) {
+    lines.push(`- 当前聚焦主题：${currentTopic}`);
+  }
+  if (mastered.length) {
+    lines.push(`- 已掌握（请勿重复从零讲解）：${mastered.map((n) => n.title).join('、')}`);
+  }
+  if (inProgress.length) {
+    lines.push(`- 正在学习：${inProgress.map((n) => `${n.title}${n.goal ? `（目标：${n.goal}）` : ''}`).join('；')}`);
+  }
+  if (pending.length) {
+    lines.push(`- 后续待学：${pending.slice(0, 8).map((n) => n.title).join('、')}`);
+  }
+  if (summaries.length) {
+    lines.push('【最近阶段学习小结（跨会话记忆）】');
+    for (const s of summaries.slice(0, 3)) {
+      const snippet = s.takeaways.length > 260 ? `${s.takeaways.slice(0, 260)}...` : s.takeaways;
+      lines.push(`- ${s.title}：${snippet}`);
+    }
+  }
+  return lines.join('\n');
 }

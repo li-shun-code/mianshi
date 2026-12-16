@@ -242,11 +242,11 @@ test('AC-6: projectStore supports CRUD, note appending, and bidirectional resume
   assert.equal(mod.loadProjects(storage).length, 0);
 });
 
-// AC-7: App.vue 注册「项目管理」入口，ProjectsView 纯对话式 AI + 同步到简历，ResumeView 支持从项目库导入
-test('AC-7: App.vue mounts ProjectsView, ProjectsView provides conversational AI & resume sync, ResumeView imports from project library', () => {
+// AC-7: App.vue 集成项目文件夹工作区与主对话舞台，ProjectsView 纯对话式 AI + 同步到简历，ResumeView 支持从项目库导入
+test('AC-7: App.vue mounts AssistantWorkspaceView & projects sidebar, ProjectsView provides conversational AI & resume sync, ResumeView imports from project library', () => {
   const app = readSrc('App.vue');
-  assert.match(app, /项目管理/, 'App.vue should have 项目管理 nav item');
-  assert.match(app, /ProjectsView/, 'App.vue should import and render ProjectsView');
+  assert.match(app, /新建项目/, 'App.vue should provide project folder management in sidebar');
+  assert.match(app, /AssistantWorkspaceView/, 'App.vue should import and render AssistantWorkspaceView');
 
   const projectsPath = path.join(SRC, 'views/ProjectsView.vue');
   assert.ok(fs.existsSync(projectsPath), 'src/views/ProjectsView.vue must exist');

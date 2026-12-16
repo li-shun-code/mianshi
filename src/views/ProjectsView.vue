@@ -13,6 +13,7 @@ import {
   Cpu,
   Delete,
   Document,
+  DocumentCopy,
   Download,
   EditPen,
   Expand,
@@ -20,12 +21,14 @@ import {
   Folder,
   FolderAdd,
   FolderOpened,
+  FullScreen,
   Grid,
   Link,
   List,
   Notebook,
   Paperclip,
   Plus,
+  Reading,
   RefreshLeft,
   Search,
   Share,
@@ -42,10 +45,13 @@ import {
 } from '../api/tauri';
 import { type ResumeContent } from '../utils/resumeTemplates';
 import {
+  addProjectLearningSummary,
   applyProjectAiActions,
+  buildLearningAnchorText,
   createProject,
   createProjectDirectory,
   createProjectDoc,
+  deleteLearningOutlineNode,
   deleteProject,
   deleteProjectDirectory,
   deleteProjectDoc,
@@ -59,12 +65,16 @@ import {
   renameProjectDocGroup,
   restoreProjectDocSnapshot,
   revertProjectChangeBatch,
+  setLearningOutlineNodeStatus,
   updateProject,
   updateProjectDoc,
+  upsertProjectLearningOutline,
+  type LearningNodeStatus,
   type ProjectChangeBatch,
   type ProjectDocRecord,
   type ProjectDocSnapshot,
   type ProjectRecord,
+  type ProjectWorkspaceAction,
 } from '../utils/projectStore';
 import {
   createChatSession,
@@ -84,12 +94,13 @@ import {
   KEEP_RECENT_MESSAGES,
   selectActiveMessages,
 } from '../utils/chatContextCompactor';
+import CollapsibleAiMessage from '../components/CollapsibleAiMessage.vue';
 import MarkdownWithMermaid from '../components/MarkdownWithMermaid.vue';
 import ModelSwitcher from '../components/ModelSwitcher.vue';
 import ToolActivityTimeline from '../components/ToolActivityTimeline.vue';
 import { useStealthStore } from '../utils/stealthStore';
 
-const { t } = useStealthStore();
+const { t, isStudyMode } = useStealthStore();
 
 const supportedFileExts = ['txt', 'md', 'markdown', 'html', 'htm', 'docx', 'pdf'];
 
@@ -135,11 +146,22 @@ const activeProjectId = ref<string | null>(null);
 const leftTab = ref<'notes' | 'profile'>('notes');
 const editingDoc = ref(false);
 
-// 最多两栏布局控制：默认「目录/大纲 + 超宽正文」，AI 助手按需一键呼出（打开 AI 时自动收起目录）
+// 最多两栏布局控制：默认「目录/大纲/学习 + 超宽正文」，AI 助手按需一键呼出（打开 AI 时自动收起目录）
 const docTreeOpen = ref(true);
-const sidebarMode = ref<'files' | 'outline'>('files');
+const sidebarMode = ref<'files' | 'outline' | 'learning'>('files');
 const aiPanelOpen = ref(false);
+const focusReading = ref(false);
+const readingFontSize = ref<'normal' | 'large'>('normal');
+const readingProgress = ref(0);
 const docScrollRef = ref<HTMLElement | null>(null);
+
+const VISUAL_STUDY_CHIPS = [
+  { label: '思维导图梳理', prompt: '请用 ```markmap 交互式思维导图帮我梳理当前主题的知识体系与核心脉络。' },
+  { label: '架构与数据流图', prompt: '请用 ```mermaid 流程图/架构图直观拆解核心业务链路与组件交互。' },
+  { label: '对比图表', prompt: '请用 ```echarts 图表对比关键技术方案的优缺点、性能或适用场景。' },
+  { label: '分步拆解', prompt: '请用 ```study_steps 分步交互卡片带我一步步理解核心实现原理。' },
+  { label: '随堂测验', prompt: '请出 2-3 道 ```study_quiz 随堂检验题考察我对当前内容的掌握程度，并在最后给出阶段小结。' },
+];
 const activeOutlineIndex = ref<number>(0);
 const collapsedOutlineMap = ref<Record<number, boolean>>({});
 
@@ -273,7 +295,11 @@ function scrollToOutlineHeading(item: OutlineHeading) {
 
 function handleDocScroll() {
   const container = docScrollRef.value;
-  if (!container || !outlineHeadings.value.length) return;
+  if (!container) return;
+  const maxScroll = container.scrollHeight - container.clientHeight;
+  readingProgress.value =
+    maxScroll > 0 ? Math.min(100, Math.round((container.scrollTop / maxScroll) * 100)) : 0;
+  if (!outlineHeadings.value.length) return;
   const containerTop = container.getBoundingClientRect().top;
   let current = 0;
   for (const h of outlineHeadings.value) {
@@ -286,6 +312,18 @@ function handleDocScroll() {
     }
   }
   activeOutlineIndex.value = current;
+}
+
+function scrollDocToTop() {
+  docScrollRef.value?.scrollTo({ top: 0, behavior: 'smooth' });
+}
+
+function toggleFocusReading() {
+  focusReading.value = !focusReading.value;
+}
+
+function toggleReadingFontSize() {
+  readingFontSize.value = readingFontSize.value === 'normal' ? 'large' : 'normal';
 }
 
 // 历史版本快照弹窗
@@ -538,7 +576,7 @@ const syncingResume = ref(false);
 const initialProjectGreeting: ChatMessageRecord = {
   role: 'assistant',
   content:
-    '你好！我是你的 **AI 项目文档助手**。你可以直接让我：\n- **自动建目录与多篇文档**：例如「帮我按核心模块建目录，分别整理架构、核心流程和数据库 ER 图」；\n- **主动查阅已有文档**：我会自行检索项目已有文档和源码目录，决定更新已有文档还是新建文档；\n- **安全可撤回**：所有批量变更都会自动记录快照并支持**一键全部撤回**。',
+    '你好！我是你的 **AI 可视化学习与文档助手**。你可以直接让我：\n- **可视化引导学习**：用交互式思维导图（Markmap）、架构图（Mermaid）、对比图表（ECharts）、分步卡片与随堂测验带你学透项目；\n- **持久化学习大纲与小结**：自动记录已掌握章节与阶段结论，上下文压缩后也不会重复讲学过的内容；\n- **确认后再变更文档**：我会先与你确认需求，再生成待确认变更清单（删除文档前会弹窗二次确认），已执行变更也支持一键撤回。',
 };
 
 const chatHistoryDrawerVisible = ref(false);
@@ -674,12 +712,16 @@ function selectDoc(doc: ProjectDocRecord, autoEditIfEmpty = false) {
   activeDocId.value = doc.id;
   activeDocContent.value = doc.content;
   editingDoc.value = autoEditIfEmpty ? !doc.content.trim() : false;
+  readingProgress.value = 0;
   if (activeProjectId.value) {
     updateProject(activeProjectId.value, { activeDocId: doc.id });
     refreshProjects();
   }
   nextTick(() => {
     isHydrating = false;
+    if (docScrollRef.value) {
+      docScrollRef.value.scrollTop = 0;
+    }
   });
 }
 
@@ -698,6 +740,8 @@ function hydrateProject(p: ProjectRecord) {
   collapsedGroups.value = {};
   docTreeOpen.value = true;
   aiPanelOpen.value = false;
+  focusReading.value = false;
+  readingProgress.value = 0;
   draft.value = {
     name: p.name,
     role: p.role,
@@ -1358,6 +1402,7 @@ async function sendProjectChat(presetText?: string) {
       activeDocContent: activeDocContent.value || '',
       docsSnapshot,
       contextSummary: activeChatSession.value?.contextSummary || null,
+      learningAnchor: activeProject.value ? buildLearningAnchorText(activeProject.value) : null,
       history,
       userMessage: finalMsg,
       projectPaths: dirsSnapshot,
@@ -1365,37 +1410,41 @@ async function sendProjectChat(presetText?: string) {
     });
 
     const parsed = parseWorkspaceReply(rawReply);
-    let appliedBatch: ProjectChangeBatch | undefined;
-    if (parsed.actions.length > 0 && activeProjectId.value) {
-      const result = applyProjectAiActions(activeProjectId.value, parsed.actions);
-      if (result) {
-        appliedBatch = result.batch;
-        const targetDoc =
-          result.project.docs.find((d) => d.id === result.project.activeDocId) ||
-          result.project.docs[0];
-        isHydrating = true;
-        activeDocId.value = targetDoc?.id || '';
-        activeDocContent.value = targetDoc?.content || '';
+
+    // Hermes 式持久化学习大纲与阶段小结自动同步
+    if (activeProjectId.value) {
+      let memoryUpdated = false;
+      if (parsed.learningOutline && parsed.learningOutline.length > 0) {
+        upsertProjectLearningOutline(
+          activeProjectId.value,
+          parsed.learningOutline,
+          Boolean(parsed.learningOutlineReplace),
+        );
+        memoryUpdated = true;
+      }
+      if (parsed.learningSummary) {
+        addProjectLearningSummary(activeProjectId.value, parsed.learningSummary);
+        memoryUpdated = true;
+      }
+      if (memoryUpdated) {
         refreshProjects();
-        nextTick(() => {
-          isHydrating = false;
-        });
-        leftTab.value = 'notes';
-        editingDoc.value = false;
-        ElMessage.success(`AI 已自动完成 ${result.batch.items.length} 项目录/文档变更`);
       }
     }
 
+    // DEC-005：不再静默自动落库文件变更，而是作为待确认变更清单交由用户确认执行
+    const pendingActions = parsed.actions.length > 0 ? parsed.actions : undefined;
     const displayContent =
       parsed.displayMarkdown ||
-      (appliedBatch ? `已自动完成 ${appliedBatch.items.length} 项目录与文档整理，可点击下方清单查看或一键撤回。` : rawReply);
+      (pendingActions
+        ? `我已为你整理好 ${pendingActions.length} 项文档变更方案，请核对下方清单后点击「确认执行变更」。`
+        : rawReply);
 
     chatMessages.value.push({
       role: 'assistant',
       content: displayContent,
       activities: chatActivities.value.length ? [...chatActivities.value] : undefined,
-      changeBatch: appliedBatch,
-      autoApplied: Boolean(appliedBatch),
+      pendingActions,
+      pendingStatus: pendingActions ? 'pending' : undefined,
     });
     persistCurrentProjectChat();
     scrollChatToBottom();
@@ -1417,6 +1466,168 @@ async function sendProjectChat(presetText?: string) {
     chatSending.value = false;
     chatStreaming.value = '';
   }
+}
+
+// ==================== Hermes 式持久化学习面板 & 变更确认逻辑 ====================
+const learningState = computed(
+  () => activeProject.value?.learningState || { outline: [], summaries: [] },
+);
+
+const learningProgressStats = computed(() => {
+  const list = learningState.value.outline || [];
+  const mastered = list.filter((n) => n.status === 'mastered').length;
+  const inProgress = list.filter((n) => n.status === 'in_progress').length;
+  return {
+    total: list.length,
+    mastered,
+    inProgress,
+    percent: list.length ? Math.round((mastered / list.length) * 100) : 0,
+  };
+});
+
+function cycleOutlineNodeStatus(nodeId: string, current: LearningNodeStatus) {
+  if (!activeProjectId.value) return;
+  const next: LearningNodeStatus =
+    current === 'pending' ? 'in_progress' : current === 'in_progress' ? 'mastered' : 'pending';
+  setLearningOutlineNodeStatus(activeProjectId.value, nodeId, next);
+  refreshProjects();
+}
+
+function handleDeleteLearningNode(nodeId: string) {
+  if (!activeProjectId.value) return;
+  deleteLearningOutlineNode(activeProjectId.value, nodeId);
+  refreshProjects();
+}
+
+function askAiTeachNode(title: string, goal: string) {
+  focusReading.value = false;
+  aiPanelOpen.value = true;
+  docTreeOpen.value = false;
+  const goalPart = goal ? `（学习目标：${goal}）` : '';
+  void sendProjectChat(
+    `请继续按我的学习进度讲解「${title}」${goalPart}，优先使用可视化图表或分步卡片拆解，并在讲完后输出阶段小结。`,
+  );
+}
+
+function askAiGenerateLearningOutline() {
+  focusReading.value = false;
+  aiPanelOpen.value = true;
+  docTreeOpen.value = false;
+  void sendProjectChat(
+    '请结合当前项目的文档与代码结构，为我规划一份循序渐进的学习大纲，并通过 <learning_outline> 标签保存到我的持久化学习进度中。',
+  );
+}
+
+function handleAskNode(prompt: string) {
+  focusReading.value = false;
+  aiPanelOpen.value = true;
+  docTreeOpen.value = false;
+  void sendProjectChat(prompt);
+}
+
+async function copyAiReply(content: string) {
+  try {
+    await navigator.clipboard.writeText(content);
+    ElMessage.success('已复制 AI 回复全文');
+  } catch {
+    ElMessage.warning('复制失败，请手动选中复制');
+  }
+}
+
+function saveAiReplyAsDoc(content: string) {
+  docModalMode.value = 'save-from-ai';
+  docModalEditingId.value = '';
+  const firstHeading = content.match(/^#+\s+(.+)$/m)?.[1]?.trim() || 'AI 学习笔记';
+  docModalForm.value = {
+    title: firstHeading.slice(0, 40),
+    group: activeDoc.value?.group || '',
+    content,
+  };
+  docModalVisible.value = true;
+}
+
+function saveAiReplyAsSummary(content: string) {
+  if (!activeProjectId.value) return;
+  const firstLine = content.split(/\r?\n/).find((l) => l.trim()) || '阶段学习小结';
+  const title = firstLine.replace(/^#+\s*/, '').replace(/[*`]/g, '').trim().slice(0, 36) || '阶段学习小结';
+  const takeaways = content.replace(/```[\s\S]*?```/g, '[图表/代码块]').trim().slice(0, 400);
+  addProjectLearningSummary(activeProjectId.value, { title, takeaways });
+  refreshProjects();
+  ElMessage.success('已沉淀到左侧「学习」面板的阶段小结');
+}
+
+function describePendingAction(act: ProjectWorkspaceAction): { badge: string; path: string; danger?: boolean } {
+  switch (act.type) {
+    case 'create_dir':
+      return { badge: '新建目录', path: act.path };
+    case 'create_doc':
+      return {
+        badge: '新建文档',
+        path: act.path || (act.directory ? `${act.directory}/${act.title || ''}` : act.title || '未命名文档'),
+      };
+    case 'update_doc':
+      return { badge: '更新文档', path: act.path || act.title || '当前文档' };
+    case 'append_doc':
+      return { badge: '追加内容', path: act.path || act.title || '当前文档' };
+    case 'move_doc':
+      return { badge: '移动文档', path: `${act.fromPath} → ${act.toPath || act.toTitle || act.toDirectory || ''}` };
+    case 'rename_dir':
+      return { badge: '重命名目录', path: `${act.fromPath} → ${act.toPath}` };
+    case 'delete_doc':
+      return { badge: '删除文档', path: act.path, danger: true };
+  }
+}
+
+async function confirmPendingActions(msg: ChatMessageRecord) {
+  if (!activeProjectId.value || !msg.pendingActions?.length || msg.pendingStatus !== 'pending') return;
+  const deleteTargets = msg.pendingActions
+    .filter((a): a is Extract<ProjectWorkspaceAction, { type: 'delete_doc' }> => a.type === 'delete_doc')
+    .map((a) => a.path);
+
+  if (deleteTargets.length > 0) {
+    try {
+      await ElMessageBox.confirm(
+        `本次变更包含删除文档操作，将删除以下 ${deleteTargets.length} 篇文档：\n${deleteTargets.map((p) => `• ${p}`).join('\n')}\n\n确认执行吗？（执行后仍支持一键撤回）`,
+        '确认删除文档',
+        {
+          type: 'warning',
+          confirmButtonText: '确认删除并执行',
+          cancelButtonText: '取消',
+          confirmButtonClass: 'el-button--danger',
+        },
+      );
+    } catch {
+      return;
+    }
+  }
+
+  const result = applyProjectAiActions(activeProjectId.value, msg.pendingActions);
+  if (result) {
+    msg.pendingStatus = 'applied';
+    msg.changeBatch = result.batch;
+    msg.autoApplied = false;
+    persistCurrentProjectChat();
+    const targetDoc =
+      result.project.docs.find((d) => d.id === result.project.activeDocId) ||
+      result.project.docs[0];
+    isHydrating = true;
+    activeDocId.value = targetDoc?.id || '';
+    activeDocContent.value = targetDoc?.content || '';
+    refreshProjects();
+    nextTick(() => {
+      isHydrating = false;
+    });
+    leftTab.value = 'notes';
+    editingDoc.value = false;
+    ElMessage.success(`已确认并执行 ${result.batch.items.length} 项文档变更`);
+  }
+}
+
+function dismissPendingActions(msg: ChatMessageRecord) {
+  if (msg.pendingStatus !== 'pending') return;
+  msg.pendingStatus = 'dismissed';
+  persistCurrentProjectChat();
+  ElMessage.info('已忽略本次文档变更建议');
 }
 
 function handleChatKeydown(e: KeyboardEvent) {
@@ -1463,9 +1674,9 @@ onBeforeUnmount(() => {
     <template v-if="viewMode === 'list'">
       <div class="app-card px-5 py-4 flex flex-wrap items-center justify-between gap-3 shrink-0">
         <div>
-          <h1 class="text-2xl font-bold text-slate-900">{{ t('项目管理', '项目文档') }}</h1>
+          <h1 class="text-2xl font-bold text-slate-900">项目管理</h1>
           <p class="text-xs text-slate-500 mt-1">
-            {{ t(`共 ${projects.length} 个项目 · 通过与 AI 对话沉淀多文档、流程图与业务表结构，并一键同步到简历或模拟面试`, `共 ${projects.length} 个项目 · 通过与 AI 对话沉淀多文档、流程图与业务表结构`) }}
+            {{ isStudyMode ? `共 ${projects.length} 个项目 · 通过与 AI 对话沉淀多文档、流程图与业务表结构` : `共 ${projects.length} 个项目 · 通过与 AI 对话沉淀多文档、流程图与业务表结构，并一键同步到简历或模拟面试` }}
           </p>
         </div>
 
@@ -1492,7 +1703,9 @@ onBeforeUnmount(() => {
           <p class="text-xs text-slate-500 max-w-md mx-auto leading-6">
             {{
               projects.length === 0
-                ? '点击右上角「新建项目」，关联本机代码目录后，即可在详情页与 AI 对话梳理业务、绘制流程图与 ER 表，并一键同步到简历。'
+                ? isStudyMode
+                  ? '点击右上角「新建项目」，关联本机代码目录后，即可在详情页与 AI 对话梳理业务、绘制流程图与 ER 表。'
+                  : '点击右上角「新建项目」，关联本机代码目录后，即可在详情页与 AI 对话梳理业务、绘制流程图与 ER 表，并一键同步到简历。'
                 : '请尝试调整筛选关键词。'
             }}
           </p>
@@ -1522,10 +1735,10 @@ onBeforeUnmount(() => {
                     {{ p.docs.length }} 篇文档
                   </span>
                   <span
-                    v-if="p.linkedResumeIds.length"
+                    v-if="!isStudyMode && p.linkedResumeIds.length"
                     class="px-2 py-0.5 rounded-full text-[11px] font-medium bg-blue-50 text-blue-700 border border-blue-200/80"
                   >
-                    已关联 {{ p.linkedResumeIds.length }} 份{{ t('简历', '档案') }}
+                    已关联 {{ p.linkedResumeIds.length }} 份简历
                   </span>
                 </div>
               </div>
@@ -1647,7 +1860,7 @@ onBeforeUnmount(() => {
             <el-button size="small" circle plain :icon="Download" @click="exportMarkdown" />
           </el-tooltip>
 
-          <el-tooltip :content="t('同步到简历', '同步到个人档案')" placement="bottom">
+          <el-tooltip v-if="!isStudyMode" content="同步到简历" placement="bottom">
             <el-button size="small" circle type="primary" plain :icon="Link" @click="openSyncResumeDialog" />
           </el-tooltip>
 
@@ -1670,17 +1883,17 @@ onBeforeUnmount(() => {
         <div class="flex-1 min-w-0 app-card p-3.5 flex flex-col gap-2 min-h-0 overflow-hidden">
           <!-- Tab 1: 左侧「目录 / 大纲」Tab 面板 + 右侧正文 -->
           <div v-if="leftTab === 'notes'" class="flex-1 min-h-0 flex gap-3.5 overflow-hidden">
-            <!-- 左侧面板（Mojian 风格：顶部 Tab 切换「目录 / 大纲」，支持折叠） -->
+            <!-- 左侧面板（Mojian 风格：顶部 Tab 切换「目录 / 大纲 / 学习」，支持折叠） -->
             <div
-              v-show="docTreeOpen"
-              class="w-56 xl:w-60 shrink-0 flex flex-col gap-2 border-r border-slate-100 pr-3 min-h-0"
+              v-show="docTreeOpen && !focusReading"
+              class="w-60 xl:w-64 shrink-0 flex flex-col gap-2 border-r border-slate-100 pr-3 min-h-0"
             >
               <!-- 左侧顶部 Tab 切换条 -->
               <div class="flex items-center justify-between border-b border-slate-100 pb-1.5 shrink-0">
-                <div class="flex items-center gap-1">
+                <div class="flex items-center gap-0.5">
                   <button
                     type="button"
-                    class="px-2.5 py-1 rounded-lg text-xs font-semibold transition cursor-pointer inline-flex items-center gap-1.5"
+                    class="px-2 py-1 rounded-lg text-xs font-semibold transition cursor-pointer inline-flex items-center gap-1"
                     :class="
                       sidebarMode === 'files'
                         ? 'text-blue-700 bg-blue-50/90'
@@ -1693,7 +1906,7 @@ onBeforeUnmount(() => {
                   </button>
                   <button
                     type="button"
-                    class="px-2.5 py-1 rounded-lg text-xs font-semibold transition cursor-pointer inline-flex items-center gap-1.5"
+                    class="px-2 py-1 rounded-lg text-xs font-semibold transition cursor-pointer inline-flex items-center gap-1"
                     :class="
                       sidebarMode === 'outline'
                         ? 'text-blue-700 bg-blue-50/90'
@@ -1703,8 +1916,21 @@ onBeforeUnmount(() => {
                   >
                     <List class="w-3.5 h-3.5" />
                     <span>大纲</span>
-                    <span v-if="outlineHeadings.length" class="text-[10px] font-mono opacity-70">
-                      {{ outlineHeadings.length }}
+                  </button>
+                  <button
+                    type="button"
+                    class="px-2 py-1 rounded-lg text-xs font-semibold transition cursor-pointer inline-flex items-center gap-1"
+                    :class="
+                      sidebarMode === 'learning'
+                        ? 'text-blue-700 bg-blue-50/90'
+                        : 'text-slate-500 hover:text-slate-800 hover:bg-slate-50'
+                    "
+                    @click="sidebarMode = 'learning'"
+                  >
+                    <Reading class="w-3.5 h-3.5" />
+                    <span>学习</span>
+                    <span v-if="learningProgressStats.total" class="text-[10px] font-mono opacity-75">
+                      {{ learningProgressStats.mastered }}/{{ learningProgressStats.total }}
                     </span>
                   </button>
                 </div>
@@ -1851,7 +2077,7 @@ onBeforeUnmount(() => {
               </template>
 
               <!-- 左侧模式 B：文档大纲（H1-H6 折叠树 + 平滑跳转 + 当前章节高亮） -->
-              <template v-else>
+              <template v-else-if="sidebarMode === 'outline'">
                 <div
                   v-if="outlineHeadings.length > 0"
                   class="flex items-center justify-between px-1 shrink-0"
@@ -1907,6 +2133,110 @@ onBeforeUnmount(() => {
                   </div>
                 </div>
               </template>
+
+              <!-- 左侧模式 C：Hermes 式持久化学习大纲与阶段小结 -->
+              <template v-else>
+                <div class="rounded-xl bg-blue-50/70 border border-blue-100 px-2.5 py-2 space-y-1.5 shrink-0">
+                  <div class="flex items-center justify-between text-[11px]">
+                    <span class="font-semibold text-blue-800">长期学习进度</span>
+                    <span class="font-mono text-blue-700">{{ learningProgressStats.percent }}%</span>
+                  </div>
+                  <div class="h-1.5 w-full rounded-full bg-blue-100 overflow-hidden">
+                    <div
+                      class="h-full bg-blue-600 rounded-full transition-all duration-300"
+                      :style="{ width: `${learningProgressStats.percent}%` }"
+                    />
+                  </div>
+                  <div class="flex items-center justify-between text-[10px] text-slate-500">
+                    <span>已掌握 {{ learningProgressStats.mastered }} / {{ learningProgressStats.total }}</span>
+                    <button
+                      type="button"
+                      class="text-blue-600 hover:text-blue-800 font-medium cursor-pointer"
+                      @click="askAiGenerateLearningOutline"
+                    >
+                      AI 生成大纲
+                    </button>
+                  </div>
+                </div>
+
+                <div class="flex-1 min-h-0 overflow-y-auto space-y-2.5 pr-0.5">
+                  <div v-if="learningState.outline.length === 0" class="text-[11px] text-slate-400 text-center py-6 leading-relaxed">
+                    尚未建立持久化学习大纲<br />
+                    点击上方「AI 生成大纲」，上下文压缩后也不会忘记进度
+                  </div>
+                  <div v-else class="space-y-1.5">
+                    <div
+                      v-for="node in learningState.outline"
+                      :key="node.id"
+                      class="group rounded-xl border border-slate-200/80 bg-white px-2.5 py-2 space-y-1 hover:border-blue-200 transition"
+                    >
+                      <div class="flex items-start justify-between gap-1.5">
+                        <button
+                          type="button"
+                          class="mt-0.5 w-4 h-4 rounded-full border flex items-center justify-center shrink-0 cursor-pointer transition text-[10px]"
+                          :class="
+                            node.status === 'mastered'
+                              ? 'bg-emerald-500 border-emerald-500 text-white'
+                              : node.status === 'in_progress'
+                                ? 'bg-blue-50 border-blue-500 text-blue-600'
+                                : 'bg-white border-slate-300 text-transparent'
+                          "
+                          :title="node.status === 'mastered' ? '已掌握（点击切换）' : node.status === 'in_progress' ? '学习中（点击切换）' : '待学习（点击切换）'"
+                          @click="cycleOutlineNodeStatus(node.id, node.status)"
+                        >
+                          <span v-if="node.status === 'mastered'">✓</span>
+                          <span v-else-if="node.status === 'in_progress'">•</span>
+                        </button>
+                        <div class="min-w-0 flex-1">
+                          <div
+                            class="text-xs font-semibold leading-snug"
+                            :class="node.status === 'mastered' ? 'text-slate-400 line-through' : 'text-slate-800'"
+                          >
+                            {{ node.title }}
+                          </div>
+                          <div v-if="node.goal" class="text-[10.5px] text-slate-500 leading-4 mt-0.5">
+                            {{ node.goal }}
+                          </div>
+                        </div>
+                      </div>
+                      <div class="flex items-center justify-between pt-1 border-t border-slate-100">
+                        <button
+                          type="button"
+                          class="text-[10.5px] text-blue-600 hover:text-blue-800 font-medium cursor-pointer"
+                          @click="askAiTeachNode(node.title, node.goal)"
+                        >
+                          让 AI 讲解 →
+                        </button>
+                        <button
+                          type="button"
+                          class="opacity-0 group-hover:opacity-100 text-slate-400 hover:text-rose-600 cursor-pointer transition"
+                          title="移除此章节"
+                          @click="handleDeleteLearningNode(node.id)"
+                        >
+                          <Delete class="w-3 h-3" />
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div v-if="learningState.summaries.length > 0" class="pt-2 border-t border-slate-100 space-y-1.5">
+                    <div class="text-[11px] font-semibold text-slate-600 px-0.5">
+                      阶段学习小结 ({{ learningState.summaries.length }})
+                    </div>
+                    <div
+                      v-for="s in learningState.summaries.slice(0, 6)"
+                      :key="s.id"
+                      class="rounded-xl bg-slate-50/90 border border-slate-200/70 px-2.5 py-2 space-y-1"
+                    >
+                      <div class="flex items-center justify-between gap-1">
+                        <span class="text-[11px] font-semibold text-slate-800 truncate">{{ s.title }}</span>
+                        <span class="text-[9.5px] font-mono text-slate-400 shrink-0">{{ formatShortTime(s.createdAt).slice(5) }}</span>
+                      </div>
+                      <p class="text-[10.5px] text-slate-600 leading-4 line-clamp-3">{{ s.takeaways }}</p>
+                    </div>
+                  </div>
+                </div>
+              </template>
             </div>
 
             <!-- 右侧超宽文档正文阅读/编辑主区 -->
@@ -1933,6 +2263,30 @@ onBeforeUnmount(() => {
 
                 <!-- 文档操作全部纯图标 + Tooltip -->
                 <div class="flex items-center gap-1.5 shrink-0">
+                  <el-tooltip v-if="!editingDoc" :content="readingFontSize === 'large' ? '切换标准字号' : '切换大字号阅读'" placement="bottom">
+                    <button
+                      type="button"
+                      class="h-7 px-2 rounded-full border text-[11px] font-semibold transition cursor-pointer"
+                      :class="
+                        readingFontSize === 'large'
+                          ? 'bg-blue-50 border-blue-300 text-blue-700'
+                          : 'bg-white border-slate-200 text-slate-600 hover:border-blue-300 hover:text-blue-600'
+                      "
+                      @click="toggleReadingFontSize"
+                    >
+                      {{ readingFontSize === 'large' ? 'A+' : 'A' }}
+                    </button>
+                  </el-tooltip>
+                  <el-tooltip :content="focusReading ? '退出专注阅读' : '专注阅读模式'" placement="bottom">
+                    <el-button
+                      size="small"
+                      circle
+                      :type="focusReading ? 'primary' : 'default'"
+                      :plain="!focusReading"
+                      :icon="FullScreen"
+                      @click="toggleFocusReading"
+                    />
+                  </el-tooltip>
                   <el-tooltip v-if="activeDocSnapshots.length > 0" content="撤回上次写入" placement="bottom">
                     <el-button
                       size="small"
@@ -1974,6 +2328,16 @@ onBeforeUnmount(() => {
                       @click="insertMermaidTemplate('er')"
                     />
                   </el-tooltip>
+                  <el-tooltip v-if="activeProject.docs.length > 1" content="删除当前文档" placement="bottom">
+                    <el-button
+                      size="small"
+                      circle
+                      type="danger"
+                      plain
+                      :icon="Delete"
+                      @click="handleDeleteDoc(activeDoc)"
+                    />
+                  </el-tooltip>
                   <el-tooltip :content="editingDoc ? '完成预览' : '编辑文档'" placement="bottom">
                     <el-button
                       size="small"
@@ -1987,6 +2351,15 @@ onBeforeUnmount(() => {
                 </div>
               </div>
 
+              <!-- 顶部极细阅读进度条 -->
+              <div v-if="!editingDoc && activeDocContent.trim()" class="h-0.5 w-full bg-slate-100 rounded-full overflow-hidden shrink-0">
+                <div
+                  class="h-full bg-blue-600 transition-all duration-150"
+                  :style="{ width: `${readingProgress}%` }"
+                />
+              </div>
+
+              <div class="relative flex-1 min-h-0 flex flex-col">
               <div
                 ref="docScrollRef"
                 class="flex-1 min-h-0 overflow-y-auto pr-1"
@@ -1997,13 +2370,19 @@ onBeforeUnmount(() => {
                   v-model="activeDocContent"
                   type="textarea"
                   :autosize="{ minRows: 20, maxRows: 50 }"
-                  placeholder="支持 Markdown 与 ```mermaid 流程图 / erDiagram 业务表关系图，点击右上角勾选图标查看渲染效果..."
+                  placeholder="支持 Markdown 与 ```mermaid / ```markmap / ```echarts / ```study_steps / ```study_quiz，点击右上角勾选图标查看渲染效果..."
                 />
                 <div
                   v-else-if="activeDocContent.trim()"
-                  class="rounded-2xl bg-white border border-slate-200/80 px-7 py-6 max-w-4xl mx-auto"
+                  class="rounded-2xl bg-white border border-slate-200/80 px-8 py-7 mx-auto transition-all"
+                  :class="focusReading ? 'max-w-3xl shadow-sm' : 'max-w-4xl'"
                 >
-                  <MarkdownWithMermaid :content="activeDocContent" heading-id-prefix="proj-heading-" />
+                  <MarkdownWithMermaid
+                    :content="activeDocContent"
+                    heading-id-prefix="proj-heading-"
+                    :font-size="readingFontSize"
+                    @ask-node="handleAskNode"
+                  />
                 </div>
                 <div
                   v-else
@@ -2028,6 +2407,16 @@ onBeforeUnmount(() => {
                     </el-button>
                   </div>
                 </div>
+              </div>
+              <button
+                v-if="readingProgress > 15 && !editingDoc"
+                type="button"
+                class="absolute right-4 bottom-4 h-9 px-3 rounded-full bg-white/95 border border-slate-200 shadow-md text-xs font-medium text-slate-600 hover:text-blue-600 hover:border-blue-300 flex items-center gap-1 cursor-pointer transition"
+                @click="scrollDocToTop"
+              >
+                <Top class="w-3.5 h-3.5" />
+                <span>顶部</span>
+              </button>
               </div>
             </div>
           </div>
@@ -2067,7 +2456,7 @@ onBeforeUnmount(() => {
 
             <div class="space-y-2">
               <div class="flex items-center justify-between">
-                <label class="text-[11px] font-medium text-slate-500">STAR 核心亮点（同步到简历时自动带入）</label>
+                <label class="text-[11px] font-medium text-slate-500">{{ isStudyMode ? '项目核心亮点' : 'STAR 核心亮点（同步到简历时自动带入）' }}</label>
                 <el-button size="small" type="primary" text :icon="Plus" @click="draft.highlights.push('')">
                   添加亮点
                 </el-button>
@@ -2096,7 +2485,7 @@ onBeforeUnmount(() => {
 
         <!-- 右侧：按需呼出的 AI 项目学习助手（默认收起，不挤压正文阅读） -->
         <div
-          v-show="aiPanelOpen"
+          v-show="aiPanelOpen && !focusReading"
           class="w-[420px] xl:w-[470px] shrink-0 app-card p-3.5 flex flex-col gap-2.5 min-h-0 overflow-hidden"
         >
           <div class="flex items-center justify-between gap-2 pb-2 border-b border-slate-100 shrink-0">
@@ -2223,11 +2612,84 @@ onBeforeUnmount(() => {
                 />
 
                 <div v-if="m.role === 'user'" class="whitespace-pre-wrap">{{ m.content }}</div>
-                <MarkdownWithMermaid v-else :content="m.content" compact />
+                <CollapsibleAiMessage v-else :streaming="false">
+                  <MarkdownWithMermaid :content="m.content" compact @ask-node="handleAskNode" />
+                </CollapsibleAiMessage>
 
                 <div v-if="m.cancelled" class="mt-1.5 text-[10px] text-amber-600">（本次回复已手动停止）</div>
 
-                <!-- AI 自动执行的目录/文档 Change Batch 清单卡片（支持点击跳转与一键全部撤回） -->
+                <!-- AI 回复快捷操作条 -->
+                <div
+                  v-if="m.role === 'assistant' && idx > 0"
+                  class="mt-2 pt-1.5 border-t border-slate-200/60 flex items-center gap-2 text-[11px] text-slate-500"
+                >
+                  <button
+                    type="button"
+                    class="inline-flex items-center gap-1 hover:text-blue-600 cursor-pointer transition"
+                    @click="copyAiReply(m.content)"
+                  >
+                    <DocumentCopy class="w-3 h-3" />
+                    <span>复制全文</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="inline-flex items-center gap-1 hover:text-blue-600 cursor-pointer transition"
+                    @click="saveAiReplyAsDoc(m.content)"
+                  >
+                    <Document class="w-3 h-3" />
+                    <span>存为文档</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="inline-flex items-center gap-1 hover:text-blue-600 cursor-pointer transition"
+                    @click="saveAiReplyAsSummary(m.content)"
+                  >
+                    <Reading class="w-3 h-3" />
+                    <span>存为小结</span>
+                  </button>
+                </div>
+
+                <!-- DEC-005：待确认的文档变更清单卡片（必须由用户点击确认后才执行） -->
+                <div
+                  v-if="m.role === 'assistant' && m.pendingActions?.length && m.pendingStatus !== 'applied'"
+                  class="mt-2.5 rounded-xl border p-2.5 space-y-2"
+                  :class="
+                    m.pendingStatus === 'dismissed'
+                      ? 'bg-slate-100/70 border-slate-200 text-slate-500'
+                      : 'bg-amber-50/70 border-amber-200/90 text-slate-800'
+                  "
+                >
+                  <div class="flex items-center justify-between gap-2">
+                    <span class="text-[11px] font-semibold" :class="m.pendingStatus === 'dismissed' ? 'text-slate-500' : 'text-amber-800'">
+                      {{ m.pendingStatus === 'dismissed' ? '已忽略本次文档变更建议' : `待确认的文档变更 (${m.pendingActions.length} 项)` }}
+                    </span>
+                  </div>
+                  <div class="space-y-1">
+                    <div
+                      v-for="(act, ai) in m.pendingActions"
+                      :key="ai"
+                      class="px-2 py-1 rounded-lg bg-white/90 border border-slate-200/70 text-[11px] flex items-center gap-2"
+                    >
+                      <span
+                        class="px-1.5 py-0.5 rounded text-[10px] font-semibold shrink-0"
+                        :class="
+                          describePendingAction(act).danger
+                            ? 'bg-rose-50 text-rose-700 border border-rose-200'
+                            : 'bg-blue-50 text-blue-700 border border-blue-200/70'
+                        "
+                      >
+                        {{ describePendingAction(act).badge }}
+                      </span>
+                      <span class="truncate text-slate-700">{{ describePendingAction(act).path }}</span>
+                    </div>
+                  </div>
+                  <div v-if="m.pendingStatus === 'pending'" class="flex items-center justify-end gap-2 pt-1">
+                    <el-button size="small" plain @click="dismissPendingActions(m)">暂不执行</el-button>
+                    <el-button size="small" type="primary" :icon="Check" @click="confirmPendingActions(m)">确认执行变更</el-button>
+                  </div>
+                </div>
+
+                <!-- 已确认执行的目录/文档 Change Batch 清单卡片（支持点击跳转与一键全部撤回） -->
                 <div
                   v-if="m.role === 'assistant' && m.changeBatch?.items?.length"
                   class="mt-2.5 rounded-xl border p-2.5 space-y-2"
@@ -2240,7 +2702,7 @@ onBeforeUnmount(() => {
                   <div class="flex items-center justify-between gap-2">
                     <span class="text-[11px] font-semibold flex items-center gap-1.5" :class="m.changeBatch.reverted ? 'text-slate-500' : 'text-blue-700'">
                       <Check class="w-3.5 h-3.5" />
-                      {{ m.changeBatch.reverted ? '已撤回本次全部变更' : `已自动落库 ${m.changeBatch.items.length} 项变更` }}
+                      {{ m.changeBatch.reverted ? '已撤回本次全部变更' : `已执行落库 ${m.changeBatch.items.length} 项变更` }}
                     </span>
                     <el-button
                       v-if="!m.changeBatch.reverted"
@@ -2288,7 +2750,7 @@ onBeforeUnmount(() => {
                 >
                   <div class="font-semibold flex items-center gap-1.5">
                     <span class="w-1.5 h-1.5 rounded-full bg-blue-600 animate-pulse" />
-                    <span>正在生成并写入项目目录/文档...</span>
+                    <span>正在整理待确认的文档变更方案...</span>
                   </div>
                   <div v-for="(h, hi) in streamingView.liveHints" :key="hi" class="truncate text-blue-700/90 pl-3">
                     • {{ h }}
@@ -2298,7 +2760,20 @@ onBeforeUnmount(() => {
             </div>
           </div>
 
-          <div class="pt-1 shrink-0">
+          <div class="pt-1 shrink-0 space-y-1.5">
+            <!-- 可视化引导学习快捷指令 -->
+            <div class="flex flex-wrap gap-1.5">
+              <button
+                v-for="chip in VISUAL_STUDY_CHIPS"
+                :key="chip.label"
+                type="button"
+                class="px-2.5 py-1 rounded-full bg-blue-50/80 hover:bg-blue-100 text-blue-700 border border-blue-200/70 text-[11px] font-medium transition cursor-pointer disabled:opacity-40"
+                :disabled="chatSending"
+                @click="sendProjectChat(chip.prompt)"
+              >
+                {{ chip.label }}
+              </button>
+            </div>
             <div class="rounded-2xl border border-slate-200/90 bg-slate-50/60 shadow-sm focus-within:bg-white focus-within:border-blue-400 focus-within:ring-2 focus-within:ring-blue-100/80 transition-all px-3.5 pt-2.5 pb-2">
               <div v-if="chatAttachments.length" class="flex flex-wrap gap-1.5 mb-2">
                 <span

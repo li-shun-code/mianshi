@@ -3,7 +3,10 @@ import { computed, ref } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
 import { ArrowDown, ArrowRight, Delete, Plus, Reading, Search } from '@element-plus/icons-vue';
 import { cards, key, now, selected, type Card } from '../utils/training';
+import { useStealthStore } from '../utils/stealthStore';
 import MarkdownWithMermaid from '../components/MarkdownWithMermaid.vue';
+
+const { t } = useStealthStore();
 
 const props = defineProps<{ analysis?: boolean }>();
 const emit = defineEmits<{ (e: 'go', tab: 'practice' | 'quiz' | 'history'): void; (e: 'add'): void }>();
@@ -67,13 +70,13 @@ async function removeCard(card: Card) {
   <div class="max-w-6xl mx-auto px-6 py-5 space-y-5">
     <header class="app-card px-5 py-4 flex flex-wrap items-center justify-between gap-3">
       <div>
-        <h1 class="text-xl font-bold text-slate-900">题库与薄弱项</h1>
+        <h1 class="text-xl font-bold text-slate-900">{{ t('题库与薄弱项', '知识点汇总') }}</h1>
         <p class="text-xs text-slate-500 mt-1">
           共收录 {{ cards.length }} 道题 · 待复习 {{ dueCount }} 道 · 薄弱未记住 {{ weakCount }} 道
         </p>
       </div>
       <div class="flex items-center gap-2">
-        <el-button size="small" :icon="Reading" @click="emit('go', 'quiz')">AI 专项刷题</el-button>
+        <el-button size="small" :icon="Reading" @click="emit('go', 'quiz')">{{ t('AI 专项刷题', 'AI 专项演练') }}</el-button>
         <el-button size="small" type="primary" :icon="Plus" @click="emit('add')">新增题卡</el-button>
       </div>
     </header>

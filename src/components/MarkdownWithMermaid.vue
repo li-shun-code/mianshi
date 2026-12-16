@@ -4,22 +4,35 @@ import { ElMessage } from 'element-plus';
 import { Download, FullScreen, RefreshLeft, ZoomIn, ZoomOut } from '@element-plus/icons-vue';
 import { marked } from 'marked';
 import mermaid from 'mermaid';
+import hljs from 'highlight.js';
+import 'highlight.js/styles/github.css';
 import { tauriApi } from '../api/tauri';
+import MarkmapBlock from './MarkmapBlock.vue';
+import EchartsBlock from './EchartsBlock.vue';
+import InteractiveStudyBlock from './InteractiveStudyBlock.vue';
 
 const props = withDefaults(
   defineProps<{
     content: string;
     compact?: boolean;
     headingIdPrefix?: string;
+    fontSize?: 'normal' | 'large';
   }>(),
   {
     compact: false,
     headingIdPrefix: 'md-heading-',
+    fontSize: 'normal',
   },
 );
 
+const emit = defineEmits<{
+  (e: 'ask-node', prompt: string): void;
+}>();
+
+type VisualBlockType = 'mermaid' | 'markmap' | 'echarts' | 'study_steps' | 'study_quiz';
+
 interface BlockSegment {
-  type: 'markdown' | 'mermaid';
+  type: 'markdown' | VisualBlockType;
   raw: string;
   html?: string;
   key: string;
@@ -42,15 +55,15 @@ function ensureMermaidInit() {
     securityLevel: 'loose',
     theme: 'base',
     themeVariables: {
-      primaryColor: '#EFF6FF',
-      primaryTextColor: '#0F172A',
-      primaryBorderColor: '#2563EB',
-      lineColor: '#3B82F6',
-      secondaryColor: '#F0F9FF',
+      primaryColor: '#F1F5F9',
+      primaryTextColor: '#1E293B',
+      primaryBorderColor: '#336699',
+      lineColor: '#64748B',
+      secondaryColor: '#F8FAFC',
       tertiaryColor: '#F8FAFC',
       edgeLabelBackground: '#FFFFFF',
       clusterBkg: '#F8FAFC',
-      clusterBorder: '#93C5FD',
+      clusterBorder: '#CBD5E1',
       fontFamily: '-apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif',
     },
   });
@@ -66,7 +79,7 @@ function injectHeadingIds(html: string, counter: { value: number }, prefix: stri
 
 function parseSegments(src: string): BlockSegment[] {
   const text = src || '';
-  const regex = /```mermaid[ \t]*\r?\n([\s\S]*?)```/gi;
+  const regex = /```(mermaid|markmap|echarts|study_steps|study_quiz)[ \t]*\r?\n([\s\S]*?)```/gi;
   const out: BlockSegment[] = [];
   const headingCounter = { value: 0 };
   let lastIndex = 0;
@@ -86,12 +99,13 @@ function parseSegments(src: string): BlockSegment[] {
         });
       }
     }
-    const code = (match[1] || '').trim();
+    const blockType = (match[1] || '').toLowerCase() as VisualBlockType;
+    const code = (match[2] || '').trim();
     if (code) {
       out.push({
-        type: 'mermaid',
+        type: blockType,
         raw: code,
-        key: `mmd_${idx++}`,
+        key: `${blockType}_${idx++}`,
       });
     }
     lastIndex = regex.lastIndex;
@@ -114,6 +128,10 @@ function parseSegments(src: string): BlockSegment[] {
 
 const segments = ref<BlockSegment[]>([]);
 const diagramStates = ref<Record<string, MermaidState>>({});
+const containerRef = ref<HTMLElement | null>(null);
+const expandedMermaidKeys = ref<Record<string, boolean>>({});
+const tallMermaidKeys = ref<Record<string, boolean>>({});
+const selectedMermaidNodes = ref<Record<string, string>>({});
 
 // 放大查看弹窗状态（矢量清晰缩放 + 拖拽平移 + 滚轮缩放）
 const zoomVisible = ref(false);
@@ -126,6 +144,13 @@ const zoomViewportRef = ref<HTMLElement | null>(null);
 const isPanning = ref(false);
 const panStart = ref({ x: 0, y: 0, scrollLeft: 0, scrollTop: 0 });
 const zoomOptions = [75, 100, 150, 200, 300];
+
+const proseSizeClass = computed(() => {
+  if (props.compact) return 'mmd-prose-compact text-[13px]';
+  return props.fontSize === 'large'
+    ? 'mmd-prose-doc mmd-prose-large text-[16px]'
+    : 'mmd-prose-doc text-[14.5px]';
+});
 
 function extractSvgDimensions(svg: string): { width: number; height: number } {
   const vb = svg.match(/viewBox=["']\s*([-\d.]+)[\s,]+([-\d.]+)[\s,]+([-\d.]+)[\s,]+([-\d.]+)\s*["']/i);
@@ -142,7 +167,6 @@ function extractSvgDimensions(svg: string): { width: number; height: number } {
 }
 
 function prepareZoomSvg(svg: string): string {
-  // 去掉 Mermaid 内联的 max-width 与 width="100%" 限制，让矢量 SVG 按外层容器精确放大且不糊
   return svg.replace(/<svg\b([^>]*)>/i, (_full, attrs: string) => {
     const cleaned = attrs
       .replace(/\bstyle="[^"]*"/gi, '')
@@ -181,7 +205,6 @@ function fitZoomToViewport() {
   const scaleByW = (availW / zoomBaseWidth.value) * 100;
   const scaleByH = (availH / (zoomBaseWidth.value * zoomNaturalRatio.value)) * 100;
   const best = Math.min(scaleByW, scaleByH);
-  // 若按高度适配太小（极宽架构图），优先按宽度适配保证文字清晰可读
   const chosen = best < 80 && scaleByW >= 90 ? scaleByW : best;
   setZoomScale(Math.max(85, Math.min(220, chosen)));
 }
@@ -226,6 +249,159 @@ function detectDiagramTitle(code: string): string {
   return 'Mermaid 图表';
 }
 
+function toggleMermaidExpand(key: string) {
+  expandedMermaidKeys.value = {
+    ...expandedMermaidKeys.value,
+    [key]: !expandedMermaidKeys.value[key],
+  };
+}
+
+function handleMermaidClick(seg: BlockSegment, event: MouseEvent) {
+  const target = event.target as HTMLElement | null;
+  if (target) {
+    const nodeEl = target.closest(
+      '.node, .actor, .entityBox, .cluster-label, .nodeLabel, .edgeLabel, g[id*="flowchart"], g[id*="entity"]',
+    ) as HTMLElement | null;
+    const rawLabel = (nodeEl?.textContent || '').replace(/\s+/g, ' ').trim();
+    if (rawLabel && rawLabel.length <= 80) {
+      selectedMermaidNodes.value = {
+        ...selectedMermaidNodes.value,
+        [seg.key]: rawLabel,
+      };
+      return;
+    }
+  }
+  openZoom(seg);
+}
+
+function clearSelectedMermaidNode(key: string) {
+  const next = { ...selectedMermaidNodes.value };
+  delete next[key];
+  selectedMermaidNodes.value = next;
+}
+
+async function copyNodeLabel(label: string) {
+  try {
+    await navigator.clipboard.writeText(label);
+    ElMessage.success(`已复制节点：${label}`);
+  } catch {
+    ElMessage.warning('复制失败，请手动复制');
+  }
+}
+
+function askAboutMermaidNode(seg: BlockSegment, label: string) {
+  const title = detectDiagramTitle(seg.raw);
+  emit(
+    'ask-node',
+    `在「${title}」中，请结合当前项目或源码深入讲解节点「${label}」的职责、上下游交互以及关键实现细节。`,
+  );
+}
+
+function decorateOverflowBlocks() {
+  const root = containerRef.value;
+  if (!root) return;
+
+  // 0) 使用 highlight.js 对代码块进行语法高亮
+  root.querySelectorAll<HTMLElement>('.mmd-prose pre code').forEach((codeEl) => {
+    if (codeEl.dataset.hljsDone === '1') return;
+    try {
+      hljs.highlightElement(codeEl);
+      codeEl.dataset.hljsDone = '1';
+    } catch {
+      // ignore highlight errors on unknown languages
+    }
+  });
+
+  // 1) 超长代码块（> 320px）限高折叠 + 一键复制 + 展开全部/收起
+  const preNodes = root.querySelectorAll<HTMLPreElement>('.mmd-prose pre');
+  preNodes.forEach((pre) => {
+    if (pre.closest('.mmd-collapsible-pre')) return;
+    if (pre.scrollHeight <= 320) return;
+    const parent = pre.parentNode;
+    if (!parent) return;
+
+    const wrapper = document.createElement('div');
+    wrapper.className = 'mmd-collapsible-pre mmd-collapsed';
+
+    const copyBtn = document.createElement('button');
+    copyBtn.type = 'button';
+    copyBtn.className = 'mmd-block-copy-btn';
+    copyBtn.textContent = '复制代码';
+    copyBtn.addEventListener('click', async () => {
+      try {
+        await navigator.clipboard.writeText(pre.innerText || '');
+        copyBtn.textContent = '已复制';
+        window.setTimeout(() => {
+          copyBtn.textContent = '复制代码';
+        }, 1400);
+      } catch {
+        ElMessage.warning('复制失败，请手动选中复制');
+      }
+    });
+
+    const footer = document.createElement('div');
+    footer.className = 'mmd-block-footer';
+    const toggleBtn = document.createElement('button');
+    toggleBtn.type = 'button';
+    toggleBtn.className = 'mmd-block-toggle-btn';
+    toggleBtn.textContent = '展开全部';
+    toggleBtn.addEventListener('click', () => {
+      const collapsed = wrapper.classList.toggle('mmd-collapsed');
+      toggleBtn.textContent = collapsed ? '展开全部' : '收起';
+    });
+    footer.appendChild(toggleBtn);
+
+    parent.insertBefore(wrapper, pre);
+    wrapper.appendChild(copyBtn);
+    wrapper.appendChild(pre);
+    wrapper.appendChild(footer);
+  });
+
+  // 2) 超长表格（> 360px）限高折叠 + 展开全部/收起
+  const tableNodes = root.querySelectorAll<HTMLTableElement>('.mmd-prose table');
+  tableNodes.forEach((table) => {
+    if (table.closest('.mmd-collapsible-table')) return;
+    if (table.scrollHeight <= 360) return;
+    const parent = table.parentNode;
+    if (!parent) return;
+
+    const wrapper = document.createElement('div');
+    wrapper.className = 'mmd-collapsible-table mmd-collapsed';
+
+    const scroller = document.createElement('div');
+    scroller.className = 'mmd-table-scroller';
+
+    const footer = document.createElement('div');
+    footer.className = 'mmd-block-footer';
+    const toggleBtn = document.createElement('button');
+    toggleBtn.type = 'button';
+    toggleBtn.className = 'mmd-block-toggle-btn';
+    toggleBtn.textContent = '展开全部';
+    toggleBtn.addEventListener('click', () => {
+      const collapsed = wrapper.classList.toggle('mmd-collapsed');
+      toggleBtn.textContent = collapsed ? '展开全部' : '收起';
+    });
+    footer.appendChild(toggleBtn);
+
+    parent.insertBefore(wrapper, table);
+    scroller.appendChild(table);
+    wrapper.appendChild(scroller);
+    wrapper.appendChild(footer);
+  });
+
+  // 3) 测量超高 Mermaid 图表（正文 > 420px / 紧凑模式 > 300px）
+  const mmdThreshold = props.compact ? 300 : 420;
+  const nextTall: Record<string, boolean> = {};
+  root.querySelectorAll<HTMLElement>('[data-mmd-key]').forEach((el) => {
+    const key = el.getAttribute('data-mmd-key') || '';
+    if (!key) return;
+    if (el.scrollHeight > mmdThreshold) {
+      nextTall[key] = true;
+    }
+  });
+  tallMermaidKeys.value = nextTall;
+}
+
 async function renderAllMermaid() {
   const parsed = parseSegments(props.content);
   segments.value = parsed;
@@ -236,6 +412,9 @@ async function renderAllMermaid() {
     }
   }
   diagramStates.value = nextStates;
+
+  await nextTick();
+  decorateOverflowBlocks();
 
   const mermaidSegments = parsed.filter((s) => s.type === 'mermaid');
   if (!mermaidSegments.length) return;
@@ -264,6 +443,9 @@ async function renderAllMermaid() {
       };
     }
   }
+
+  await nextTick();
+  decorateOverflowBlocks();
 }
 
 function openZoom(seg: BlockSegment) {
@@ -272,7 +454,6 @@ function openZoom(seg: BlockSegment) {
   zoomSvgRaw.value = state.svg;
   zoomTitle.value = detectDiagramTitle(seg.raw);
   const dim = extractSvgDimensions(state.svg);
-  // 至少以 1040px 为基准宽度，避免复杂流程图默认渲染偏小看不清
   zoomBaseWidth.value = Math.max(dim.width, 1040);
   zoomNaturalRatio.value = Math.max(0.15, Math.min(3.0, dim.height / dim.width));
   zoomScale.value = 100;
@@ -319,23 +500,43 @@ onMounted(() => {
 </script>
 
 <template>
-  <div class="mmd-container space-y-4">
+  <div ref="containerRef" class="mmd-container space-y-4">
     <template v-for="seg in segments" :key="seg.key">
       <div
         v-if="seg.type === 'markdown'"
-        class="mmd-prose md-body text-slate-800"
-        :class="compact ? 'mmd-prose-compact text-[13px]' : 'mmd-prose-doc text-[14.5px]'"
+        class="mmd-prose md-body prose prose-slate max-w-none text-slate-800"
+        :class="proseSizeClass"
         v-html="seg.html"
+      />
+
+      <MarkmapBlock
+        v-else-if="seg.type === 'markmap'"
+        :code="seg.raw"
+        :height-px="compact ? 300 : 400"
+      />
+
+      <EchartsBlock
+        v-else-if="seg.type === 'echarts'"
+        :code="seg.raw"
+        :height-px="compact ? 280 : 360"
+      />
+
+      <InteractiveStudyBlock
+        v-else-if="seg.type === 'study_steps' || seg.type === 'study_quiz'"
+        :kind="seg.type"
+        :code="seg.raw"
+        @ask-node="(prompt) => emit('ask-node', prompt)"
       />
 
       <div
         v-else
-        class="rounded-xl border border-blue-200/80 bg-white overflow-hidden shadow-2xs"
+        class="rounded-xl border border-slate-200 bg-white overflow-hidden shadow-2xs"
       >
-        <div class="px-3.5 py-2 bg-blue-50/70 border-b border-blue-100 flex items-center justify-between gap-2">
-          <span class="text-xs font-semibold text-blue-700 flex items-center gap-1.5">
-            <span class="w-1.5 h-1.5 rounded-full bg-blue-500" />
+        <div class="px-3.5 py-2 bg-slate-50 border-b border-slate-200/80 flex items-center justify-between gap-2">
+          <span class="text-xs font-semibold text-slate-700 flex items-center gap-1.5">
+            <span class="w-1.5 h-1.5 rounded-full bg-[#336699]" />
             {{ detectDiagramTitle(seg.raw) }}
+            <span class="hidden sm:inline text-[11px] font-normal text-slate-500">· 点击节点可追问 AI</span>
           </span>
           <div class="flex items-center gap-1">
             <el-button
@@ -372,15 +573,70 @@ onMounted(() => {
           <div class="text-xs text-amber-700 font-medium">
             Mermaid 语法解析失败，已保留源码展示：{{ diagramStates[seg.key].error }}
           </div>
-          <pre class="text-xs font-mono text-slate-700 bg-white border border-amber-200/80 rounded-lg p-3 overflow-x-auto whitespace-pre">{{ seg.raw }}</pre>
+          <pre class="text-xs font-mono text-slate-700 bg-white border border-amber-200/80 rounded-lg p-3 overflow-x-auto whitespace-pre max-h-72 overflow-y-auto">{{ seg.raw }}</pre>
         </div>
 
         <div
           v-else-if="diagramStates[seg.key]?.svg"
-          class="mmd-svg-wrap p-4 overflow-x-auto bg-white flex justify-center cursor-zoom-in"
-          @click="openZoom(seg)"
-          v-html="diagramStates[seg.key].svg"
-        />
+          class="relative"
+        >
+          <div
+            :data-mmd-key="seg.key"
+            class="mmd-svg-wrap p-4 overflow-x-auto bg-white flex justify-center cursor-pointer transition-all"
+            :class="
+              tallMermaidKeys[seg.key] && !expandedMermaidKeys[seg.key]
+                ? compact
+                  ? 'max-h-[300px] overflow-y-hidden'
+                  : 'max-h-[420px] overflow-y-hidden'
+                : ''
+            "
+            @click="handleMermaidClick(seg, $event)"
+            v-html="diagramStates[seg.key].svg"
+          />
+
+          <div
+            v-if="selectedMermaidNodes[seg.key]"
+            class="px-3.5 py-2 bg-slate-50 border-t border-slate-200/80 flex flex-wrap items-center justify-between gap-2 text-xs"
+          >
+            <div class="text-slate-700 truncate max-w-[60%]">
+              已选节点：<span class="font-semibold text-slate-900">{{ selectedMermaidNodes[seg.key] }}</span>
+            </div>
+            <div class="flex items-center gap-1.5">
+              <button
+                type="button"
+                class="px-2 py-1 rounded-md bg-white border border-slate-200 text-slate-600 hover:text-slate-900 hover:border-slate-300 transition"
+                @click.stop="copyNodeLabel(selectedMermaidNodes[seg.key])"
+              >复制节点名</button>
+              <button
+                type="button"
+                class="px-2.5 py-1 rounded-md bg-[#336699] text-white font-medium hover:bg-[#2a547d] transition"
+                @click.stop="askAboutMermaidNode(seg, selectedMermaidNodes[seg.key])"
+              >让 AI 深入讲解</button>
+              <button
+                type="button"
+                class="px-1.5 py-1 text-slate-400 hover:text-slate-600"
+                @click.stop="clearSelectedMermaidNode(seg.key)"
+              >关闭</button>
+            </div>
+          </div>
+
+          <div
+            v-if="tallMermaidKeys[seg.key] && !expandedMermaidKeys[seg.key]"
+            class="pointer-events-none absolute inset-x-0 bottom-8 h-12 bg-gradient-to-t from-white to-transparent"
+          />
+          <div
+            v-if="tallMermaidKeys[seg.key]"
+            class="px-3 py-1.5 border-t border-slate-100 bg-slate-50/90 flex items-center justify-center"
+          >
+            <button
+              type="button"
+              class="text-[11px] font-medium text-slate-600 hover:text-slate-900 cursor-pointer px-2 py-0.5 rounded hover:bg-slate-200/60 transition"
+              @click.stop="toggleMermaidExpand(seg.key)"
+            >
+              {{ expandedMermaidKeys[seg.key] ? '收起' : '展开完整图表' }}
+            </button>
+          </div>
+        </div>
       </div>
     </template>
 
@@ -471,15 +727,24 @@ onMounted(() => {
   height: auto;
 }
 
+.mmd-svg-wrap :deep(.node),
+.mmd-svg-wrap :deep(.actor) {
+  cursor: pointer;
+}
+
 .mmd-zoom-canvas :deep(svg) {
   max-width: none;
   height: auto;
 }
 
-/* 飞书/Notion 风格文档正文排版增强 */
+/* 舒适长文阅读排版增强 */
 .mmd-prose-doc {
   line-height: 1.85;
   color: #1e293b;
+}
+
+.mmd-prose-large {
+  line-height: 1.95;
 }
 
 .mmd-prose-doc :deep(h1) {
@@ -503,12 +768,12 @@ onMounted(() => {
 .mmd-prose-doc :deep(h3) {
   font-size: 1.02rem;
   font-weight: 700;
-  color: #1d4ed8;
+  color: #1e293b;
   margin: 1.15rem 0 0.5rem;
 }
 
 .mmd-prose-doc :deep(p) {
-  margin: 0.6rem 0;
+  margin: 0.65rem 0;
 }
 
 .mmd-prose-doc :deep(ul),
@@ -524,7 +789,7 @@ onMounted(() => {
 .mmd-prose-doc :deep(blockquote) {
   margin: 0.9rem 0;
   padding: 0.65rem 1rem;
-  border-left: 3px solid #2563eb;
+  border-left: 3px solid #94a3b8;
   background: #f8fafc;
   border-radius: 0 0.5rem 0.5rem 0;
   color: #334155;
@@ -538,7 +803,7 @@ onMounted(() => {
   border: 1px solid #e2e8f0;
   overflow-x: auto;
   font-size: 13px;
-  line-height: 1.6;
+  line-height: 1.65;
 }
 
 .mmd-prose-doc :deep(code) {
@@ -546,8 +811,8 @@ onMounted(() => {
 }
 
 .mmd-prose-doc :deep(:not(pre) > code) {
-  background: #eff6ff;
-  color: #1d4ed8;
+  background: #f1f5f9;
+  color: #334155;
   padding: 0.1rem 0.35rem;
   border-radius: 0.35rem;
   font-size: 0.9em;
@@ -561,12 +826,12 @@ onMounted(() => {
 }
 
 .mmd-prose-doc :deep(th) {
-  background: #eff6ff;
-  color: #1e3a8a;
+  background: #f8fafc;
+  color: #1e293b;
   font-weight: 600;
   text-align: left;
   padding: 0.55rem 0.75rem;
-  border: 1px solid #dbeafe;
+  border: 1px solid #e2e8f0;
 }
 
 .mmd-prose-doc :deep(td) {
@@ -577,5 +842,83 @@ onMounted(() => {
 
 .mmd-prose-doc :deep(tr:nth-child(even) td) {
   background: #f8fafc;
+}
+
+/* 超长代码块与超长表格统一限高收敛样式 */
+:deep(.mmd-collapsible-pre),
+:deep(.mmd-collapsible-table) {
+  position: relative;
+  margin: 0.75rem 0;
+  border: 1px solid #e2e8f0;
+  border-radius: 0.75rem;
+  background: #f8fafc;
+  overflow: hidden;
+}
+
+:deep(.mmd-collapsible-pre pre) {
+  margin: 0 !important;
+  border: none !important;
+  border-radius: 0 !important;
+  padding-top: 2rem;
+}
+
+:deep(.mmd-collapsible-pre.mmd-collapsed pre) {
+  max-height: 300px;
+  overflow-y: auto;
+}
+
+:deep(.mmd-collapsible-table .mmd-table-scroller) {
+  overflow-x: auto;
+}
+
+:deep(.mmd-collapsible-table.mmd-collapsed .mmd-table-scroller) {
+  max-height: 340px;
+  overflow-y: auto;
+}
+
+:deep(.mmd-collapsible-table table) {
+  margin: 0 !important;
+}
+
+:deep(.mmd-block-copy-btn) {
+  position: absolute;
+  top: 0.45rem;
+  right: 0.55rem;
+  z-index: 2;
+  padding: 0.15rem 0.55rem;
+  font-size: 11px;
+  color: #475569;
+  background: rgba(255, 255, 255, 0.92);
+  border: 1px solid #cbd5e1;
+  border-radius: 0.4rem;
+  cursor: pointer;
+}
+
+:deep(.mmd-block-copy-btn:hover) {
+  color: #336699;
+  border-color: #94a3b8;
+}
+
+:deep(.mmd-block-footer) {
+  display: flex;
+  justify-content: center;
+  padding: 0.35rem 0.75rem;
+  background: linear-gradient(180deg, rgba(248, 250, 252, 0.85), #f8fafc);
+  border-top: 1px solid #e2e8f0;
+}
+
+:deep(.mmd-block-toggle-btn) {
+  font-size: 11px;
+  font-weight: 500;
+  color: #336699;
+  background: transparent;
+  border: none;
+  padding: 0.15rem 0.65rem;
+  border-radius: 0.4rem;
+  cursor: pointer;
+}
+
+:deep(.mmd-block-toggle-btn:hover) {
+  background: #f1f5f9;
 }
 </style>

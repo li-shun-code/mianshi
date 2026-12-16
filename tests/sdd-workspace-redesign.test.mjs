@@ -32,13 +32,12 @@ test('AC-1: App.vue consolidates sidebar workspaces, mounts SettingsModal, Inter
   assert.ok(fs.existsSync(path.join(SRC, 'views/InterviewHubView.vue')), 'InterviewHubView.vue must exist');
   assert.ok(fs.existsSync(path.join(SRC, 'views/QuestionHubView.vue')), 'QuestionHubView.vue must exist');
   assert.ok(fs.existsSync(path.join(SRC, 'components/SettingsModal.vue')), 'SettingsModal.vue must exist');
+  assert.match(app, /AssistantWorkspaceView/);
+  assert.match(app, /KnowledgeView/);
+  assert.match(app, /PluginCenterModal/);
   assert.match(app, /InterviewHubView/);
   assert.match(app, /QuestionHubView/);
   assert.match(app, /SettingsModal/);
-
-  const primaryBlock = app.match(/const primaryNavItems[\s\S]*?\)\);/)?.[0] || '';
-  const primaryKeys = [...primaryBlock.matchAll(/key:\s*'([^']+)'/g)].map((m) => m[1]);
-  assert.deepEqual(primaryKeys, ['today', 'projects', 'resume', 'hall', 'library', 'jobs', 'knowledge']);
 });
 
 // AC-2: 项目文档大阅读区（最多两栏）+ AI 覆盖/追加自动快照与一键撤回

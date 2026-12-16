@@ -389,6 +389,109 @@ export const tauriApi = {
     invoke<PagedDocsResult>('list_knowledge_docs', { folderId, keyword, page, pageSize }),
   createKnowledgeFolder: (parentId: number, name: string) =>
     invoke<number>('create_knowledge_folder', { parentId, name }),
+  syncProjectDocToKnowledge: (projectName: string, docTitle: string, content: string) =>
+    invoke<number>('sync_project_doc_to_knowledge', { projectName, docTitle, content }),
+  scanLocalMcpServers: (projectDir?: string | null) =>
+    invoke<
+      Array<{
+        id: string;
+        name: string;
+        transport: 'stdio' | 'http' | 'sse';
+        command?: string;
+        args?: string[];
+        url?: string;
+        envKeys?: string[];
+        source: string;
+      }>
+    >('scan_local_mcp_servers', { projectDir: projectDir ?? null }),
+  scanLocalSkills: (projectDir?: string | null) =>
+    invoke<
+      Array<{
+        slug: string;
+        name: string;
+        description: string;
+        instructions: string;
+        source: string;
+        filePath: string;
+      }>
+    >('scan_local_skills', { projectDir: projectDir ?? null }),
+  scanLocalSshHosts: () =>
+    invoke<
+      Array<{
+        alias: string;
+        host: string;
+        port: number;
+        username: string;
+        identityFile?: string;
+      }>
+    >('scan_local_ssh_hosts'),
+  testSshHost: (params: {
+    host: string;
+    port?: number;
+    username: string;
+    identityFile?: string | null;
+  }) =>
+    invoke<{
+      success: boolean;
+      elapsedMs: number;
+      message: string;
+      stdout: string;
+      stderr: string;
+    }>('test_ssh_host', {
+      host: params.host,
+      port: params.port ?? 22,
+      username: params.username,
+      identityFile: params.identityFile ?? null,
+    }),
+  runSshCommand: (params: {
+    host: string;
+    port?: number;
+    username: string;
+    identityFile?: string | null;
+    remoteCommand: string;
+    timeoutSeconds?: number;
+  }) =>
+    invoke<{
+      success: boolean;
+      exitCode: number;
+      elapsedMs: number;
+      stdout: string;
+      stderr: string;
+    }>('run_ssh_command', {
+      host: params.host,
+      port: params.port ?? 22,
+      username: params.username,
+      identityFile: params.identityFile ?? null,
+      remoteCommand: params.remoteCommand,
+      timeoutSeconds: params.timeoutSeconds ?? 60,
+    }),
+  deployProjectViaSsh: (params: {
+    host: string;
+    port?: number;
+    username: string;
+    identityFile?: string | null;
+    localDir: string;
+    remoteDir: string;
+    excludePatterns?: string[] | null;
+    postDeployCmd?: string | null;
+  }) =>
+    invoke<{
+      success: boolean;
+      elapsedMs: number;
+      steps: string[];
+      stdout: string;
+      stderr: string;
+      message: string;
+    }>('deploy_project_via_ssh', {
+      host: params.host,
+      port: params.port ?? 22,
+      username: params.username,
+      identityFile: params.identityFile ?? null,
+      localDir: params.localDir,
+      remoteDir: params.remoteDir,
+      excludePatterns: params.excludePatterns ?? null,
+      postDeployCmd: params.postDeployCmd ?? null,
+    }),
   deleteKnowledgeFolder: (folderId: number) => invoke<void>('delete_knowledge_folder', { folderId }),
   clearKnowledgeBase: () => invoke<void>('clear_knowledge_base'),
   importKnowledgeFiles: (folderId: number, paths: string[]) =>
@@ -533,6 +636,7 @@ export const tauriApi = {
     activeDocContent: string;
     docsSnapshot: Array<{ path: string; content: string }>;
     contextSummary?: string | null;
+    learningAnchor?: string | null;
     history: SimpleChatTurn[];
     userMessage: string;
     projectPaths?: string[] | null;
@@ -547,6 +651,7 @@ export const tauriApi = {
       activeDocContent: params.activeDocContent,
       docsSnapshot: params.docsSnapshot,
       contextSummary: params.contextSummary ?? null,
+      learningAnchor: params.learningAnchor ?? null,
       history: params.history,
       userMessage: params.userMessage,
       projectPaths: params.projectPaths ?? null,
@@ -698,4 +803,241 @@ export const tauriApi = {
       body: JSON.stringify(entries),
     });
   },
+
+  // Module A: Git Workspace (Diff / Checkpoint / Worktree) & @Mentions
+  gitWorkspaceStatus: (repoDir: string) =>
+    invoke<{
+      isGitRepo: boolean;
+      repoRoot: string;
+      branch: string;
+      files: Array<{
+        path: string;
+        status: string;
+        additions: number;
+        deletions: number;
+        untracked: boolean;
+      }>;
+      clean: boolean;
+    }>('git_workspace_status', { repoDir }),
+  gitFileDiff: (repoDir: string, filePath?: string | null) =>
+    invoke<string>('git_file_diff', { repoDir, filePath: filePath ?? null }),
+  gitCreateCheckpoint: (repoDir: string, label?: string | null) =>
+    invoke<{
+      id: string;
+      label: string;
+      refName: string;
+      commitHash: string;
+      branch: string;
+      fileCount: number;
+      createdAt: string;
+    }>('git_create_checkpoint', { repoDir, label: label ?? null }),
+  gitRestoreCheckpoint: (repoDir: string, refName: string) =>
+    invoke<string>('git_restore_checkpoint', { repoDir, refName }),
+  gitListWorktrees: (repoDir: string) =>
+    invoke<Array<{ path: string; branch: string; head: string; isMain: boolean }>>(
+      'git_list_worktrees',
+      { repoDir },
+    ),
+  gitCreateWorktree: (repoDir: string, branchName: string) =>
+    invoke<{ path: string; branch: string; head: string; isMain: boolean }>('git_create_worktree', {
+      repoDir,
+      branchName,
+    }),
+  gitRemoveWorktree: (repoDir: string, worktreePath: string, force?: boolean) =>
+    invoke<string>('git_remove_worktree', { repoDir, worktreePath, force: force ?? false }),
+  gitCommitAll: (repoDir: string, message: string) =>
+    invoke<string>('git_commit_all', { repoDir, message }),
+  gitDiscardFile: (repoDir: string, filePath: string, untracked?: boolean) =>
+    invoke<string>('git_discard_file', { repoDir, filePath, untracked: untracked ?? false }),
+  listWorkspaceFilesForMention: (projectDir: string, maxFiles?: number) =>
+    invoke<string[]>('list_workspace_files_for_mention', { projectDir, maxFiles: maxFiles ?? 450 }),
+  readWorkspaceFileForMention: (projectDir: string, relPath: string) =>
+    invoke<string>('read_workspace_file_for_mention', { projectDir, relPath }),
+
+  // Module B: Live MCP Client (JSON-RPC 2.0)
+  probeMcpServer: (params: {
+    transport: string;
+    command?: string | null;
+    args?: string[] | null;
+    url?: string | null;
+    env?: Record<string, string> | null;
+  }) =>
+    invoke<{
+      success: boolean;
+      serverName: string;
+      tools: Array<{ name: string; description: string; inputSchema: Record<string, unknown> }>;
+      elapsedMs: number;
+      message: string;
+    }>('probe_mcp_server', {
+      transport: params.transport,
+      command: params.command ?? null,
+      args: params.args ?? null,
+      url: params.url ?? null,
+      env: params.env ?? null,
+    }),
+  callMcpTool: (params: {
+    transport: string;
+    command?: string | null;
+    args?: string[] | null;
+    url?: string | null;
+    env?: Record<string, string> | null;
+    toolName: string;
+    argumentsJson?: string | null;
+  }) =>
+    invoke<{
+      success: boolean;
+      isError: boolean;
+      content: string;
+      elapsedMs: number;
+    }>('call_mcp_tool', {
+      transport: params.transport,
+      command: params.command ?? null,
+      args: params.args ?? null,
+      url: params.url ?? null,
+      env: params.env ?? null,
+      toolName: params.toolName,
+      argumentsJson: params.argumentsJson ?? null,
+    }),
+
+  // Module C: SSH Remote File Browser
+  listSshDir: (params: {
+    host: string;
+    port?: number;
+    username: string;
+    identityFile?: string | null;
+    remotePath?: string | null;
+  }) =>
+    invoke<
+      Array<{
+        name: string;
+        isDir: boolean;
+        size: string;
+        permissions: string;
+        modified: string;
+      }>
+    >('list_ssh_dir', {
+      host: params.host,
+      port: params.port ?? 22,
+      username: params.username,
+      identityFile: params.identityFile ?? null,
+      remotePath: params.remotePath ?? '~',
+    }),
+  readSshFile: (params: {
+    host: string;
+    port?: number;
+    username: string;
+    identityFile?: string | null;
+    remotePath: string;
+  }) =>
+    invoke<string>('read_ssh_file', {
+      host: params.host,
+      port: params.port ?? 22,
+      username: params.username,
+      identityFile: params.identityFile ?? null,
+      remotePath: params.remotePath,
+    }),
+  uploadFileViaSsh: (params: {
+    host: string;
+    port?: number;
+    username: string;
+    identityFile?: string | null;
+    localFile: string;
+    remoteDir: string;
+  }) =>
+    invoke<string>('upload_file_via_ssh', {
+      host: params.host,
+      port: params.port ?? 22,
+      username: params.username,
+      identityFile: params.identityFile ?? null,
+      localFile: params.localFile,
+      remoteDir: params.remoteDir,
+    }),
+
+  // Module D: Built-in Browser & Real Automated Test Runner
+  browserFetchPage: (params: {
+    url: string;
+    method?: string;
+    headers?: Record<string, string>;
+    body?: string;
+    timeoutSeconds?: number;
+  }) =>
+    invoke<{
+      ok: boolean;
+      status: number;
+      finalUrl: string;
+      title: string;
+      contentType: string;
+      textSnippet: string;
+      htmlSnippet: string;
+      links: Array<{ text: string; href: string }>;
+      elapsedMs: number;
+      error?: string | null;
+    }>('browser_fetch_page', {
+      url: params.url,
+      method: params.method ?? 'GET',
+      headers: params.headers ?? null,
+      body: params.body ?? null,
+      timeoutSeconds: params.timeoutSeconds ?? 15,
+    }),
+  browserRunAutomation: (params: {
+    url: string;
+    actions: Array<{ action: string; selector?: string; value?: string }>;
+    headless?: boolean;
+  }) =>
+    invoke<{
+      ok: boolean;
+      engine: string;
+      url: string;
+      finalUrl: string;
+      title: string;
+      status: number;
+      elapsedMs: number;
+      steps: Array<{
+        action: string;
+        selector?: string | null;
+        value?: string | null;
+        ok: boolean;
+        detail: string;
+        extractedText?: string | null;
+      }>;
+      consoleErrors: string[];
+      screenshotBase64?: string | null;
+      pageTextSnippet: string;
+      error?: string | null;
+    }>('browser_run_automation', {
+      url: params.url,
+      actions: params.actions,
+      headless: params.headless ?? true,
+    }),
+
+  // Module E: WeChat & QQ IM Bridge
+  imSendMessage: (params: {
+    channel: string;
+    webhookUrl: string;
+    targetId?: string | null;
+    text: string;
+    accessToken?: string | null;
+  }) =>
+    invoke<{ ok: boolean; status: number; message: string; elapsedMs: number }>('im_send_message', {
+      channel: params.channel,
+      webhookUrl: params.webhookUrl,
+      targetId: params.targetId ?? null,
+      text: params.text,
+      accessToken: params.accessToken ?? null,
+    }),
+  imTestConnection: (params: {
+    channel: string;
+    webhookUrl: string;
+    targetId?: string | null;
+    accessToken?: string | null;
+  }) =>
+    invoke<{ ok: boolean; status: number; message: string; elapsedMs: number }>(
+      'im_test_connection',
+      {
+        channel: params.channel,
+        webhookUrl: params.webhookUrl,
+        targetId: params.targetId ?? null,
+        accessToken: params.accessToken ?? null,
+      },
+    ),
 };

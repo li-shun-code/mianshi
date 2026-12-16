@@ -4,7 +4,10 @@ import { ElMessage, ElMessageBox } from 'element-plus';
 import { Delete, MagicStick } from '@element-plus/icons-vue';
 import { cards, current, key, now, pending, selected, type Card } from '../utils/training';
 import { tauriApi, type QuizEvaluationResult } from '../api/tauri';
+import { useStealthStore } from '../utils/stealthStore';
 import MarkdownWithMermaid from '../components/MarkdownWithMermaid.vue';
+
+const { isStudyMode, t } = useStealthStore();
 
 const emit = defineEmits<{
   (e: 'update:focused', value: boolean): void;
@@ -144,7 +147,7 @@ async function evaluateCurrentAnswer() {
   <div class="max-w-6xl mx-auto px-6 py-5">
     <header class="flex items-center justify-between mb-4">
       <div>
-        <h1 class="text-xl font-bold text-slate-900">记忆背题</h1>
+        <h1 class="text-xl font-bold text-slate-900">{{ t('记忆背题', '知识闪卡') }}</h1>
         <p class="text-xs text-slate-500 mt-1">待练 {{ pending.length }} 题 · 已安排复习 {{ cards.length - pending.length }} 题</p>
       </div>
       <div class="flex items-center gap-2">
@@ -218,12 +221,14 @@ async function evaluateCurrentAnswer() {
 
           <footer class="border-t border-slate-100 px-6 py-4 flex flex-wrap gap-2 items-center justify-between">
             <button
+              v-if="!isStudyMode"
               type="button"
               class="text-xs text-blue-700 hover:underline font-medium cursor-pointer"
               @click="emit('practice', current.question)"
             >
               用这题模拟面试 →
             </button>
+            <span v-else class="text-xs text-slate-400">间隔重复巩固 · 专注消化知识点</span>
             <div class="flex items-center gap-2 flex-wrap">
               <el-button
                 size="small"

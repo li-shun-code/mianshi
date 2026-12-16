@@ -1,9 +1,25 @@
-import type { ProjectWorkspaceAction } from './projectStore';
+import type { LearningNodeStatus, ProjectWorkspaceAction } from './projectStore';
+
+export interface ParsedLearningOutlineItem {
+  title: string;
+  goal?: string;
+  status?: LearningNodeStatus;
+  summary?: string;
+}
+
+export interface ParsedLearningSummary {
+  title: string;
+  takeaways: string;
+  openQuestions?: string;
+}
 
 export interface ParsedWorkspaceReply {
   displayMarkdown: string;
   actions: ProjectWorkspaceAction[];
   hasActionBlock: boolean;
+  learningOutline?: ParsedLearningOutlineItem[];
+  learningOutlineReplace?: boolean;
+  learningSummary?: ParsedLearningSummary;
 }
 
 export interface StreamingWorkspaceView {
@@ -19,6 +35,7 @@ const VALID_TYPES = new Set([
   'append_doc',
   'move_doc',
   'rename_dir',
+  'delete_doc',
 ]);
 
 function coerceAction(raw: unknown): ProjectWorkspaceAction | null {
@@ -71,6 +88,12 @@ function coerceAction(raw: unknown): ProjectWorkspaceAction | null {
     const toPath = String(obj.toPath || obj.to || '').trim();
     if (!fromPath || !toPath) return null;
     return { type: 'rename_dir', fromPath, toPath };
+  }
+
+  if (type === 'delete_doc') {
+    const path = String(obj.path || obj.title || '').trim();
+    if (!path) return null;
+    return { type: 'delete_doc', path };
   }
 
   return null;
@@ -149,11 +172,95 @@ function parseXmlAttr(attrs: string, name: string): string {
   return (m?.[1] ?? m?.[2] ?? '').trim();
 }
 
+function parseLearningOutlineBody(body: string): ParsedLearningOutlineItem[] {
+  const trimmed = body.trim();
+  if (!trimmed) return [];
+  try {
+    const parsed = JSON.parse(trimmed);
+    const arr = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.outline) ? parsed.outline : [];
+    return arr
+      .filter((x: unknown): x is Record<string, unknown> => Boolean(x && typeof x === 'object'))
+      .map((x: Record<string, unknown>) => {
+        const rawStatus = String(x.status || 'pending').toLowerCase();
+        const status: LearningNodeStatus =
+          rawStatus === 'mastered' || rawStatus === 'done'
+            ? 'mastered'
+            : rawStatus === 'in_progress' || rawStatus === 'learning'
+              ? 'in_progress'
+              : 'pending';
+        return {
+          title: String(x.title || '').trim(),
+          goal: typeof x.goal === 'string' ? x.goal.trim() : '',
+          status,
+          summary: typeof x.summary === 'string' ? x.summary.trim() : undefined,
+        };
+      })
+      .filter((x: ParsedLearningOutlineItem) => Boolean(x.title));
+  } catch {
+    const items: ParsedLearningOutlineItem[] = [];
+    for (const line of trimmed.split(/\r?\n/)) {
+      const m = line.match(/^\s*(?:[-*]|\d+\.)\s*(?:\[([ xX~])\]\s*)?(.+)$/);
+      if (!m) continue;
+      const mark = (m[1] || '').toLowerCase();
+      const status: LearningNodeStatus =
+        mark === 'x' ? 'mastered' : mark === '~' ? 'in_progress' : 'pending';
+      const rest = m[2].trim();
+      const sepIdx = rest.search(/[:：]/);
+      const title = (sepIdx > 0 ? rest.slice(0, sepIdx) : rest).replace(/\*\*/g, '').trim();
+      const goal = sepIdx > 0 ? rest.slice(sepIdx + 1).trim() : '';
+      if (title) items.push({ title, goal, status });
+    }
+    return items;
+  }
+}
+
 export function parseWorkspaceReply(raw: string): ParsedWorkspaceReply {
   const text = raw || '';
   const actions: ProjectWorkspaceAction[] = [];
   let hasActionBlock = false;
+  let learningOutline: ParsedLearningOutlineItem[] | undefined;
+  let learningOutlineReplace = false;
+  let learningSummary: ParsedLearningSummary | undefined;
   let stripped = text;
+
+  // 0. 解析 Hermes 式学习大纲与阶段小结标签
+  stripped = stripped.replace(
+    /<learning_outline\b([^>]*)>([\s\S]*?)<\/learning_outline>/gi,
+    (_m, attrs: string, body: string) => {
+      const parsed = parseLearningOutlineBody(body);
+      if (parsed.length > 0) {
+        learningOutline = [...(learningOutline || []), ...parsed];
+        if (parseXmlAttr(attrs, 'mode').toLowerCase() === 'replace') {
+          learningOutlineReplace = true;
+        }
+        return '';
+      }
+      return _m;
+    },
+  );
+
+  stripped = stripped.replace(
+    /<learning_summary\b([^>]*)>([\s\S]*?)<\/learning_summary>/gi,
+    (_m, attrs: string, body: string) => {
+      const attrTitle = parseXmlAttr(attrs, 'title');
+      const trimmed = body.trim();
+      if (!trimmed) return _m;
+      try {
+        const obj = JSON.parse(trimmed) as Record<string, unknown>;
+        learningSummary = {
+          title: String(obj.title || attrTitle || '阶段学习小结').trim(),
+          takeaways: String(obj.takeaways || obj.summary || trimmed).trim(),
+          openQuestions: typeof obj.openQuestions === 'string' ? obj.openQuestions.trim() : undefined,
+        };
+      } catch {
+        learningSummary = {
+          title: attrTitle || '阶段学习小结',
+          takeaways: trimmed,
+        };
+      }
+      return '';
+    },
+  );
 
   // 1. 优先解析零转义 XML 标签协议（对长 Markdown / Mermaid 100% 稳定）
   // <workspace_dir path="核心架构/订单域" /> 或 <workspace_dir path="..."></workspace_dir>
@@ -227,6 +334,20 @@ export function parseWorkspaceReply(raw: string): ParsedWorkspaceReply {
     },
   );
 
+  // <workspace_delete path="核心架构/已废弃文档" />
+  stripped = stripped.replace(
+    /<workspace_delete\b([^>]*?)(?:\/>|><\/workspace_delete>)/gi,
+    (_m, attrs: string) => {
+      const p = parseXmlAttr(attrs, 'path') || parseXmlAttr(attrs, 'title');
+      if (p) {
+        hasActionBlock = true;
+        actions.push({ type: 'delete_doc', path: p });
+        return '';
+      }
+      return _m;
+    },
+  );
+
   // 2. 兼容 <workspace_actions>...</workspace_actions> 与 ```workspace-actions ... ```
   stripped = stripped.replace(
     /<workspace_actions>([\s\S]*?)<\/workspace_actions>/gi,
@@ -260,7 +381,14 @@ export function parseWorkspaceReply(raw: string): ParsedWorkspaceReply {
   }
 
   const displayMarkdown = stripped.replace(/\n{3,}/g, '\n\n').trim();
-  return { displayMarkdown, actions, hasActionBlock };
+  return {
+    displayMarkdown,
+    actions,
+    hasActionBlock,
+    learningOutline,
+    learningOutlineReplace,
+    learningSummary,
+  };
 }
 
 export function splitStreamingWorkspaceReply(raw: string): StreamingWorkspaceView {
@@ -272,6 +400,21 @@ export function splitStreamingWorkspaceReply(raw: string): StreamingWorkspaceVie
 
   let visible = text;
   let inActionBlock = false;
+
+  visible = visible.replace(/<learning_outline\b[^>]*>[\s\S]*?<\/learning_outline>/gi, () => {
+    addHint('更新持久化学习大纲');
+    return '';
+  });
+  visible = visible.replace(/<learning_summary\b[^>]*>[\s\S]*?<\/learning_summary>/gi, () => {
+    addHint('沉淀阶段学习小结');
+    return '';
+  });
+  const unclosedLearn = visible.match(/<(?:learning_outline|learning_summary)\b[^>]*>/i);
+  if (unclosedLearn && typeof unclosedLearn.index === 'number') {
+    inActionBlock = true;
+    addHint('正在记录学习进度与小结');
+    visible = visible.slice(0, unclosedLearn.index);
+  }
 
   // 提取 XML 标签动作进度并从聊天气泡折叠
   visible = visible.replace(/<workspace_dir\b([^>]*?)(?:\/>|><\/workspace_dir>)/gi, (_m, attrs: string) => {
@@ -300,12 +443,18 @@ export function splitStreamingWorkspaceReply(raw: string): StreamingWorkspaceVie
     return '';
   });
 
+  visible = visible.replace(/<workspace_delete\b([^>]*?)(?:\/>|><\/workspace_delete>)/gi, (_m, attrs: string) => {
+    const p = parseXmlAttr(attrs, 'path') || parseXmlAttr(attrs, 'title');
+    if (p) addHint(`待确认删除文档：${p}`);
+    return '';
+  });
+
   // 处理尚未闭合的 <workspace_doc ...> 流式块
   const unclosedDoc = visible.match(/<workspace_doc\b([^>]*)>/i);
   if (unclosedDoc && typeof unclosedDoc.index === 'number') {
     inActionBlock = true;
     const p = parseXmlAttr(unclosedDoc[1] || '', 'path') || parseXmlAttr(unclosedDoc[1] || '', 'title');
-    if (p) addHint(`正在写入文档：${p}`);
+    if (p) addHint(`正在准备文档变更：${p}`);
     visible = visible.slice(0, unclosedDoc.index);
   }
 
@@ -337,7 +486,7 @@ export function splitStreamingWorkspaceReply(raw: string): StreamingWorkspaceVie
 
   const combined = blockTexts.join('\n');
   const pairRe =
-    /"type"\s*:\s*"(create_dir|create_doc|update_doc|append_doc|move_doc|rename_dir)"[\s\S]{0,160}?"(?:path|title|toPath|fromPath)"\s*:\s*"([^"]+)"/g;
+    /"type"\s*:\s*"(create_dir|create_doc|update_doc|append_doc|move_doc|rename_dir|delete_doc)"[\s\S]{0,160}?"(?:path|title|toPath|fromPath)"\s*:\s*"([^"]+)"/g;
   const labelMap: Record<string, string> = {
     create_dir: '创建目录',
     create_doc: '创建文档',
@@ -345,6 +494,7 @@ export function splitStreamingWorkspaceReply(raw: string): StreamingWorkspaceVie
     append_doc: '追加文档',
     move_doc: '移动文档',
     rename_dir: '重命名目录',
+    delete_doc: '删除文档',
   };
   let pm: RegExpExecArray | null;
   while ((pm = pairRe.exec(combined)) !== null) {

@@ -18,6 +18,13 @@ const props = withDefaults(
   },
 );
 
+const emit = defineEmits<{
+  (
+    e: 'engine-switched',
+    payload: { fromName: string; toName: string; providerId: number; modelName?: string },
+  ): void;
+}>();
+
 const {
   providers,
   activeProvider,
@@ -68,9 +75,7 @@ async function onPopoverShow() {
     const cur = activeProvider.value;
     if (cur && cur.providerType === 'openai_api') {
       expandedApiProviderId.value = cur.id;
-      void fetchModelsForProvider(cur.id, false).catch(() => {
-        // 静默忽略后台预拉取失败，用户可手动点击刷新查看报错
-      });
+      void fetchModelsForProvider(cur.id, false).catch(() => {});
     }
   } catch {
     // ignore
@@ -79,10 +84,15 @@ async function onPopoverShow() {
 
 async function handleSelectProvider(p: AiProviderView) {
   if (switching.value || props.disabled) return;
+  const fromName = triggerLabel.value;
   switching.value = true;
   try {
     await switchProviderOrModel(p.id);
-    ElMessage.success(`已切换模型：${p.name}${p.modelName ? ` (${p.modelName})` : ''}`);
+    const toName = p.modelName ? `${p.name} · ${p.modelName}` : p.name;
+    if (fromName !== toName) {
+      emit('engine-switched', { fromName, toName, providerId: p.id, modelName: p.modelName || undefined });
+    }
+    ElMessage.success(`已无感切换引擎：${toName}`);
     popoverVisible.value = false;
   } catch (e: unknown) {
     ElMessage.error(String(e));
@@ -93,10 +103,15 @@ async function handleSelectProvider(p: AiProviderView) {
 
 async function handleSelectModel(p: AiProviderView, modelName: string) {
   if (switching.value || props.disabled) return;
+  const fromName = triggerLabel.value;
   switching.value = true;
   try {
     await switchProviderOrModel(p.id, modelName);
-    ElMessage.success(`已切换模型：${p.name} · ${modelName}`);
+    const toName = `${p.name} · ${modelName}`;
+    if (fromName !== toName) {
+      emit('engine-switched', { fromName, toName, providerId: p.id, modelName });
+    }
+    ElMessage.success(`已无感切换模型：${toName}`);
     popoverVisible.value = false;
   } catch (e: unknown) {
     ElMessage.error(String(e));
@@ -144,10 +159,10 @@ onMounted(() => {
         class="inline-flex items-center gap-1.5 h-7 px-2.5 rounded-full border text-[11px] font-medium transition cursor-pointer max-w-[210px] disabled:opacity-50 disabled:cursor-not-allowed"
         :class="
           activeProvider
-            ? 'bg-white border-slate-200/90 text-slate-700 hover:border-blue-300 hover:text-blue-700 hover:bg-blue-50/40'
+            ? 'bg-white border-slate-200/90 text-slate-700 hover:border-[#336699]/50 hover:text-[#1F2937] hover:bg-slate-50'
             : 'bg-amber-50 border-amber-200 text-amber-700 hover:bg-amber-100/70'
         "
-        :title="activeProvider ? `当前模型：${activeProvider.name}${activeProvider.modelName ? ' · ' + activeProvider.modelName : ''}（点击切换）` : '尚未配置 AI 引擎'"
+        :title="activeProvider ? `当前引擎：${activeProvider.name}${activeProvider.modelName ? ' · ' + activeProvider.modelName : ''}（点击无感热切换）` : '尚未配置 AI 引擎'"
       >
         <span
           class="w-1.5 h-1.5 rounded-full shrink-0"
@@ -160,15 +175,15 @@ onMounted(() => {
 
     <div class="bg-white">
       <div class="px-3.5 py-2.5 border-b border-slate-100 flex items-center justify-between">
-        <div class="flex items-center gap-1.5 text-xs font-semibold text-slate-800">
-          <Cpu class="w-3.5 h-3.5 text-blue-600" />
-          <span>切换对话模型</span>
+        <div class="flex items-center gap-1.5 text-xs font-semibold text-[#1F2937]">
+          <Cpu class="w-3.5 h-3.5 text-[#336699]" />
+          <span>无感热切换引擎</span>
         </div>
-        <span class="text-[10px] text-slate-400">实时热切换</span>
+        <span class="text-[10px] text-slate-400">自动交接上下文</span>
       </div>
 
       <div v-if="providers.length === 0" class="p-5 text-center text-xs text-slate-500">
-        尚未配置 AI 引擎，请前往左侧「AI 引擎配置」接入。
+        尚未配置 AI 引擎，请前往左下角「设置」接入 Claude / Codex / Pi 或 API。
       </div>
 
       <div v-else class="max-h-[340px] overflow-y-auto p-2 space-y-1.5">
@@ -176,7 +191,7 @@ onMounted(() => {
           v-for="p in providers"
           :key="p.id"
           class="rounded-xl border transition overflow-hidden"
-          :class="p.active ? 'border-blue-200 bg-blue-50/40' : 'border-slate-100 bg-white hover:border-slate-200'"
+          :class="p.active ? 'border-[#336699]/40 bg-[#F7F8FA]' : 'border-slate-100 bg-white hover:border-slate-200'"
         >
           <div class="px-2.5 py-2 flex items-center justify-between gap-2">
             <button
@@ -186,13 +201,13 @@ onMounted(() => {
               @click="handleSelectProvider(p)"
             >
               <div class="flex items-center gap-1.5">
-                <span class="text-xs font-semibold truncate" :class="p.active ? 'text-blue-700' : 'text-slate-800'">
+                <span class="text-xs font-semibold truncate text-[#1F2937]">
                   {{ p.name }}
                 </span>
                 <span class="px-1.5 py-0.2 rounded text-[10px] bg-slate-100 text-slate-500 shrink-0">
                   {{ typeLabel(p.providerType) }}
                 </span>
-                <Check v-if="p.active" class="w-3.5 h-3.5 text-blue-600 shrink-0" />
+                <Check v-if="p.active" class="w-3.5 h-3.5 text-[#336699] shrink-0" />
               </div>
               <div class="text-[11px] font-mono text-slate-500 truncate mt-0.5">
                 {{ p.modelName ? `ID: ${p.modelName}` : '使用 CLI 默认模型' }}
@@ -205,8 +220,8 @@ onMounted(() => {
               class="shrink-0 px-2 py-1 rounded-lg text-[11px] font-medium transition cursor-pointer flex items-center gap-1"
               :class="
                 expandedApiProviderId === p.id
-                  ? 'bg-blue-600 text-white'
-                  : 'bg-slate-100 text-slate-600 hover:bg-blue-50 hover:text-blue-700'
+                  ? 'bg-[#336699] text-white'
+                  : 'bg-slate-100 text-slate-600 hover:bg-slate-200/70 hover:text-[#1F2937]'
               "
               @click.stop="toggleProviderModels(p, false)"
             >
@@ -230,12 +245,12 @@ onMounted(() => {
                   v-model="modelKeyword"
                   type="text"
                   placeholder="筛选模型..."
-                  class="w-full h-7 pl-6 pr-2 rounded-lg border border-slate-200 bg-white text-[11px] text-slate-700 outline-none focus:border-blue-400"
+                  class="w-full h-7 pl-6 pr-2 rounded-lg border border-slate-200 bg-white text-[11px] text-slate-700 outline-none focus:border-[#336699]"
                 />
               </div>
               <button
                 type="button"
-                class="h-7 w-7 rounded-lg border border-slate-200 bg-white hover:border-blue-300 hover:text-blue-600 flex items-center justify-center text-slate-500 cursor-pointer shrink-0"
+                class="h-7 w-7 rounded-lg border border-slate-200 bg-white hover:border-[#336699]/50 hover:text-[#336699] flex items-center justify-center text-slate-500 cursor-pointer shrink-0"
                 title="重新拉取模型列表"
                 :disabled="loadingModelsByProvider[p.id]"
                 @click.stop="toggleProviderModels(p, true)"
@@ -258,8 +273,8 @@ onMounted(() => {
                 class="w-full px-2 py-1.5 rounded-lg text-left text-[11px] font-mono flex items-center justify-between gap-2 transition cursor-pointer"
                 :class="
                   p.active && p.modelName === m
-                    ? 'bg-blue-600 text-white font-semibold'
-                    : 'text-slate-700 hover:bg-white hover:text-blue-700'
+                    ? 'bg-[#336699] text-white font-semibold'
+                    : 'text-slate-700 hover:bg-white hover:text-[#1F2937]'
                 "
                 @click.stop="handleSelectModel(p, m)"
               >

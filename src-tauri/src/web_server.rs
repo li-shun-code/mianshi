@@ -407,6 +407,71 @@ async fn handle_connection(mut stream: TcpStream, app: Arc<AppHandle>) -> Result
         }
     }
 
+    if path.starts_with("/api/im/webhook/") {
+        let channel = path
+            .trim_start_matches("/api/im/webhook/")
+            .split('?')
+            .next()
+            .unwrap_or("wechat")
+            .to_ascii_lowercase();
+        if method == "GET" {
+            let query = path.split('?').nth(1).unwrap_or("");
+            for pair in query.split('&') {
+                if let Some((k, v)) = pair.split_once('=') {
+                    if k == "echostr" {
+                        return write_response(&mut stream, 200, "OK", "text/plain; charset=utf-8", v.as_bytes()).await;
+                    }
+                }
+            }
+            let ok_body = serde_json::to_vec(&json!({ "ok": true, "channel": channel, "status": "ready" })).unwrap_or_default();
+            return write_response(&mut stream, 200, "OK", "application/json; charset=utf-8", &ok_body).await;
+        }
+        if method == "POST" {
+            let payload: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
+            let sender_id = payload
+                .get("user_id")
+                .or_else(|| payload.get("senderId"))
+                .or_else(|| payload.get("FromUserName"))
+                .and_then(|v| v.as_str().map(|s| s.to_string()).or_else(|| v.as_i64().map(|n| n.to_string())))
+                .unwrap_or_else(|| "im_user".to_string());
+            let text = payload
+                .get("raw_message")
+                .or_else(|| payload.get("message"))
+                .or_else(|| payload.get("text"))
+                .or_else(|| payload.get("Content"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let ws = app.state::<WebServerState>();
+            let cur_kv = ws.read_kv_map();
+            let mut logs: Vec<Value> = cur_kv
+                .get("mianshi.im.bridge.logs.v1")
+                .and_then(|s| serde_json::from_str(s).ok())
+                .unwrap_or_default();
+            logs.push(json!({
+                "id": format!("im-{}", chrono::Utc::now().timestamp_millis()),
+                "channel": channel,
+                "direction": "inbound",
+                "senderId": sender_id,
+                "text": text,
+                "createdAt": chrono::Utc::now().to_rfc3339(),
+            }));
+            if logs.len() > 200 {
+                let drain_n = logs.len() - 200;
+                logs.drain(0..drain_n);
+            }
+            let mut patch = HashMap::new();
+            if let Ok(serialized) = serde_json::to_string(&logs) {
+                patch.insert("mianshi.im.bridge.logs.v1".to_string(), serialized);
+                let _ = ws.merge_kv_map(patch);
+            }
+            let ack = serde_json::to_vec(&json!({ "ok": true, "channel": channel, "senderId": sender_id, "received": text }))
+                .unwrap_or_else(|_| b"{\"ok\":true}".to_vec());
+            return write_response(&mut stream, 200, "OK", "application/json; charset=utf-8", &ack).await;
+        }
+    }
+
     if method == "POST" && path.starts_with("/api/invoke/") {
         let cmd = path.trim_start_matches("/api/invoke/").split('?').next().unwrap_or("");
         let args: Value = if body.is_empty() {
@@ -508,6 +573,51 @@ async fn dispatch_command(app: &AppHandle, cmd: &str, args: Value) -> Result<Val
             arg_opt_i64(&args, "pageSize"),
         )),
         "create_knowledge_folder" => to_val(commands::create_knowledge_folder(db, arg_i64(&args, "parentId"), arg_str(&args, "name"))),
+        "sync_project_doc_to_knowledge" => to_val(commands::sync_project_doc_to_knowledge(
+            db,
+            arg_str(&args, "projectName"),
+            arg_str(&args, "docTitle"),
+            arg_str(&args, "content"),
+        )),
+        "scan_local_mcp_servers" => to_val(commands::scan_local_mcp_servers(arg_opt_str(&args, "projectDir"))),
+        "scan_local_skills" => to_val(commands::scan_local_skills(arg_opt_str(&args, "projectDir"))),
+        "scan_local_ssh_hosts" => to_val(commands::scan_local_ssh_hosts()),
+        "test_ssh_host" => to_val(
+            commands::test_ssh_host(
+                arg_str(&args, "host"),
+                args.get("port").and_then(|v| v.as_u64()).map(|n| n as u16),
+                arg_str(&args, "username"),
+                arg_opt_str(&args, "identityFile"),
+            )
+            .await,
+        ),
+        "run_ssh_command" => to_val(
+            commands::run_ssh_command(
+                arg_str(&args, "host"),
+                args.get("port").and_then(|v| v.as_u64()).map(|n| n as u16),
+                arg_str(&args, "username"),
+                arg_opt_str(&args, "identityFile"),
+                arg_str(&args, "remoteCommand"),
+                args.get("timeoutSeconds").and_then(|v| v.as_u64()),
+            )
+            .await,
+        ),
+        "deploy_project_via_ssh" => {
+            let excludes = serde_json::from_value(args.get("excludePatterns").cloned().unwrap_or(Value::Null)).ok();
+            to_val(
+                commands::deploy_project_via_ssh(
+                    arg_str(&args, "host"),
+                    args.get("port").and_then(|v| v.as_u64()).map(|n| n as u16),
+                    arg_str(&args, "username"),
+                    arg_opt_str(&args, "identityFile"),
+                    arg_str(&args, "localDir"),
+                    arg_str(&args, "remoteDir"),
+                    excludes,
+                    arg_opt_str(&args, "postDeployCmd"),
+                )
+                .await,
+            )
+        }
         "delete_knowledge_folder" => to_val(commands::delete_knowledge_folder(db_path, arg_i64(&args, "folderId")).await),
         "clear_knowledge_base" => to_val(commands::clear_knowledge_base(db_path).await),
         "delete_knowledge_doc" => to_val(commands::delete_knowledge_doc(db, arg_i64(&args, "docId"))),
@@ -585,6 +695,7 @@ async fn dispatch_command(app: &AppHandle, cmd: &str, args: Value) -> Result<Val
                     arg_str(&args, "activeDocContent"),
                     docs_snapshot,
                     arg_opt_str(&args, "contextSummary"),
+                    arg_opt_str(&args, "learningAnchor"),
                     history,
                     arg_str(&args, "userMessage"),
                     project_paths,
@@ -656,6 +767,40 @@ async fn dispatch_command(app: &AppHandle, cmd: &str, args: Value) -> Result<Val
         "finish_interview" => to_val(
             commands::finish_interview(db, crypto, arg_i64(&args, "sessionId")).await,
         ),
+        "git_workspace_status" => to_val(commands::git_workspace_status(arg_str(&args, "repoDir")).await),
+        "git_file_diff" => to_val(commands::git_file_diff(arg_str(&args, "repoDir"), arg_opt_str(&args, "filePath")).await),
+        "git_create_checkpoint" => to_val(commands::git_create_checkpoint(arg_str(&args, "repoDir"), arg_opt_str(&args, "label")).await),
+        "git_restore_checkpoint" => to_val(commands::git_restore_checkpoint(arg_str(&args, "repoDir"), arg_str(&args, "refName")).await),
+        "git_list_worktrees" => to_val(commands::git_list_worktrees(arg_str(&args, "repoDir")).await),
+        "git_create_worktree" => to_val(commands::git_create_worktree(arg_str(&args, "repoDir"), arg_str(&args, "branchName")).await),
+        "git_remove_worktree" => to_val(commands::git_remove_worktree(arg_str(&args, "repoDir"), arg_str(&args, "worktreePath"), args.get("force").and_then(|v| v.as_bool())).await),
+        "git_commit_all" => to_val(commands::git_commit_all(arg_str(&args, "repoDir"), arg_str(&args, "message")).await),
+        "git_discard_file" => to_val(commands::git_discard_file(arg_str(&args, "repoDir"), arg_str(&args, "filePath"), args.get("untracked").and_then(|v| v.as_bool())).await),
+        "list_workspace_files_for_mention" => to_val(commands::list_workspace_files_for_mention(arg_str(&args, "projectDir"), args.get("maxFiles").and_then(|v| v.as_u64()).map(|n| n as usize))),
+        "read_workspace_file_for_mention" => to_val(commands::read_workspace_file_for_mention(arg_str(&args, "projectDir"), arg_str(&args, "relPath"))),
+        "probe_mcp_server" => {
+            let cmd_args = serde_json::from_value(args.get("args").cloned().unwrap_or(Value::Null)).ok();
+            let env_map = serde_json::from_value(args.get("env").cloned().unwrap_or(Value::Null)).ok();
+            to_val(commands::probe_mcp_server(arg_str(&args, "transport"), arg_opt_str(&args, "command"), cmd_args, arg_opt_str(&args, "url"), env_map).await)
+        }
+        "call_mcp_tool" => {
+            let cmd_args = serde_json::from_value(args.get("args").cloned().unwrap_or(Value::Null)).ok();
+            let env_map = serde_json::from_value(args.get("env").cloned().unwrap_or(Value::Null)).ok();
+            to_val(commands::call_mcp_tool(arg_str(&args, "transport"), arg_opt_str(&args, "command"), cmd_args, arg_opt_str(&args, "url"), env_map, arg_str(&args, "toolName"), arg_opt_str(&args, "argumentsJson")).await)
+        }
+        "list_ssh_dir" => to_val(commands::list_ssh_dir(arg_str(&args, "host"), args.get("port").and_then(|v| v.as_u64()).map(|n| n as u16), arg_str(&args, "username"), arg_opt_str(&args, "identityFile"), arg_opt_str(&args, "remotePath")).await),
+        "read_ssh_file" => to_val(commands::read_ssh_file(arg_str(&args, "host"), args.get("port").and_then(|v| v.as_u64()).map(|n| n as u16), arg_str(&args, "username"), arg_opt_str(&args, "identityFile"), arg_str(&args, "remotePath")).await),
+        "upload_file_via_ssh" => to_val(commands::upload_file_via_ssh(arg_str(&args, "host"), args.get("port").and_then(|v| v.as_u64()).map(|n| n as u16), arg_str(&args, "username"), arg_opt_str(&args, "identityFile"), arg_str(&args, "localFile"), arg_str(&args, "remoteDir")).await),
+        "browser_fetch_page" => {
+            let headers = serde_json::from_value(args.get("headers").cloned().unwrap_or(Value::Null)).ok();
+            to_val(commands::browser_fetch_page(arg_str(&args, "url"), arg_opt_str(&args, "method"), headers, arg_opt_str(&args, "body"), args.get("timeoutSeconds").and_then(|v| v.as_u64())).await)
+        }
+        "browser_run_automation" => {
+            let actions = serde_json::from_value(args.get("actions").cloned().unwrap_or(json!([]))).unwrap_or_default();
+            to_val(commands::browser_run_automation(arg_str(&args, "url"), actions, args.get("headless").and_then(|v| v.as_bool())).await)
+        }
+        "im_send_message" => to_val(commands::im_send_message(arg_str(&args, "channel"), arg_str(&args, "webhookUrl"), arg_opt_str(&args, "targetId"), arg_str(&args, "text"), arg_opt_str(&args, "accessToken")).await),
+        "im_test_connection" => to_val(commands::im_test_connection(arg_str(&args, "channel"), arg_str(&args, "webhookUrl"), arg_opt_str(&args, "targetId"), arg_opt_str(&args, "accessToken")).await),
         _ => Err(format!("Web 模式暂未开放该桌面命令：{cmd}")),
     }
 }

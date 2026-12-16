@@ -1,4 +1,4 @@
-import type { ProjectChangeBatch } from './projectStore';
+import type { ProjectChangeBatch, ProjectWorkspaceAction } from './projectStore';
 
 export interface ChatMessageRecord {
   role: 'user' | 'assistant';
@@ -11,6 +11,8 @@ export interface ChatMessageRecord {
   autoApplied?: boolean;
   cancelled?: boolean;
   changeBatch?: ProjectChangeBatch;
+  pendingActions?: ProjectWorkspaceAction[];
+  pendingStatus?: 'pending' | 'applied' | 'dismissed';
 }
 
 export interface ChatSessionRecord {
@@ -68,6 +70,8 @@ function cloneMessage(m: ChatMessageRecord): ChatMessageRecord {
     ...(m.autoApplied !== undefined ? { autoApplied: Boolean(m.autoApplied) } : {}),
     ...(m.cancelled !== undefined ? { cancelled: Boolean(m.cancelled) } : {}),
     ...(m.changeBatch ? { changeBatch: m.changeBatch } : {}),
+    ...(Array.isArray(m.pendingActions) && m.pendingActions.length ? { pendingActions: m.pendingActions } : {}),
+    ...(m.pendingStatus ? { pendingStatus: m.pendingStatus } : {}),
   };
 }
 

@@ -3,11 +3,14 @@ import { computed, ref, watch } from 'vue';
 import {
   ArrowRight,
   Check,
+  Connection,
   Document,
   FolderOpened,
   Loading,
   Operation,
+  RefreshRight,
   Search,
+  Warning,
 } from '@element-plus/icons-vue';
 
 const props = withDefaults(
@@ -37,7 +40,7 @@ watch(
 interface ParsedStep {
   action: string;
   target: string;
-  kind: 'read' | 'dir' | 'search' | 'cmd' | 'info';
+  kind: 'read' | 'dir' | 'search' | 'cmd' | 'subagent' | 'continue' | 'error' | 'info';
 }
 
 function parseStep(raw: string): ParsedStep {
@@ -57,6 +60,18 @@ function parseStep(raw: string): ParsedStep {
     }
     if (head === 'search_code' || head === 'grep') {
       return { action: '搜索代码', target: tail, kind: 'search' };
+    }
+    if (head === 'subagent') {
+      return { action: '委派子 Agent', target: tail, kind: 'subagent' };
+    }
+    if (head === 'subagent_done') {
+      return { action: '子 Agent 完成', target: tail, kind: 'subagent' };
+    }
+    if (head === 'subagent_error') {
+      return { action: '子 Agent 异常', target: tail, kind: 'error' };
+    }
+    if (head === 'continue') {
+      return { action: '自动续写', target: tail, kind: 'continue' };
     }
     if (head === 'exec' || head === 'bash') {
       return { action: '执行只读检查', target: tail, kind: 'cmd' };
@@ -83,6 +98,9 @@ function parseStep(raw: string): ParsedStep {
 
 const steps = computed(() => props.activities.map(parseStep));
 const latestStep = computed(() => steps.value[steps.value.length - 1] || null);
+const subagentCount = computed(
+  () => steps.value.filter((st) => st.action === '委派子 Agent').length,
+);
 
 const headerText = computed(() => {
   if (props.running) {
@@ -91,6 +109,9 @@ const headerText = computed(() => {
       return `${latestStep.value.action}${t}`;
     }
     return '正在探索本地项目源码...';
+  }
+  if (subagentCount.value > 0) {
+    return `已完成 ${steps.value.length} 步源码查阅（含 ${subagentCount.value} 个子 Agent 委派）`;
   }
   return `已完成 ${steps.value.length} 步项目源码查阅`;
 });
@@ -143,14 +164,26 @@ const headerText = computed(() => {
           <span
             class="absolute -left-[15px] w-2.5 h-2.5 rounded-full border flex items-center justify-center bg-white"
             :class="
-              running && idx === steps.length - 1
-                ? 'border-blue-500 ring-2 ring-blue-100'
-                : 'border-emerald-400'
+              st.kind === 'error'
+                ? 'border-amber-500'
+                : running && idx === steps.length - 1
+                  ? 'border-blue-500 ring-2 ring-blue-100'
+                  : st.kind === 'subagent' || st.kind === 'continue'
+                    ? 'border-sky-500'
+                    : 'border-emerald-400'
             "
           >
             <span
               class="w-1 h-1 rounded-full"
-              :class="running && idx === steps.length - 1 ? 'bg-blue-500 animate-pulse' : 'bg-emerald-500'"
+              :class="
+                st.kind === 'error'
+                  ? 'bg-amber-500'
+                  : running && idx === steps.length - 1
+                    ? 'bg-blue-500 animate-pulse'
+                    : st.kind === 'subagent' || st.kind === 'continue'
+                      ? 'bg-sky-500'
+                      : 'bg-emerald-500'
+              "
             />
           </span>
 
@@ -162,12 +195,35 @@ const headerText = computed(() => {
                   ? FolderOpened
                   : st.kind === 'search'
                     ? Search
-                    : Operation
+                    : st.kind === 'subagent'
+                      ? Connection
+                      : st.kind === 'continue'
+                        ? RefreshRight
+                        : st.kind === 'error'
+                          ? Warning
+                          : Operation
             "
             class="w-3 h-3 shrink-0"
-            :class="running && idx === steps.length - 1 ? 'text-blue-600' : 'text-slate-400'"
+            :class="
+              st.kind === 'error'
+                ? 'text-amber-500'
+                : st.kind === 'subagent' || st.kind === 'continue'
+                  ? 'text-sky-600'
+                  : running && idx === steps.length - 1
+                    ? 'text-blue-600'
+                    : 'text-slate-400'
+            "
           />
-          <span class="text-slate-600 shrink-0">{{ st.action }}</span>
+          <span
+            class="shrink-0"
+            :class="
+              st.kind === 'error'
+                ? 'text-amber-700 font-medium'
+                : st.kind === 'subagent' || st.kind === 'continue'
+                  ? 'text-sky-700 font-medium'
+                  : 'text-slate-600'
+            "
+          >{{ st.action }}</span>
           <span
             v-if="st.target"
             class="font-mono text-[10px] text-slate-500 bg-slate-100/90 px-1.5 py-0.2 rounded truncate max-w-[240px]"
