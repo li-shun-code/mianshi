@@ -443,31 +443,366 @@ async fn handle_connection(mut stream: TcpStream, app: Arc<AppHandle>) -> Result
                 .unwrap_or("")
                 .trim()
                 .to_string();
+
             let ws = app.state::<WebServerState>();
             let cur_kv = ws.read_kv_map();
+
+            let mut projects: Vec<Value> = cur_kv
+                .get("mianshi.projects.v1")
+                .and_then(|s| serde_json::from_str(s).ok())
+                .unwrap_or_default();
+            let mut bindings: serde_json::Map<String, Value> = cur_kv
+                .get("mianshi.im.bridge.bindings.v1")
+                .and_then(|s| serde_json::from_str(s).ok())
+                .unwrap_or_default();
+            let channels_cfg: Vec<Value> = cur_kv
+                .get("mianshi.im.bridge.config.v1")
+                .and_then(|s| serde_json::from_str(s).ok())
+                .unwrap_or_default();
             let mut logs: Vec<Value> = cur_kv
                 .get("mianshi.im.bridge.logs.v1")
                 .and_then(|s| serde_json::from_str(s).ok())
                 .unwrap_or_default();
+
+            let matched_cfg = channels_cfg.iter().find(|c| {
+                let plat = c.get("platform").and_then(|v| v.as_str()).unwrap_or("");
+                let ctype = c.get("channelType").and_then(|v| v.as_str()).unwrap_or("");
+                plat.eq_ignore_ascii_case(&channel) || ctype.to_ascii_lowercase().starts_with(&channel)
+            });
+
+            let sender_key = format!("{channel}:{sender_id}");
+            let mut bound_project_id: Option<String> = bindings
+                .get(&sender_key)
+                .and_then(|b| b.get("projectId"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .or_else(|| {
+                    matched_cfg
+                        .and_then(|c| c.get("defaultProjectId"))
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.to_string())
+                });
+            let mut bound_session_id: Option<String> = bindings
+                .get(&sender_key)
+                .and_then(|b| b.get("sessionId"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string());
+
+            let now_iso = chrono::Utc::now().to_rfc3339();
             logs.push(json!({
-                "id": format!("im-{}", chrono::Utc::now().timestamp_millis()),
+                "id": format!("im-in-{}", chrono::Utc::now().timestamp_millis()),
                 "channel": channel,
                 "direction": "inbound",
                 "senderId": sender_id,
+                "projectId": bound_project_id,
+                "sessionId": bound_session_id,
                 "text": text,
+                "createdAt": now_iso,
+            }));
+
+            let mut projects_dirty = false;
+            let mut bindings_dirty = false;
+            let lower_cmd = text.to_ascii_lowercase();
+
+            let reply: String = if text.is_empty() {
+                "收到空消息。可发送 /projects 查看项目、/project <序号或名称> 切换项目、/sessions 查看会话、/status 查看当前状态。".to_string()
+            } else if lower_cmd == "/projects" || lower_cmd == "/list" {
+                if projects.is_empty() {
+                    "当前暂无项目，请先在 DevNote Studio 桌面端创建项目，或发送 /general 进入自由对话。".to_string()
+                } else {
+                    let lines: Vec<String> = projects
+                        .iter()
+                        .enumerate()
+                        .map(|(i, p)| {
+                            let pid = p.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                            let pname = p.get("name").and_then(|v| v.as_str()).unwrap_or("未命名项目");
+                            let mark = if bound_project_id.as_deref() == Some(pid) { " [当前]" } else { "" };
+                            format!("{}. {}{}", i + 1, pname, mark)
+                        })
+                        .collect();
+                    format!("可用项目列表：\n{}\n\n发送 /project <序号或名称> 切换项目。", lines.join("\n"))
+                }
+            } else if lower_cmd == "/general" {
+                bound_project_id = None;
+                bound_session_id = None;
+                bindings_dirty = true;
+                "已切换为「自由对话」模式（不再绑定特定项目）。".to_string()
+            } else if let Some(rest) = text.strip_prefix("/project ").or_else(|| text.strip_prefix("/PROJECT ")) {
+                let arg = rest.trim();
+                let found = if let Ok(idx) = arg.parse::<usize>() {
+                    if idx >= 1 && idx <= projects.len() {
+                        Some(&projects[idx - 1])
+                    } else {
+                        None
+                    }
+                } else {
+                    let arg_low = arg.to_ascii_lowercase();
+                    projects.iter().find(|p| {
+                        let pid = p.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                        let pname = p.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                        pid == arg || pname.to_ascii_lowercase().contains(&arg_low)
+                    })
+                };
+                if let Some(proj) = found {
+                    let pid = proj.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    let pname = proj.get("name").and_then(|v| v.as_str()).unwrap_or("未命名项目");
+                    let first_sess = proj
+                        .get("sessions")
+                        .and_then(|v| v.as_array())
+                        .and_then(|arr| arr.first())
+                        .and_then(|s| s.get("id"))
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string());
+                    bound_project_id = Some(pid);
+                    bound_session_id = first_sess;
+                    bindings_dirty = true;
+                    format!("已切换至项目「{pname}」。可继续提问或发送 /sessions 查看该项目会话。")
+                } else {
+                    format!("未找到匹配「{arg}」的项目，请先发送 /projects 查看可用序号。")
+                }
+            } else if lower_cmd == "/sessions" {
+                let cur_proj = bound_project_id.as_deref().and_then(|pid| {
+                    projects.iter().find(|p| p.get("id").and_then(|v| v.as_str()) == Some(pid))
+                });
+                let sessions = cur_proj
+                    .and_then(|p| p.get("sessions"))
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                if sessions.is_empty() {
+                    "当前项目暂无会话，发送 /new [标题] 可新建会话。".to_string()
+                } else {
+                    let lines: Vec<String> = sessions
+                        .iter()
+                        .enumerate()
+                        .map(|(i, s)| {
+                            let sid = s.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                            let title = s.get("title").and_then(|v| v.as_str()).unwrap_or("未命名会话");
+                            let mark = if bound_session_id.as_deref() == Some(sid) { " [当前]" } else { "" };
+                            format!("{}. {}{}", i + 1, title, mark)
+                        })
+                        .collect();
+                    format!("当前项目会话列表：\n{}\n\n发送 /session <序号或名称> 切换，或 /new 新建。", lines.join("\n"))
+                }
+            } else if let Some(rest) = text.strip_prefix("/session ").or_else(|| text.strip_prefix("/SESSION ")) {
+                let arg = rest.trim();
+                let cur_proj = bound_project_id.as_deref().and_then(|pid| {
+                    projects.iter().find(|p| p.get("id").and_then(|v| v.as_str()) == Some(pid))
+                });
+                let sessions = cur_proj
+                    .and_then(|p| p.get("sessions"))
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                let found = if let Ok(idx) = arg.parse::<usize>() {
+                    if idx >= 1 && idx <= sessions.len() {
+                        Some(&sessions[idx - 1])
+                    } else {
+                        None
+                    }
+                } else {
+                    let arg_low = arg.to_ascii_lowercase();
+                    sessions.iter().find(|s| {
+                        let sid = s.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                        let title = s.get("title").and_then(|v| v.as_str()).unwrap_or("");
+                        sid == arg || title.to_ascii_lowercase().contains(&arg_low)
+                    })
+                };
+                if let Some(sess) = found {
+                    let sid = sess.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    let title = sess.get("title").and_then(|v| v.as_str()).unwrap_or("未命名会话");
+                    bound_session_id = Some(sid);
+                    bindings_dirty = true;
+                    format!("已切换至会话「{title}」。")
+                } else {
+                    format!("未找到匹配「{arg}」的会话，请先发送 /sessions 查看。")
+                }
+            } else if lower_cmd == "/new" || lower_cmd.starts_with("/new ") {
+                let title_raw = text.get(4..).unwrap_or("").trim();
+                let new_title = if title_raw.is_empty() {
+                    format!("IM 会话 {}", chrono::Local::now().format("%m-%d %H:%M"))
+                } else {
+                    title_raw.to_string()
+                };
+                let new_sid = format!("im-sess-{}", chrono::Utc::now().timestamp_millis());
+                if let Some(pid) = bound_project_id.as_deref() {
+                    if let Some(proj) = projects.iter_mut().find(|p| p.get("id").and_then(|v| v.as_str()) == Some(pid)) {
+                        if let Some(arr) = proj.get_mut("sessions").and_then(|v| v.as_array_mut()) {
+                            arr.insert(
+                                0,
+                                json!({
+                                    "id": new_sid,
+                                    "title": new_title,
+                                    "messages": [],
+                                    "updatedAt": chrono::Utc::now().to_rfc3339(),
+                                }),
+                            );
+                            projects_dirty = true;
+                        }
+                    }
+                }
+                bound_session_id = Some(new_sid);
+                bindings_dirty = true;
+                format!("已新建并切换至会话「{new_title}」。")
+            } else if lower_cmd == "/status" {
+                let proj_name = bound_project_id
+                    .as_deref()
+                    .and_then(|pid| projects.iter().find(|p| p.get("id").and_then(|v| v.as_str()) == Some(pid)))
+                    .and_then(|p| p.get("name"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("自由对话（未绑定项目）");
+                let sess_label = bound_session_id.as_deref().unwrap_or("默认会话");
+                format!("当前状态：\n- 通道：{channel}\n- 绑定项目：{proj_name}\n- 当前会话：{sess_label}\n- 可用命令：/projects /project <序号> /general /sessions /session <序号> /new [标题]")
+            } else {
+                // 普通消息：调用真实 AI 引擎生成回复
+                let proj_obj = bound_project_id
+                    .as_deref()
+                    .and_then(|pid| projects.iter().find(|p| p.get("id").and_then(|v| v.as_str()) == Some(pid)));
+                let proj_name = proj_obj
+                    .and_then(|p| p.get("name"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("自由对话");
+                let proj_role = proj_obj
+                    .and_then(|p| p.get("role"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("技术助手");
+                let doc_titles: Vec<String> = proj_obj
+                    .and_then(|p| p.get("docs"))
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .take(12)
+                            .filter_map(|d| d.get("title").and_then(|t| t.as_str()).map(|s| s.to_string()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+
+                let sys_prompt = format!(
+                    "你是 DevNote Studio 的 IM 智能助手，当前正在通过 {channel} 响应用户消息。\n\
+                    绑定项目：{proj_name}（角色：{proj_role}）\n\
+                    项目文档目录：{}\n\
+                    请用简洁、准确的中文直接回答用户问题。",
+                    if doc_titles.is_empty() { "（无）".to_string() } else { doc_titles.join("、") }
+                );
+
+                let db = app.state::<DbState>();
+                let crypto = app.state::<CryptoState>();
+                match commands::load_active_runtime_provider(&db, &crypto) {
+                    Ok(provider) => {
+                        let msgs = vec![
+                            crate::ai_engine::ChatMessage {
+                                role: "system".to_string(),
+                                content: sys_prompt,
+                            },
+                            crate::ai_engine::ChatMessage {
+                                role: "user".to_string(),
+                                content: text.clone(),
+                            },
+                        ];
+                        match crate::ai_engine::chat_complete(&provider, &msgs, 0.4).await {
+                            Ok(ai_reply) if !ai_reply.trim().is_empty() => ai_reply.trim().to_string(),
+                            Ok(_) => "AI 引擎返回了空内容，请稍后重试。".to_string(),
+                            Err(err) => format!("AI 调用失败：{err}"),
+                        }
+                    }
+                    Err(_) => "尚未启用任何 AI 引擎，请先在桌面端「AI 引擎配置」中启用模型。".to_string(),
+                }
+            };
+
+            if bindings_dirty {
+                bindings.insert(
+                    sender_key.clone(),
+                    json!({
+                        "senderKey": sender_key,
+                        "platform": channel,
+                        "projectId": bound_project_id,
+                        "sessionId": bound_session_id,
+                        "updatedAt": chrono::Utc::now().to_rfc3339(),
+                    }),
+                );
+            }
+
+            // 若通道已启用且配置了出站 webhookUrl，自动回发真实消息
+            let mut dispatched = false;
+            if let Some(cfg) = matched_cfg {
+                let enabled = cfg.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
+                let webhook_url = cfg.get("webhookUrl").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+                if enabled && !webhook_url.is_empty() {
+                    let ch_type = cfg
+                        .get("channelType")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(&channel)
+                        .to_string();
+                    let target_id = cfg
+                        .get("targetId")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| Some(sender_id.clone()));
+                    let access_token = cfg
+                        .get("accessToken")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    if let Ok(send_res) = commands::im_send_message(
+                        ch_type,
+                        webhook_url,
+                        target_id,
+                        reply.clone(),
+                        access_token,
+                    )
+                    .await
+                    {
+                        dispatched = send_res.ok;
+                    }
+                }
+            }
+
+            logs.push(json!({
+                "id": format!("im-out-{}", chrono::Utc::now().timestamp_millis()),
+                "channel": channel,
+                "direction": "outbound",
+                "senderId": "DevNote Bot",
+                "projectId": bound_project_id,
+                "sessionId": bound_session_id,
+                "text": reply,
                 "createdAt": chrono::Utc::now().to_rfc3339(),
             }));
             if logs.len() > 200 {
                 let drain_n = logs.len() - 200;
                 logs.drain(0..drain_n);
             }
+
             let mut patch = HashMap::new();
             if let Ok(serialized) = serde_json::to_string(&logs) {
                 patch.insert("mianshi.im.bridge.logs.v1".to_string(), serialized);
+            }
+            if bindings_dirty {
+                if let Ok(serialized) = serde_json::to_string(&bindings) {
+                    patch.insert("mianshi.im.bridge.bindings.v1".to_string(), serialized);
+                }
+            }
+            if projects_dirty {
+                if let Ok(serialized) = serde_json::to_string(&projects) {
+                    patch.insert("mianshi.projects.v1".to_string(), serialized);
+                }
+            }
+            if !patch.is_empty() {
                 let _ = ws.merge_kv_map(patch);
             }
-            let ack = serde_json::to_vec(&json!({ "ok": true, "channel": channel, "senderId": sender_id, "received": text }))
-                .unwrap_or_else(|_| b"{\"ok\":true}".to_vec());
+
+            let ack = serde_json::to_vec(&json!({
+                "ok": true,
+                "channel": channel,
+                "senderId": sender_id,
+                "received": text,
+                "reply": reply,
+                "dispatched": dispatched
+            }))
+            .unwrap_or_else(|_| b"{\"ok\":true}".to_vec());
             return write_response(&mut stream, 200, "OK", "application/json; charset=utf-8", &ack).await;
         }
     }
@@ -681,6 +1016,9 @@ async fn dispatch_command(app: &AppHandle, cmd: &str, args: Value) -> Result<Val
                 .map_err(|e| e.to_string())?;
             let project_paths = serde_json::from_value(args.get("projectPaths").cloned().unwrap_or(Value::Null)).ok();
             let attachments = serde_json::from_value(args.get("attachments").cloned().unwrap_or(Value::Null)).ok();
+            let thinking_level = arg_opt_str(&args, "thinkingLevel");
+            let max_output_tokens = args.get("maxOutputTokens").and_then(|v| v.as_u64()).map(|n| n as u32);
+            let images = serde_json::from_value(args.get("images").cloned().unwrap_or(Value::Null)).ok();
             to_val(
                 commands::project_chat_workspace(
                     app.clone(),
@@ -700,6 +1038,9 @@ async fn dispatch_command(app: &AppHandle, cmd: &str, args: Value) -> Result<Val
                     arg_str(&args, "userMessage"),
                     project_paths,
                     attachments,
+                    thinking_level,
+                    max_output_tokens,
+                    images,
                 )
                 .await,
             )
@@ -801,6 +1142,151 @@ async fn dispatch_command(app: &AppHandle, cmd: &str, args: Value) -> Result<Val
         }
         "im_send_message" => to_val(commands::im_send_message(arg_str(&args, "channel"), arg_str(&args, "webhookUrl"), arg_opt_str(&args, "targetId"), arg_str(&args, "text"), arg_opt_str(&args, "accessToken")).await),
         "im_test_connection" => to_val(commands::im_test_connection(arg_str(&args, "channel"), arg_str(&args, "webhookUrl"), arg_opt_str(&args, "targetId"), arg_opt_str(&args, "accessToken")).await),
+        "parse_office_document" => to_val(commands::parse_office_document(arg_str(&args, "path")).await),
+        "save_binary_file" => to_val(commands::save_binary_file(arg_str(&args, "path"), arg_str(&args, "base64Data")).await),
+        "import_knowledge_files" => {
+            let paths: Vec<String> = serde_json::from_value(args.get("paths").cloned().unwrap_or(json!([])))
+                .map_err(|e| e.to_string())?;
+            to_val(commands::import_knowledge_files(app.clone(), db_path, arg_i64(&args, "folderId"), paths).await)
+        }
+        "import_knowledge_directory" => to_val(
+            commands::import_knowledge_directory(
+                app.clone(),
+                db_path,
+                arg_i64(&args, "folderId"),
+                arg_str(&args, "dirPath"),
+            )
+            .await,
+        ),
+        "retry_last_interview_reply" => to_val(
+            commands::retry_last_interview_reply(
+                app.clone(),
+                db,
+                crypto,
+                streams,
+                arg_i64(&args, "sessionId"),
+            )
+            .await,
+        ),
+        "ai_generate_resume" => to_val(
+            commands::ai_generate_resume(
+                app.clone(),
+                db,
+                crypto,
+                streams,
+                arg_str(&args, "title"),
+                arg_str(&args, "targetRole"),
+                arg_str(&args, "targetJd"),
+                arg_str(&args, "rawBackground"),
+            )
+            .await,
+        ),
+        "ai_optimize_resume" => to_val(
+            commands::ai_optimize_resume(
+                db,
+                crypto,
+                arg_str(&args, "targetRole"),
+                arg_str(&args, "targetJd"),
+                arg_str(&args, "contentJson"),
+            )
+            .await,
+        ),
+        "scan_local_project" => to_val(commands::scan_local_project(arg_str(&args, "path")).await),
+        "ai_scan_project_directory" => to_val(
+            commands::ai_scan_project_directory(
+                app.clone(),
+                db,
+                crypto,
+                streams,
+                arg_str(&args, "path"),
+                arg_str(&args, "targetRole"),
+            )
+            .await,
+        ),
+        "ai_scan_project_item" => to_val(
+            commands::ai_scan_project_item(
+                app.clone(),
+                db,
+                crypto,
+                streams,
+                arg_str(&args, "path"),
+                arg_str(&args, "targetRole"),
+                arg_opt_str(&args, "currentProjectJson"),
+                arg_opt_str(&args, "itemKey"),
+            )
+            .await,
+        ),
+        "extract_resume_attachment_text" => {
+            to_val(commands::extract_resume_attachment_text(arg_str(&args, "path")).await)
+        }
+        "analyze_project_architecture" => to_val(
+            commands::analyze_project_architecture(
+                app.clone(),
+                db,
+                crypto,
+                streams,
+                arg_str(&args, "projectContext"),
+                arg_str(&args, "targetRole"),
+            )
+            .await,
+        ),
+        "generate_quiz_questions" => to_val(
+            commands::generate_quiz_questions(
+                db,
+                crypto,
+                arg_str(&args, "resumeText"),
+                arg_opt_i64(&args, "folderId"),
+                args.get("count").and_then(|v| v.as_u64()).map(|n| n as usize),
+                arg_opt_str(&args, "difficulty"),
+                arg_opt_str(&args, "focusTopic"),
+            )
+            .await,
+        ),
+        "evaluate_quiz_answer" => {
+            let key_points: Vec<String> = serde_json::from_value(args.get("keyPoints").cloned().unwrap_or(json!([])))
+                .map_err(|e| e.to_string())?;
+            to_val(
+                commands::evaluate_quiz_answer(
+                    db,
+                    crypto,
+                    arg_str(&args, "question"),
+                    key_points,
+                    arg_str(&args, "userAnswer"),
+                    arg_opt_str(&args, "resumeText"),
+                )
+                .await,
+            )
+        }
+        "explain_quiz_followup" => {
+            let history = serde_json::from_value(args.get("history").cloned().unwrap_or(json!([])))
+                .map_err(|e| e.to_string())?;
+            to_val(
+                commands::explain_quiz_followup(
+                    app.clone(),
+                    db,
+                    crypto,
+                    streams,
+                    arg_str(&args, "question"),
+                    arg_str(&args, "standardAnswer"),
+                    history,
+                    arg_str(&args, "userQuestion"),
+                )
+                .await,
+            )
+        }
+        "read_local_text_file" => to_val(commands::read_local_text_file(arg_str(&args, "path"))),
+        "save_text_file" => to_val(commands::save_text_file(
+            arg_str(&args, "path"),
+            arg_str(&args, "content"),
+        )),
+        "sync_web_kv_get" => Ok(serde_json::to_value(commands::sync_web_kv_get(app.state::<WebServerState>()))
+            .unwrap_or(Value::Null)),
+        "sync_web_kv_set" => {
+            let entries: HashMap<String, String> =
+                serde_json::from_value(args.get("entries").cloned().unwrap_or(json!({})))
+                    .map_err(|e| e.to_string())?;
+            to_val(commands::sync_web_kv_set(app.state::<WebServerState>(), entries))
+        }
         _ => Err(format!("Web 模式暂未开放该桌面命令：{cmd}")),
     }
 }

@@ -1,6 +1,27 @@
 {
-  "activeFeature": "coding-workflow-git-diff-at-mentions-context",
+  "active_feature": "real-business-closure-and-behavioral-tests",
   "phase": "DONE",
-  "updatedAt": "2026-12-15T17:30:00-08:00",
-  "summary": "Completed Full Scope Modules A, B, C, D (Built-in Browser), and E (WeChat/QQ Bridge & Project/Session Command Switching) with 63/63 tests passing and clean production build."
+  "current_task": null,
+  "spec_approved": true,
+  "plan_approved": true,
+  "red_verified": true,
+  "green_verified": true,
+  "updated_at": "2026-12-16T04:10:00Z",
+  "history": [
+    {
+      "feature": "coding-workflow-git-diff-at-mentions-context",
+      "phase": "DONE",
+      "updated_at": "2026-12-15T17:30:00-08:00"
+    },
+    {
+      "feature": "model-capabilities-and-office-suite",
+      "completed_at": "2026-12-16T03:20:00Z",
+      "status": "DONE"
+    },
+    {
+      "feature": "real-business-closure-and-behavioral-tests",
+      "completed_at": "2026-12-16T04:10:00Z",
+      "status": "DONE"
+    }
+  ]
 }

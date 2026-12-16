@@ -9,6 +9,14 @@ use tokio::process::Command;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ChatImageInput {
+    pub name: String,
+    pub mime_type: String,
+    pub data_base64: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ChatMessage {
     pub role: String,
     pub content: String,
@@ -934,6 +942,70 @@ pub struct StreamOptions {
     pub temperature: f32,
     pub workspace_dirs: Vec<String>,
     pub read_only_tools: bool,
+    pub thinking_level: Option<String>,
+    pub max_output_tokens: Option<u32>,
+    pub user_images: Vec<ChatImageInput>,
+}
+
+fn build_openai_messages_json(messages: &[ChatMessage], user_images: &[ChatImageInput]) -> Vec<serde_json::Value> {
+    let last_user_idx = if user_images.is_empty() {
+        None
+    } else {
+        messages.iter().rposition(|m| m.role == "user")
+    };
+    messages
+        .iter()
+        .enumerate()
+        .map(|(idx, m)| {
+            if Some(idx) == last_user_idx {
+                let mut parts = vec![serde_json::json!({
+                    "type": "text",
+                    "text": m.content
+                })];
+                for img in user_images {
+                    let mime = if img.mime_type.trim().starts_with("image/") {
+                        img.mime_type.trim()
+                    } else {
+                        "image/png"
+                    };
+                    let data_url = if img.data_base64.trim().starts_with("data:") {
+                        img.data_base64.trim().to_string()
+                    } else {
+                        format!("data:{mime};base64,{}", img.data_base64.trim())
+                    };
+                    parts.push(serde_json::json!({
+                        "type": "image_url",
+                        "image_url": { "url": data_url }
+                    }));
+                }
+                serde_json::json!({
+                    "role": m.role,
+                    "content": parts
+                })
+            } else {
+                serde_json::json!({
+                    "role": m.role,
+                    "content": m.content
+                })
+            }
+        })
+        .collect()
+}
+
+fn apply_openai_model_options(payload: &mut serde_json::Value, opts: &StreamOptions) {
+    if let Some(obj) = payload.as_object_mut() {
+        if let Some(level) = opts.thinking_level.as_deref().map(str::trim) {
+            let low = level.to_ascii_lowercase();
+            if matches!(low.as_str(), "low" | "medium" | "high") {
+                obj.insert("reasoning_effort".to_string(), serde_json::Value::String(low));
+            }
+        }
+        if let Some(max_tok) = opts.max_output_tokens {
+            if max_tok > 0 {
+                obj.insert("max_tokens".to_string(), serde_json::Value::Number(serde_json::Number::from(max_tok)));
+            }
+        }
+    }
 }
 
 pub async fn chat_complete(
@@ -975,6 +1047,7 @@ where
         temperature,
         workspace_dirs: Vec::new(),
         read_only_tools: false,
+        ..Default::default()
     };
     stream_chat_agentic(provider, messages, opts, cancel_rx, on_delta, |_| {}).await
 }
@@ -1004,7 +1077,7 @@ where
                 )
                 .await
             } else {
-                stream_openai_api(provider, messages, opts.temperature, cancel_rx, &mut on_delta)
+                stream_openai_api(provider, messages, &opts, cancel_rx, &mut on_delta)
                     .await
             }
         }
@@ -1043,19 +1116,25 @@ async fn stream_openai_api_once<F>(
     api_key: &str,
     model_name: &str,
     messages: &[ChatMessage],
-    temperature: f32,
+    opts: &StreamOptions,
+    include_images: bool,
     cancel_rx: &mut Option<tokio::sync::watch::Receiver<bool>>,
     on_delta: &mut F,
 ) -> Result<(String, Option<String>), String>
 where
     F: FnMut(&str),
 {
-    let payload = serde_json::json!({
+    let msgs_json = build_openai_messages_json(
+        messages,
+        if include_images { &opts.user_images } else { &[] },
+    );
+    let mut payload = serde_json::json!({
         "model": model_name,
-        "messages": messages,
-        "temperature": temperature,
+        "messages": msgs_json,
+        "temperature": opts.temperature,
         "stream": true
     });
+    apply_openai_model_options(&mut payload, opts);
 
     let mut req = client
         .post(format!("{base}/chat/completions"))
@@ -1111,7 +1190,7 @@ where
 async fn stream_openai_api<F>(
     provider: &RuntimeProvider,
     messages: &[ChatMessage],
-    temperature: f32,
+    opts: &StreamOptions,
     mut cancel_rx: Option<tokio::sync::watch::Receiver<bool>>,
     on_delta: &mut F,
 ) -> Result<String, String>
@@ -1143,7 +1222,8 @@ where
             api_key,
             model_name,
             &current_msgs,
-            temperature,
+            opts,
+            cont_idx == 0,
             &mut cancel_rx,
             on_delta,
         )
@@ -1535,6 +1615,42 @@ fn openai_workspace_tools_schema(include_subagent: bool) -> serde_json::Value {
         }),
     ];
 
+    tools.push(serde_json::json!({
+        "type": "function",
+        "function": {
+            "name": "browser_fetch",
+            "description": "Fetch a real HTTP/HTTPS web page or API endpoint and return HTTP status, page title, and text snippet. Blocks non-HTTP schemes.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "url": { "type": "string", "description": "Target HTTP or HTTPS URL" },
+                    "method": { "type": "string", "description": "HTTP method: GET, POST, PUT, DELETE (default GET)" },
+                    "body": { "type": "string", "description": "Optional request body for POST/PUT" }
+                },
+                "required": ["url"]
+            }
+        }
+    }));
+    tools.push(serde_json::json!({
+        "type": "function",
+        "function": {
+            "name": "mcp_call_tool",
+            "description": "Invoke a real MCP tool on a local stdio or remote HTTP/SSE MCP server using JSON-RPC 2.0.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "transport": { "type": "string", "description": "stdio, http, or sse" },
+                    "command": { "type": "string", "description": "Executable command for stdio MCP server" },
+                    "args": { "type": "array", "items": { "type": "string" }, "description": "Optional command arguments for stdio MCP server" },
+                    "url": { "type": "string", "description": "Endpoint URL for http/sse MCP server" },
+                    "tool_name": { "type": "string", "description": "Exact MCP tool name to call" },
+                    "arguments_json": { "type": "string", "description": "Optional JSON object string of tool arguments" }
+                },
+                "required": ["tool_name"]
+            }
+        }
+    }));
+
     if include_subagent {
         tools.push(serde_json::json!({
             "type": "function",
@@ -1664,13 +1780,133 @@ fn execute_readonly_workspace_tool(
     }
 }
 
+async fn execute_async_agent_tool(
+    roots: &[PathBuf],
+    fn_name: &str,
+    args_val: &serde_json::Value,
+    on_activity: &mut impl FnMut(&str),
+) -> String {
+    match fn_name {
+        "browser_fetch" => {
+            let raw_url = args_val
+                .get("url")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let lower = raw_url.to_ascii_lowercase();
+            if raw_url.is_empty() {
+                return "browser_fetch 失败：url 参数不能为空".to_string();
+            }
+            if lower.starts_with("javascript:") || lower.starts_with("file:") || lower.starts_with("data:") {
+                return "安全拦截：browser_fetch 仅允许访问 HTTP/HTTPS 地址".to_string();
+            }
+            let method = args_val
+                .get("method")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_ascii_uppercase())
+                .filter(|s| !s.is_empty());
+            let body = args_val
+                .get("body")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            on_activity(&format!("browser_fetch: {raw_url}"));
+            match crate::commands::browser_fetch_page(
+                raw_url.to_string(),
+                method,
+                None,
+                body,
+                Some(15),
+            )
+            .await
+            {
+                Ok(res) => serde_json::json!({
+                    "ok": res.ok,
+                    "status": res.status,
+                    "finalUrl": res.final_url,
+                    "title": res.title,
+                    "contentType": res.content_type,
+                    "textSnippet": res.text_snippet.chars().take(4000).collect::<String>(),
+                    "error": res.error
+                })
+                .to_string(),
+                Err(err) => format!("browser_fetch 执行失败: {err}"),
+            }
+        }
+        "mcp_call_tool" => {
+            let tool_name = args_val
+                .get("tool_name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if tool_name.is_empty() {
+                return "mcp_call_tool 失败：tool_name 参数不能为空".to_string();
+            }
+            let command = args_val
+                .get("command")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            let url = args_val
+                .get("url")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            let transport = args_val
+                .get("transport")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| {
+                    if command.is_some() {
+                        "stdio".to_string()
+                    } else {
+                        "http".to_string()
+                    }
+                });
+            let args = args_val
+                .get("args")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                        .collect::<Vec<_>>()
+                });
+            let arguments_json = args_val
+                .get("arguments_json")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            on_activity(&format!("mcp_call_tool: {tool_name}"));
+            match crate::commands::call_mcp_tool(
+                transport,
+                command,
+                args,
+                url,
+                None,
+                tool_name,
+                arguments_json,
+            )
+            .await
+            {
+                Ok(res) => serde_json::json!({
+                    "success": res.success,
+                    "isError": res.is_error,
+                    "elapsedMs": res.elapsed_ms,
+                    "content": res.content.chars().take(6000).collect::<String>()
+                })
+                .to_string(),
+                Err(err) => format!("mcp_call_tool 执行失败: {err}"),
+            }
+        }
+        _ => execute_readonly_workspace_tool(roots, fn_name, args_val, on_activity),
+    }
+}
+
 async fn stream_openai_tool_round<F>(
     client: &reqwest::Client,
     base: &str,
     api_key: &str,
     model_name: &str,
     conv: &[serde_json::Value],
-    temperature: f32,
+    opts: &StreamOptions,
     tools_schema: &serde_json::Value,
     cancel_rx: &mut Option<tokio::sync::watch::Receiver<bool>>,
     on_delta: &mut F,
@@ -1678,14 +1914,15 @@ async fn stream_openai_tool_round<F>(
 where
     F: FnMut(&str),
 {
-    let payload = serde_json::json!({
+    let mut payload = serde_json::json!({
         "model": model_name,
         "messages": conv,
-        "temperature": temperature,
+        "temperature": opts.temperature,
         "tools": tools_schema,
         "tool_choice": "auto",
         "stream": true
     });
+    apply_openai_model_options(&mut payload, opts);
 
     let mut req = client
         .post(format!("{base}/chat/completions"))
@@ -1772,13 +2009,17 @@ async fn run_openai_subagent_task(
     let mut noop_act = |_: &str| {};
 
     for _round in 0..MAX_SUBAGENT_ROUNDS {
+        let sub_opts = StreamOptions {
+            temperature,
+            ..Default::default()
+        };
         let round_res = stream_openai_tool_round(
             &client,
             &base,
             &api_key,
             &model_name,
             &conv,
-            temperature,
+            &sub_opts,
             &tools_schema,
             &mut cancel_rx,
             &mut noop_delta,
@@ -1827,7 +2068,7 @@ async fn run_openai_subagent_task(
         for tc in &tool_calls {
             let args_val: serde_json::Value =
                 serde_json::from_str(&tc.arguments).unwrap_or_else(|_| serde_json::json!({}));
-            let output = execute_readonly_workspace_tool(&roots, &tc.name, &args_val, &mut noop_act);
+            let output = execute_async_agent_tool(&roots, &tc.name, &args_val, &mut noop_act).await;
             conv.push(serde_json::json!({
                 "role": "tool",
                 "tool_call_id": tc.id,
@@ -1870,7 +2111,7 @@ where
         .filter(|p| p.is_dir())
         .collect();
     if roots.is_empty() {
-        return stream_openai_api(provider, messages, opts.temperature, cancel_rx, on_delta).await;
+        return stream_openai_api(provider, messages, opts, cancel_rx, on_delta).await;
     }
 
     let client = reqwest::Client::builder()
@@ -1878,10 +2119,7 @@ where
         .build()
         .map_err(|e| format!("创建 HTTP 客户端失败: {e}"))?;
 
-    let mut conv: Vec<serde_json::Value> = messages
-        .iter()
-        .map(|m| serde_json::json!({ "role": m.role, "content": m.content }))
-        .collect();
+    let mut conv: Vec<serde_json::Value> = build_openai_messages_json(messages, &opts.user_images);
     let tools_schema = openai_workspace_tools_schema(true);
 
     for round in 0..MAX_AGENT_ROUNDS {
@@ -1891,7 +2129,7 @@ where
             api_key,
             model_name,
             &conv,
-            opts.temperature,
+            opts,
             &tools_schema,
             &mut cancel_rx,
             on_delta,
@@ -1913,7 +2151,7 @@ where
                     return stream_openai_api(
                         provider,
                         &fallback_msgs,
-                        opts.temperature,
+                        opts,
                         cancel_rx,
                         on_delta,
                     )
@@ -1964,7 +2202,8 @@ where
                         api_key,
                         model_name,
                         &cont_msgs,
-                        opts.temperature,
+                        opts,
+                        false,
                         &mut cancel_rx,
                         on_delta,
                     )
@@ -2032,7 +2271,7 @@ where
                 on_activity(&format!("subagent: {label}"));
                 subagent_tasks.push((idx, tc.id.clone(), label, task, scope, expected_output));
             } else {
-                let output = execute_readonly_workspace_tool(&roots, &tc.name, &args_val, on_activity);
+                let output = execute_async_agent_tool(&roots, &tc.name, &args_val, on_activity).await;
                 tool_outputs[idx] = (tc.id.clone(), output);
             }
         }
@@ -2117,7 +2356,7 @@ where
             }
         })
         .collect();
-    stream_openai_api(provider, &summary_msgs, opts.temperature, cancel_rx, on_delta).await
+    stream_openai_api(provider, &summary_msgs, opts, cancel_rx, on_delta).await
 }
 
 async fn stream_local_cli<F, A>(

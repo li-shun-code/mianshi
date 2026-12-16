@@ -227,10 +227,11 @@
               @keyup.enter="runSimulatedCommand(simInput)"
             />
             <button
-              class="rounded-lg bg-[#336699] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#2a5580]"
+              class="rounded-lg bg-[#336699] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#2a5580] disabled:opacity-50"
+              :disabled="simSending"
               @click="runSimulatedCommand(simInput)"
             >
-              模拟发送
+              {{ simSending ? 'AI 回复中…' : '模拟发送' }}
             </button>
           </div>
 
@@ -300,6 +301,7 @@ const baseUrl = ref('http://127.0.0.1:19420');
 const testingChannel = ref<string | null>(null);
 const simPlatform = ref<'wechat' | 'qq'>('wechat');
 const simInput = ref('');
+const simSending = ref(false);
 
 const quickCommands = ['/projects', '/project 1', '/sessions', '/session 1', '/new', '/status', '/general'];
 
@@ -383,9 +385,9 @@ async function testChannel(cfg: ImChannelConfig) {
   }
 }
 
-function runSimulatedCommand(raw: string) {
+async function runSimulatedCommand(raw: string) {
   const text = raw.trim();
-  if (!text) return;
+  if (!text || simSending.value) return;
   const senderKey = `${simPlatform.value}:demo_user`;
   logs.value = appendImLog({
     channel: simPlatform.value,
@@ -395,6 +397,7 @@ function runSimulatedCommand(raw: string) {
     sessionId: props.activeSessionId,
     text,
   });
+  simInput.value = '';
 
   const parsed = parseProjectSessionCommand({
     input: text,
@@ -426,19 +429,43 @@ function runSimulatedCommand(raw: string) {
       sessionId: parsed.sessionId ?? props.activeSessionId,
       text: parsed.replyText,
     });
-  } else {
-    const curProjName = props.projects.find((p) => p.id === props.activeProjectId)?.name || '自由对话';
+    return;
+  }
+
+  const curProjName = props.projects.find((p) => p.id === props.activeProjectId)?.name || '自由对话';
+  simSending.value = true;
+  try {
+    const reply = await tauriApi.projectChatWorkspace({
+      projectId: props.activeProjectId || 'im-general',
+      projectName: curProjName,
+      projectRole: 'IM 跨端助手',
+      directoryTree: '',
+      activeDocPath: '',
+      activeDocContent: '',
+      docsSnapshot: [],
+      history: [],
+      userMessage: text,
+    });
     logs.value = appendImLog({
       channel: simPlatform.value,
       direction: 'outbound',
       senderId: 'DevNote Bot',
       projectId: props.activeProjectId,
       sessionId: props.activeSessionId,
-      text: `已将消息路由至「${curProjName}」当前会话上下文处理：${text}`,
+      text: reply?.trim() || 'AI 未返回内容，请检查当前模型配置。',
     });
+  } catch (err) {
+    logs.value = appendImLog({
+      channel: simPlatform.value,
+      direction: 'outbound',
+      senderId: 'DevNote Bot',
+      projectId: props.activeProjectId,
+      sessionId: props.activeSessionId,
+      text: `AI 调用失败：${err instanceof Error ? err.message : String(err)}`,
+    });
+  } finally {
+    simSending.value = false;
   }
-
-  simInput.value = '';
 }
 
 async function refreshServerUrl() {

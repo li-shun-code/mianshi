@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue';
+import { onMounted, ref, watch } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
 import {
   Check,
@@ -16,6 +16,15 @@ import {
   type ProviderTestResult,
 } from '../api/tauri';
 import { useAiProviderStore } from '../utils/aiProviderStore';
+import {
+  CONTEXT_WINDOW_PRESETS,
+  THINKING_LEVEL_OPTIONS,
+  formatContextWindowLabel,
+  getEffectiveModelCapability,
+  resetModelCapabilityOverride,
+  saveModelCapabilityOverride,
+  type ThinkingLevel,
+} from '../utils/modelCapabilitiesStore';
 
 const props = defineProps<{ embedded?: boolean }>();
 const emit = defineEmits<{ (e: 'updated'): void }>();
@@ -50,6 +59,51 @@ const form = ref({
   timeoutSeconds: 120,
   active: true,
 });
+
+const capForm = ref({
+  contextWindow: 128000,
+  maxOutputTokens: 8192,
+  supportsVision: true,
+  supportsThinking: false,
+  thinkingLevel: 'off' as ThinkingLevel,
+});
+
+function syncCapFormFromCurrentModel() {
+  const modelKey = form.value.modelName.trim() || form.value.providerType;
+  const cap = getEffectiveModelCapability(form.value.id, modelKey);
+  capForm.value = {
+    contextWindow: cap.contextWindow,
+    maxOutputTokens: cap.maxOutputTokens ?? 8192,
+    supportsVision: cap.supportsVision,
+    supportsThinking: cap.supportsThinking,
+    thinkingLevel: cap.supportsThinking ? (cap.thinkingLevel === 'off' ? 'medium' : cap.thinkingLevel) : 'off',
+  };
+}
+
+function resetCapFormToPreset() {
+  const modelKey = form.value.modelName.trim() || form.value.providerType;
+  if (form.value.id != null) {
+    resetModelCapabilityOverride(form.value.id, modelKey);
+  }
+  const cap = getEffectiveModelCapability(null, modelKey);
+  capForm.value = {
+    contextWindow: cap.contextWindow,
+    maxOutputTokens: cap.maxOutputTokens ?? 8192,
+    supportsVision: cap.supportsVision,
+    supportsThinking: cap.supportsThinking,
+    thinkingLevel: cap.thinkingLevel,
+  };
+  ElMessage.success('已恢复该模型的默认能力预设');
+}
+
+watch(
+  () => [form.value.modelName, form.value.providerType],
+  () => {
+    if (dialogVisible.value) {
+      syncCapFormFromCurrentModel();
+    }
+  },
+);
 
 const providerTypeOptions = [
   { value: 'claude_code', label: 'Claude Code（本地 CLI）' },
@@ -155,6 +209,7 @@ function openCreate(presetType: AiProviderView['providerType'] = 'openai_api', c
     timeoutSeconds: 120,
     active: true,
   };
+  syncCapFormFromCurrentModel();
   dialogVisible.value = true;
 }
 
@@ -176,6 +231,7 @@ function openEdit(item: AiProviderView) {
     timeoutSeconds: item.timeoutSeconds || 120,
     active: item.active,
   };
+  syncCapFormFromCurrentModel();
   dialogVisible.value = true;
   if (item.providerType === 'openai_api') {
     void fetchFormModels(true);
@@ -208,11 +264,21 @@ async function saveForm() {
   }
   saving.value = true;
   try {
-    await tauriApi.saveAiProvider({ ...form.value });
+    const saved = await tauriApi.saveAiProvider({ ...form.value });
+    const modelKey = (saved?.modelName || form.value.modelName || form.value.providerType).trim();
+    if (saved?.id != null && modelKey) {
+      saveModelCapabilityOverride(saved.id, modelKey, {
+        contextWindow: Number(capForm.value.contextWindow) || 32000,
+        maxOutputTokens: Number(capForm.value.maxOutputTokens) || 4096,
+        supportsVision: capForm.value.supportsVision,
+        supportsThinking: capForm.value.supportsThinking,
+        thinkingLevel: capForm.value.supportsThinking ? capForm.value.thinkingLevel : 'off',
+      });
+    }
     dialogVisible.value = false;
     await loadProviders();
     emit('updated');
-    ElMessage.success('AI 引擎配置已保存并生效');
+    ElMessage.success('AI 引擎配置与模型能力已保存并生效');
   } catch (e: unknown) {
     ElMessage.error(String(e));
   } finally {
@@ -360,16 +426,35 @@ onMounted(() => {
               <el-tag type="info" size="small" effect="plain">{{ typeBadge(item.providerType) }}</el-tag>
             </div>
 
-            <div class="rounded-lg bg-slate-50 border border-slate-100 px-3 py-2 flex items-center justify-between text-xs">
-              <span v-if="item.providerType === 'openai_api'" class="inline-flex items-center gap-1.5 font-mono text-slate-700 truncate">
-                <el-icon class="text-blue-600"><Lock /></el-icon>
-                {{ item.apiKeyMasked }} · ID: {{ item.modelName }}
-              </span>
-              <span v-else class="inline-flex items-center gap-1.5 font-mono text-slate-700 truncate">
-                <el-icon class="text-blue-600"><Monitor /></el-icon>
-                {{ item.modelName ? `模型 ID: ${item.modelName}` : '使用本地 CLI 默认模型' }}
-              </span>
-              <span class="text-[11px] text-slate-400 shrink-0 ml-2">{{ item.timeoutSeconds }}s</span>
+            <div class="rounded-lg bg-slate-50 border border-slate-100 px-3 py-2 space-y-1.5 text-xs">
+              <div class="flex items-center justify-between">
+                <span v-if="item.providerType === 'openai_api'" class="inline-flex items-center gap-1.5 font-mono text-slate-700 truncate">
+                  <el-icon class="text-blue-600"><Lock /></el-icon>
+                  {{ item.apiKeyMasked }} · ID: {{ item.modelName }}
+                </span>
+                <span v-else class="inline-flex items-center gap-1.5 font-mono text-slate-700 truncate">
+                  <el-icon class="text-blue-600"><Monitor /></el-icon>
+                  {{ item.modelName ? `模型 ID: ${item.modelName}` : '使用本地 CLI 默认模型' }}
+                </span>
+                <span class="text-[11px] text-slate-400 shrink-0 ml-2">{{ item.timeoutSeconds }}s</span>
+              </div>
+              <div class="flex flex-wrap items-center gap-1.5 text-[11px]">
+                <span class="px-1.5 py-0.5 rounded bg-white border border-slate-200 font-mono text-slate-600">
+                  上下文 {{ formatContextWindowLabel(getEffectiveModelCapability(item.id, item.modelName || item.providerType).contextWindow) }}
+                </span>
+                <span
+                  v-if="getEffectiveModelCapability(item.id, item.modelName || item.providerType).supportsVision"
+                  class="px-1.5 py-0.5 rounded bg-emerald-50 border border-emerald-200/80 text-emerald-700"
+                >
+                  支持图片视觉
+                </span>
+                <span
+                  v-if="getEffectiveModelCapability(item.id, item.modelName || item.providerType).supportsThinking"
+                  class="px-1.5 py-0.5 rounded bg-sky-50 border border-sky-200/80 text-[#336699]"
+                >
+                  支持思考（{{ getEffectiveModelCapability(item.id, item.modelName || item.providerType).thinkingLevel }}）
+                </span>
+              </div>
             </div>
 
             <div class="pt-2 border-t border-slate-100 flex items-center justify-between gap-2">
@@ -530,6 +615,71 @@ onMounted(() => {
             </el-form-item>
           </div>
         </template>
+
+        <!-- 模型能力配置（上下文窗口 / 最大输出 / 图片视觉 / 思考等级） -->
+        <div class="rounded-xl border border-slate-200/90 bg-slate-50/70 p-3.5 space-y-3 mb-2">
+          <div class="flex items-center justify-between">
+            <span class="text-xs font-semibold text-slate-800">模型能力配置（按当前模型独立保存）</span>
+            <button
+              type="button"
+              class="text-[11px] text-[#336699] hover:underline cursor-pointer"
+              @click="resetCapFormToPreset"
+            >
+              恢复模型默认预设
+            </button>
+          </div>
+          <div class="grid grid-cols-2 gap-3">
+            <div>
+              <div class="text-[11px] font-medium text-slate-600 mb-1">上下文窗口上限（Tokens）</div>
+              <el-select v-model="capForm.contextWindow" filterable allow-create class="w-full" size="small">
+                <el-option
+                  v-for="preset in CONTEXT_WINDOW_PRESETS"
+                  :key="preset.value"
+                  :label="`${preset.label} (${preset.value.toLocaleString()})`"
+                  :value="preset.value"
+                />
+              </el-select>
+            </div>
+            <div>
+              <div class="text-[11px] font-medium text-slate-600 mb-1">最大输出 Tokens</div>
+              <el-input-number
+                v-model="capForm.maxOutputTokens"
+                :min="1024"
+                :max="128000"
+                :step="1024"
+                size="small"
+                class="w-full"
+              />
+            </div>
+          </div>
+          <div class="grid grid-cols-3 gap-3 items-center">
+            <div class="flex items-center justify-between rounded-lg bg-white border border-slate-200/80 px-2.5 py-1.5">
+              <span class="text-xs text-slate-700">图片视觉</span>
+              <el-switch v-model="capForm.supportsVision" size="small" />
+            </div>
+            <div class="flex items-center justify-between rounded-lg bg-white border border-slate-200/80 px-2.5 py-1.5">
+              <span class="text-xs text-slate-700">深度思考</span>
+              <el-switch
+                v-model="capForm.supportsThinking"
+                size="small"
+                @change="(val: string | number | boolean) => { if (val && capForm.thinkingLevel === 'off') capForm.thinkingLevel = 'medium'; }"
+              />
+            </div>
+            <el-select
+              v-model="capForm.thinkingLevel"
+              :disabled="!capForm.supportsThinking"
+              size="small"
+              placeholder="思考等级"
+            >
+              <el-option
+                v-for="opt in THINKING_LEVEL_OPTIONS"
+                :key="opt.value"
+                :label="`思考：${opt.label}`"
+                :value="opt.value"
+              />
+            </el-select>
+          </div>
+        </div>
 
         <div class="grid grid-cols-2 gap-4 items-center">
           <el-form-item label="请求超时（秒）">

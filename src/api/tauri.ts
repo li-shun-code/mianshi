@@ -301,6 +301,12 @@ export interface ChatAttachmentInput {
   content: string;
 }
 
+export interface ChatImageInput {
+  name: string;
+  mimeType: string;
+  dataBase64: string;
+}
+
 export interface ResumeChatReply {
   reply: string;
   updatedResumeJson: string | null;
@@ -641,6 +647,9 @@ export const tauriApi = {
     userMessage: string;
     projectPaths?: string[] | null;
     attachments?: ChatAttachmentInput[] | null;
+    thinkingLevel?: string | null;
+    maxOutputTokens?: number | null;
+    images?: ChatImageInput[] | null;
   }) =>
     invoke<string>('project_chat_workspace', {
       projectId: params.projectId,
@@ -656,6 +665,9 @@ export const tauriApi = {
       userMessage: params.userMessage,
       projectPaths: params.projectPaths ?? null,
       attachments: params.attachments ?? null,
+      thinkingLevel: params.thinkingLevel ?? null,
+      maxOutputTokens: params.maxOutputTokens ?? null,
+      images: params.images ?? null,
     }),
   compactProjectChat: (params: {
     projectName: string;
@@ -744,6 +756,9 @@ export const tauriApi = {
   },
   readLocalTextFile: (path: string) => invoke<string>('read_local_text_file', { path }),
   saveTextFile: (path: string, content: string) => invoke<void>('save_text_file', { path, content }),
+  saveBinaryFile: (path: string, base64Data: string) =>
+    invoke<void>('save_binary_file', { path, base64Data }),
+  parseOfficeDocument: (path: string) => invoke<string>('parse_office_document', { path }),
 
   // GitHub Releases Auto-Updater
   getAppVersion: () => invoke<string>('get_app_version'),
@@ -981,7 +996,14 @@ export const tauriApi = {
     }),
   browserRunAutomation: (params: {
     url: string;
-    actions: Array<{ action: string; selector?: string; value?: string }>;
+    actions: Array<{
+      action: string;
+      selector?: string;
+      value?: string;
+      method?: string;
+      headers?: Record<string, string>;
+      body?: string;
+    }>;
     headless?: boolean;
   }) =>
     invoke<{

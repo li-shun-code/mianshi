@@ -35,6 +35,7 @@ export function isSensitiveMentionPath(relPath: string): boolean {
   return (
     fileName === '.env' ||
     fileName.startsWith('.env.') ||
+    fileName.endsWith('.env') ||
     fileName.endsWith('.key') ||
     fileName.endsWith('.pem') ||
     fileName.endsWith('.p12') ||

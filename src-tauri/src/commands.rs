@@ -119,7 +119,7 @@ pub struct TestAiProviderReq {
     pub timeout_seconds: Option<u64>,
 }
 
-fn load_active_runtime_provider(
+pub(crate) fn load_active_runtime_provider(
     db: &DbState,
     crypto: &CryptoState,
 ) -> Result<RuntimeProvider, String> {
@@ -2248,6 +2248,32 @@ pub fn save_text_file(path: String, content: String) -> Result<(), String> {
     std::fs::write(&path, content).map_err(|e| format!("写入本地文件失败: {e}"))
 }
 
+#[tauri::command]
+pub async fn save_binary_file(path: String, base64_data: String) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || {
+        use base64::Engine as _;
+        let trimmed_path = path.trim();
+        if trimmed_path.is_empty() {
+            return Err("保存路径不能为空".to_string());
+        }
+        if base64_data.len() > 40 * 1024 * 1024 {
+            return Err("导出文件体积超过 30MB 限制".to_string());
+        }
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(base64_data.trim())
+            .map_err(|e| format!("二进制内容 Base64 解码失败: {e}"))?;
+        let target = std::path::Path::new(trimmed_path);
+        if let Some(parent) = target.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).map_err(|e| format!("创建目标目录失败: {e}"))?;
+            }
+        }
+        std::fs::write(target, bytes).map_err(|e| format!("写入二进制文件失败: {e}"))
+    })
+    .await
+    .map_err(|e| format!("后台保存二进制文件任务异常: {e}"))?
+}
+
 // ============================================================
 // 6. GitHub Releases 自动检查与下载更新
 // ============================================================
@@ -2561,6 +2587,366 @@ pub async fn extract_resume_attachment_text(path: String) -> Result<String, Stri
         .map_err(|e| format!("文件解析任务异常: {e}"))?
 }
 
+const MAX_OFFICE_FILE_BYTES: u64 = 25 * 1024 * 1024;
+const MAX_OFFICE_UNCOMPRESSED_BYTES: u64 = 60 * 1024 * 1024;
+
+fn read_zip_entry_limited<R: std::io::Read + std::io::Seek>(
+    archive: &mut zip::ZipArchive<R>,
+    name: &str,
+    total_read: &mut u64,
+) -> Result<Option<String>, String> {
+    let entry = match archive.by_name(name) {
+        Ok(e) => e,
+        Err(zip::result::ZipError::FileNotFound) => return Ok(None),
+        Err(e) => return Err(format!("读取压缩包条目 {name} 失败: {e}")),
+    };
+    let remaining = MAX_OFFICE_UNCOMPRESSED_BYTES.saturating_sub(*total_read);
+    if remaining == 0 {
+        return Err("办公文档解压后体积超过 60MB 安全上限".to_string());
+    }
+    let mut limited = std::io::Read::take(entry, remaining.saturating_add(1));
+    let mut buf = Vec::new();
+    std::io::Read::read_to_end(&mut limited, &mut buf)
+        .map_err(|e| format!("读取压缩包内容 {name} 失败: {e}"))?;
+    *total_read = total_read.saturating_add(buf.len() as u64);
+    if *total_read > MAX_OFFICE_UNCOMPRESSED_BYTES {
+        return Err("办公文档解压后体积超过 60MB 安全上限".to_string());
+    }
+    Ok(Some(String::from_utf8_lossy(&buf).to_string()))
+}
+
+fn extract_xml_elements_text(xml: &str, tag_name: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let open_prefix = format!("<{tag_name}");
+    let close_tag = format!("</{tag_name}>");
+    let mut cursor = 0usize;
+    while cursor < xml.len() {
+        let Some(rel_start) = xml[cursor..].find(&open_prefix) else {
+            break;
+        };
+        let start = cursor + rel_start;
+        let after_name = start + open_prefix.len();
+        if let Some(next_ch) = xml[after_name..].chars().next() {
+            if next_ch != '>' && next_ch != ' ' && next_ch != '/' && next_ch != '\t' && next_ch != '\n' {
+                cursor = after_name;
+                continue;
+            }
+        }
+        let Some(rel_gt) = xml[after_name..].find('>') else {
+            break;
+        };
+        let tag_end = after_name + rel_gt;
+        if xml[..tag_end].ends_with('/') {
+            cursor = tag_end + 1;
+            continue;
+        }
+        let body_start = tag_end + 1;
+        let Some(rel_close) = xml[body_start..].find(&close_tag) else {
+            break;
+        };
+        let raw_inner = &xml[body_start..body_start + rel_close];
+        out.push(decode_xml_entities(raw_inner));
+        cursor = body_start + rel_close + close_tag.len();
+    }
+    out
+}
+
+fn extract_numeric_suffix(path: &str, prefix: &str, suffix: &str) -> Option<u32> {
+    let rest = path.strip_prefix(prefix)?.strip_suffix(suffix)?;
+    rest.parse::<u32>().ok()
+}
+
+fn extract_pptx_text_from_reader<R: std::io::Read + std::io::Seek>(
+    reader: R,
+) -> Result<String, String> {
+    let mut archive = zip::ZipArchive::new(reader).map_err(|e| format!("打开 PPTX 压缩包失败: {e}"))?;
+    let mut slide_entries: Vec<(u32, String)> = Vec::new();
+    for i in 0..archive.len() {
+        if let Ok(entry) = archive.by_index(i) {
+            let name = entry.name().to_string();
+            if let Some(num) = extract_numeric_suffix(&name, "ppt/slides/slide", ".xml") {
+                slide_entries.push((num, name));
+            }
+        }
+    }
+    if slide_entries.is_empty() {
+        return Err("该 PPTX 文件未包含有效的幻灯片内容 (ppt/slides/slide*.xml)".to_string());
+    }
+    slide_entries.sort_by_key(|(num, _)| *num);
+
+    let mut total_read = 0u64;
+    let mut sections: Vec<String> = Vec::new();
+    for (num, path) in slide_entries {
+        let Some(xml) = read_zip_entry_limited(&mut archive, &path, &mut total_read)? else {
+            continue;
+        };
+        let mut lines: Vec<String> = Vec::new();
+        for p_block in xml.split("</a:p>") {
+            let texts = extract_xml_elements_text(p_block, "a:t");
+            let joined = texts.join("").trim().to_string();
+            if !joined.is_empty() {
+                lines.push(joined);
+            }
+        }
+        let notes_path = format!("ppt/notesSlides/notesSlide{num}.xml");
+        let mut notes_text = String::new();
+        if let Ok(Some(notes_xml)) = read_zip_entry_limited(&mut archive, &notes_path, &mut total_read) {
+            let n_texts = extract_xml_elements_text(&notes_xml, "a:t");
+            let joined = n_texts.join(" ").trim().to_string();
+            if !joined.is_empty() {
+                notes_text = format!("\n> 演讲者备注: {joined}");
+            }
+        }
+        if !lines.is_empty() || !notes_text.is_empty() {
+            sections.push(format!("## Slide {num}\n{}{notes_text}", lines.join("\n")));
+        }
+    }
+    Ok(sections.join("\n\n"))
+}
+
+fn extract_xlsx_text_from_reader<R: std::io::Read + std::io::Seek>(
+    reader: R,
+) -> Result<String, String> {
+    let mut archive = zip::ZipArchive::new(reader).map_err(|e| format!("打开 XLSX 压缩包失败: {e}"))?;
+    let mut total_read = 0u64;
+
+    let mut shared_strings: Vec<String> = Vec::new();
+    if let Some(sst_xml) = read_zip_entry_limited(&mut archive, "xl/sharedStrings.xml", &mut total_read)? {
+        for si_block in sst_xml.split("</si>") {
+            if !si_block.contains("<si") {
+                continue;
+            }
+            let parts = extract_xml_elements_text(si_block, "t");
+            shared_strings.push(parts.join(""));
+        }
+    }
+
+    let mut sheet_names: Vec<String> = Vec::new();
+    if let Some(wb_xml) = read_zip_entry_limited(&mut archive, "xl/workbook.xml", &mut total_read)? {
+        let mut cursor = 0usize;
+        while let Some(pos) = wb_xml[cursor..].find("<sheet ") {
+            let start = cursor + pos;
+            let Some(end_rel) = wb_xml[start..].find('>') else {
+                break;
+            };
+            let tag = &wb_xml[start..start + end_rel];
+            if let Some(name) = extract_attr_value(tag, "name") {
+                sheet_names.push(decode_xml_entities(&name));
+            }
+            cursor = start + end_rel + 1;
+        }
+    }
+
+    let mut sheet_entries: Vec<(u32, String)> = Vec::new();
+    for i in 0..archive.len() {
+        if let Ok(entry) = archive.by_index(i) {
+            let name = entry.name().to_string();
+            if let Some(num) = extract_numeric_suffix(&name, "xl/worksheets/sheet", ".xml") {
+                sheet_entries.push((num, name));
+            }
+        }
+    }
+    if sheet_entries.is_empty() {
+        return Err("该 XLSX 文件未包含有效的工作表 (xl/worksheets/sheet*.xml)".to_string());
+    }
+    sheet_entries.sort_by_key(|(num, _)| *num);
+
+    let mut sections: Vec<String> = Vec::new();
+    for (idx, (num, path)) in sheet_entries.iter().enumerate() {
+        let Some(xml) = read_zip_entry_limited(&mut archive, path, &mut total_read)? else {
+            continue;
+        };
+        let sheet_title = sheet_names
+            .get(idx)
+            .cloned()
+            .unwrap_or_else(|| format!("Sheet{num}"));
+        let mut rows: Vec<Vec<String>> = Vec::new();
+        for row_block in xml.split("</row>") {
+            if !row_block.contains("<row") {
+                continue;
+            }
+            let mut row_cells: Vec<String> = Vec::new();
+            let mut c_cursor = 0usize;
+            while let Some(c_pos) = row_block[c_cursor..].find("<c") {
+                let c_start = c_cursor + c_pos;
+                let after_c = c_start + 2;
+                if let Some(nc) = row_block[after_c..].chars().next() {
+                    if nc != '>' && nc != ' ' && nc != '/' {
+                        c_cursor = after_c;
+                        continue;
+                    }
+                }
+                let Some(gt_rel) = row_block[after_c..].find('>') else {
+                    break;
+                };
+                let open_end = after_c + gt_rel;
+                let open_tag = &row_block[c_start..=open_end];
+                if open_tag.ends_with("/>") {
+                    row_cells.push(String::new());
+                    c_cursor = open_end + 1;
+                    continue;
+                }
+                let Some(close_rel) = row_block[open_end + 1..].find("</c>") else {
+                    break;
+                };
+                let inner = &row_block[open_end + 1..open_end + 1 + close_rel];
+                let cell_type = extract_attr_value(open_tag, "t").unwrap_or_default();
+                let formula = extract_xml_elements_text(inner, "f").into_iter().next();
+                let val = if cell_type == "s" {
+                    extract_xml_elements_text(inner, "v")
+                        .into_iter()
+                        .next()
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                        .and_then(|i| shared_strings.get(i).cloned())
+                        .unwrap_or_default()
+                } else if cell_type == "inlineStr" {
+                    extract_xml_elements_text(inner, "t").join("")
+                } else {
+                    let raw_v = extract_xml_elements_text(inner, "v")
+                        .into_iter()
+                        .next()
+                        .unwrap_or_default();
+                    if let Some(f) = formula {
+                        if raw_v.is_empty() {
+                            format!("={f}")
+                        } else {
+                            format!("{raw_v} (={f})")
+                        }
+                    } else {
+                        raw_v
+                    }
+                };
+                row_cells.push(val.replace('|', "\\|").replace('\n', " ").trim().to_string());
+                c_cursor = open_end + 1 + close_rel + 4;
+            }
+            if !row_cells.is_empty() {
+                rows.push(row_cells);
+            }
+            if rows.len() >= 200 {
+                break;
+            }
+        }
+
+        if rows.is_empty() {
+            continue;
+        }
+        let col_count = rows.iter().map(|r| r.len()).max().unwrap_or(1).max(1);
+        let mut md_lines = vec![format!("## {sheet_title}")];
+        for (r_idx, r) in rows.iter().enumerate() {
+            let mut padded = r.clone();
+            padded.resize(col_count, String::new());
+            md_lines.push(format!("| {} |", padded.join(" | ")));
+            if r_idx == 0 {
+                md_lines.push(format!("| {} |", vec!["---"; col_count].join(" | ")));
+            }
+        }
+        sections.push(md_lines.join("\n"));
+    }
+
+    Ok(sections.join("\n\n"))
+}
+
+fn format_csv_as_markdown(raw: &str) -> String {
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    for line in raw.replace("\r\n", "\n").lines().take(200) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let cells: Vec<String> = trimmed
+            .split(',')
+            .map(|c| c.trim().trim_matches('"').replace('|', "\\|"))
+            .collect();
+        rows.push(cells);
+    }
+    if rows.is_empty() {
+        return String::new();
+    }
+    let col_count = rows.iter().map(|r| r.len()).max().unwrap_or(1).max(1);
+    let mut out = Vec::new();
+    for (idx, r) in rows.iter().enumerate() {
+        let mut padded = r.clone();
+        padded.resize(col_count, String::new());
+        out.push(format!("| {} |", padded.join(" | ")));
+        if idx == 0 {
+            out.push(format!("| {} |", vec!["---"; col_count].join(" | ")));
+        }
+    }
+    out.join("\n")
+}
+
+fn parse_office_document_sync(path_str: &str) -> Result<String, String> {
+    let trimmed = path_str.trim();
+    let path = std::path::Path::new(trimmed);
+    if !path.exists() || !path.is_file() {
+        return Err(format!("文件不存在或无法读取: {trimmed}"));
+    }
+    let meta = std::fs::metadata(path).map_err(|e| format!("读取文件信息失败: {e}"))?;
+    if meta.len() > MAX_OFFICE_FILE_BYTES {
+        return Err("办公文档体积超过 25MB 限制，请拆分后再导入".to_string());
+    }
+
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    let text = match ext.as_str() {
+        "pptx" => {
+            let file = std::fs::File::open(path).map_err(|e| format!("打开 PPTX 文件失败: {e}"))?;
+            extract_pptx_text_from_reader(file)?
+        }
+        "docx" => {
+            let file = std::fs::File::open(path).map_err(|e| format!("打开 DOCX 文件失败: {e}"))?;
+            extract_docx_text_from_reader(file)?
+        }
+        "xlsx" => {
+            let file = std::fs::File::open(path).map_err(|e| format!("打开 XLSX 文件失败: {e}"))?;
+            extract_xlsx_text_from_reader(file)?
+        }
+        "csv" => {
+            let raw = std::fs::read_to_string(path).map_err(|e| format!("读取 CSV 文件失败: {e}"))?;
+            format_csv_as_markdown(&raw)
+        }
+        "pdf" => pdf_extract::extract_text(path)
+            .map(|t| normalize_extracted_lines(&t))
+            .map_err(|e| format!("解析 PDF 文本失败（若为纯图片扫描件建议先 OCR）: {e}"))?,
+        "txt" | "md" | "markdown" | "json" => {
+            std::fs::read_to_string(path).map_err(|e| format!("读取文本文件失败: {e}"))?
+        }
+        "html" | "htm" => {
+            let raw = std::fs::read_to_string(path).map_err(|e| format!("读取 HTML 文件失败: {e}"))?;
+            strip_html_to_text(&raw)
+        }
+        other => {
+            return Err(format!(
+                "暂不支持 .{other} 格式，支持 .pptx、.docx、.xlsx、.csv、.pdf、.md、.txt"
+            ))
+        }
+    };
+
+    let final_text = text.trim().to_string();
+    if final_text.is_empty() {
+        return Err("未能从该办公文档中提取到有效内容，请确认文件未损坏且非纯图片".to_string());
+    }
+    if final_text.chars().count() > 60000 {
+        Ok(format!(
+            "{}\n\n[提示：原办公文档内容较长，已截断保留前 60,000 字]",
+            final_text.chars().take(60000).collect::<String>()
+        ))
+    } else {
+        Ok(final_text)
+    }
+}
+
+#[tauri::command]
+pub async fn parse_office_document(path: String) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || parse_office_document_sync(&path))
+        .await
+        .map_err(|e| format!("办公文档解析任务异常: {e}"))?
+}
+
 fn collect_valid_project_dirs(
     explicit_paths: Option<Vec<String>>,
     message_text: &str,
@@ -2663,6 +3049,7 @@ pub async fn ai_scan_project_directory(
         temperature: 0.35,
         workspace_dirs: vec![clean_path],
         read_only_tools: true,
+        ..Default::default()
     };
 
     ai_engine::stream_chat_agentic(
@@ -2811,6 +3198,7 @@ pub async fn ai_scan_project_item(
         temperature: 0.3,
         workspace_dirs: vec![clean_path],
         read_only_tools: true,
+        ..Default::default()
     };
 
     let raw = ai_engine::stream_chat_agentic(
@@ -2942,6 +3330,7 @@ pub async fn resume_chat_refine(
         temperature: 0.45,
         read_only_tools: !valid_dirs.is_empty(),
         workspace_dirs: valid_dirs,
+        ..Default::default()
     };
     let raw_reply = ai_engine::stream_chat_agentic(
         &provider,
@@ -3067,6 +3456,9 @@ pub async fn project_chat_workspace(
     user_message: String,
     project_paths: Option<Vec<String>>,
     attachments: Option<Vec<ChatAttachmentInput>>,
+    thinking_level: Option<String>,
+    max_output_tokens: Option<u32>,
+    images: Option<Vec<ai_engine::ChatImageInput>>,
 ) -> Result<String, String> {
     let provider = load_active_runtime_provider(&db, &crypto)?;
     let mut workspace_dirs = collect_valid_project_dirs(project_paths, &user_message);
@@ -3205,10 +3597,25 @@ pub async fn project_chat_workspace(
     let (_guard, cancel_rx) = register_stream(&streams, "project-chat");
     let app_delta = app.clone();
     let app_act = app.clone();
+    let user_images = images.unwrap_or_default();
+    if user_images.len() > 4 {
+        return Err("单条消息最多附带 4 张图片".to_string());
+    }
+    for img in &user_images {
+        if !img.mime_type.trim().to_ascii_lowercase().starts_with("image/") {
+            return Err(format!("不支持的图片 MIME 类型: {}", img.mime_type));
+        }
+        if img.data_base64.len() > 14_000_000 {
+            return Err(format!("图片 {} 体积超过 10MB 限制", img.name));
+        }
+    }
     let opts = ai_engine::StreamOptions {
         temperature: 0.35,
         read_only_tools: !workspace_dirs.is_empty(),
         workspace_dirs,
+        thinking_level,
+        max_output_tokens,
+        user_images,
     };
     let raw_reply = ai_engine::stream_chat_agentic(
         &provider,
@@ -5548,6 +5955,12 @@ pub struct BrowserTestAction {
     pub action: String,
     pub selector: Option<String>,
     pub value: Option<String>,
+    #[serde(default)]
+    pub method: Option<String>,
+    #[serde(default)]
+    pub headers: Option<std::collections::HashMap<String, String>>,
+    #[serde(default)]
+    pub body: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -5806,6 +6219,9 @@ pub async fn browser_run_automation(
     let mut screenshot_base64: Option<String> = None;
 
     let fetched = browser_fetch_page(valid_url.clone(), Some("GET".to_string()), None, None, Some(15)).await?;
+    let mut current_status = fetched.status;
+    let mut current_final_url = fetched.final_url.clone();
+    let mut current_error = fetched.error.clone();
     let mut html_content = fetched.html_snippet.clone();
     let mut text_content = fetched.text_snippet.clone();
     let mut title = fetched.title.clone();
@@ -5901,13 +6317,61 @@ pub async fn browser_run_automation(
                     extracted_text: None,
                 });
             }
+            "http_request" => {
+                let req_url = act
+                    .value
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&valid_url)
+                    .to_string();
+                let req_method = act
+                    .method
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "GET".to_string())
+                    .to_ascii_uppercase();
+                let res = browser_fetch_page(
+                    req_url.clone(),
+                    Some(req_method.clone()),
+                    act.headers.clone(),
+                    act.body.clone(),
+                    Some(15),
+                )
+                .await?;
+                current_status = res.status;
+                current_final_url = res.final_url.clone();
+                current_error = res.error.clone();
+                html_content = res.html_snippet.clone();
+                text_content = res.text_snippet.clone();
+                if !res.title.is_empty() {
+                    title = res.title.clone();
+                }
+                if !res.ok {
+                    all_ok = false;
+                }
+                steps.push(BrowserStepOutcome {
+                    action: "http_request".to_string(),
+                    selector: Some(req_method.clone()),
+                    value: Some(req_url.clone()),
+                    ok: res.ok,
+                    detail: if res.ok {
+                        format!("{req_method} {req_url} 成功 (HTTP {}, {}ms)", res.status, res.elapsed_ms)
+                    } else {
+                        res.error
+                            .clone()
+                            .unwrap_or_else(|| format!("{req_method} {req_url} 失败 (HTTP {})", res.status))
+                    },
+                    extracted_text: Some(res.text_snippet.chars().take(600).collect()),
+                });
+            }
             "assert_status" => {
                 let expected = act
                     .value
                     .as_deref()
                     .and_then(|s| s.trim().parse::<u16>().ok())
                     .unwrap_or(200);
-                let pass = fetched.status == expected;
+                let pass = current_status == expected;
                 if !pass {
                     all_ok = false;
                 }
@@ -5916,7 +6380,7 @@ pub async fn browser_run_automation(
                     selector: None,
                     value: Some(expected.to_string()),
                     ok: pass,
-                    detail: format!("期望状态码 {expected}，实际 {}", fetched.status),
+                    detail: format!("期望状态码 {expected}，实际 {}", current_status),
                     extracted_text: None,
                 });
             }
@@ -5986,12 +6450,13 @@ pub async fn browser_run_automation(
                 });
             }
             other => {
+                all_ok = false;
                 steps.push(BrowserStepOutcome {
                     action: other.to_string(),
                     selector: act.selector.clone(),
                     value: act.value.clone(),
-                    ok: true,
-                    detail: format!("已记录动作 `{other}`（引擎: {engine}）"),
+                    ok: false,
+                    detail: format!("不支持的自动化动作 `{other}`，已标记为失败（引擎: {engine}）"),
                     extracted_text: None,
                 });
             }
@@ -6002,15 +6467,15 @@ pub async fn browser_run_automation(
         ok: all_ok,
         engine,
         url: valid_url,
-        final_url: fetched.final_url,
+        final_url: current_final_url,
         title,
-        status: fetched.status,
+        status: current_status,
         elapsed_ms: started.elapsed().as_millis() as u64,
         steps,
         console_errors,
         screenshot_base64,
         page_text_snippet: text_content.chars().take(2000).collect(),
-        error: fetched.error,
+        error: current_error,
     })
 }
 

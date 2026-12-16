@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, reactive, ref, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
 import {
   Check,
@@ -40,6 +40,13 @@ import {
   type SshTerminalEntry,
 } from '../utils/sshStore';
 import { emitPetTaskEvent } from '../utils/petStore';
+import {
+  REMOTE_APPROVALS_STORAGE_KEY,
+  createApprovalRequest,
+  loadRemoteApprovals,
+  markApprovalExecuted,
+  type RemoteApprovalItem,
+} from '../utils/remoteApprovalStore';
 
 type SshTabKey = 'hosts' | 'exec' | 'deploy' | 'files';
 
@@ -788,6 +795,96 @@ async function handleUploadSingleFile() {
   }
 }
 
+async function executeSshDeploy(params: {
+  hostId: string;
+  hostName: string;
+  host: string;
+  port: number;
+  username: string;
+  identityFile: string | null;
+  localDir: string;
+  remoteDir: string;
+  excludePatterns: string[];
+  postDeployCmd: string | null;
+}): Promise<{ success: boolean; message: string }> {
+  deploying.value = true;
+  deployOutput.value = '';
+  deploySteps.value = [];
+  const deployTaskId = `ssh-deploy-${Date.now()}`;
+  emitPetTaskEvent({
+    type: 'start',
+    taskId: deployTaskId,
+    title: `SSH 部署至 ${params.hostName}`,
+    detail: params.remoteDir,
+  });
+
+  try {
+    const res = await tauriApi.deployProjectViaSsh({
+      host: params.host,
+      port: params.port,
+      username: params.username,
+      identityFile: params.identityFile,
+      localDir: params.localDir,
+      remoteDir: params.remoteDir,
+      excludePatterns: params.excludePatterns.length ? params.excludePatterns : DEFAULT_DEPLOY_EXCLUDES,
+      postDeployCmd: params.postDeployCmd,
+    });
+
+    deploySteps.value = res.steps || [];
+    deployOutput.value = [res.stdout, res.stderr].filter(Boolean).join('\n--- STDERR ---\n');
+    deployHistory.value = appendDeployHistory({
+      hostId: params.hostId,
+      hostName: params.hostName,
+      localDir: params.localDir,
+      remoteDir: params.remoteDir,
+      success: res.success,
+      summary: res.message,
+      elapsedMs: res.elapsedMs,
+    });
+
+    if (res.success) {
+      emitPetTaskEvent({
+        type: 'complete',
+        taskId: deployTaskId,
+        title: `SSH 部署至 ${params.hostName}`,
+        detail: `耗时 ${res.elapsedMs}ms`,
+      });
+      ElMessage.success(`部署成功（${res.elapsedMs}ms）`);
+      return { success: true, message: `部署成功（${res.elapsedMs}ms）` };
+    } else {
+      emitPetTaskEvent({
+        type: 'error',
+        taskId: deployTaskId,
+        title: `SSH 部署至 ${params.hostName}`,
+        detail: res.message,
+      });
+      ElMessage.error(`部署失败：${res.message}`);
+      return { success: false, message: res.message };
+    }
+  } catch (err) {
+    deployOutput.value = String(err);
+    deployHistory.value = appendDeployHistory({
+      hostId: params.hostId,
+      hostName: params.hostName,
+      localDir: params.localDir,
+      remoteDir: params.remoteDir,
+      success: false,
+      summary: String(err),
+      elapsedMs: 0,
+    });
+    emitPetTaskEvent({
+      type: 'error',
+      taskId: deployTaskId,
+      title: `SSH 部署至 ${params.hostName}`,
+      detail: String(err).slice(0, 60),
+    });
+    ElMessage.error(`部署异常：${String(err)}`);
+    return { success: false, message: String(err) };
+  } finally {
+    deploying.value = false;
+  }
+}
+
 async function handleRunDeploy() {
   const host = selectedDeployHost.value;
   if (!host) {
@@ -817,23 +914,46 @@ async function handleRunDeploy() {
     return;
   }
 
-  deploying.value = true;
-  deployOutput.value = '';
-  deploySteps.value = [];
-  const deployTaskId = `ssh-deploy-${Date.now()}`;
-  emitPetTaskEvent({
-    type: 'start',
-    taskId: deployTaskId,
-    title: `SSH 部署至 ${host.name}`,
-    detail: deployRemoteDir.value.trim(),
-  });
   const excludes = deployExcludesText.value
     .split(/[,，\n]/)
     .map((s) => s.trim())
     .filter(Boolean);
 
-  try {
-    const res = await tauriApi.deployProjectViaSsh({
+  await executeSshDeploy({
+    hostId: host.id,
+    hostName: host.name,
+    host: host.host,
+    port: host.port,
+    username: host.username,
+    identityFile: host.identityFile || null,
+    localDir: deployLocalDir.value.trim(),
+    remoteDir: deployRemoteDir.value.trim(),
+    excludePatterns: excludes.length ? excludes : DEFAULT_DEPLOY_EXCLUDES,
+    postDeployCmd: deployPostCmd.value.trim() || null,
+  });
+}
+
+async function pushDeployToRemoteApproval() {
+  const host = selectedDeployHost.value;
+  if (!host) {
+    ElMessage.warning('请先选择目标 SSH 主机');
+    return;
+  }
+  if (!deployLocalDir.value.trim() || !deployRemoteDir.value.trim()) {
+    ElMessage.warning('请先填写本地项目目录与远程部署目录');
+    return;
+  }
+  const excludes = deployExcludesText.value
+    .split(/[,，\n]/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  createApprovalRequest({
+    title: `SSH 部署：${host.name}`,
+    summary: `${deployLocalDir.value.trim()} → ${host.username}@${host.host}:${deployRemoteDir.value.trim()}`,
+    actionType: 'ssh_deploy',
+    payload: {
+      hostId: host.id,
+      hostName: host.name,
       host: host.host,
       port: host.port,
       username: host.username,
@@ -842,59 +962,73 @@ async function handleRunDeploy() {
       remoteDir: deployRemoteDir.value.trim(),
       excludePatterns: excludes.length ? excludes : DEFAULT_DEPLOY_EXCLUDES,
       postDeployCmd: deployPostCmd.value.trim() || null,
+    },
+  });
+  try {
+    await tauriApi.syncWebKvSet({
+      [REMOTE_APPROVALS_STORAGE_KEY]: JSON.stringify(loadRemoteApprovals()),
     });
+  } catch {
+    // local queue already updated
+  }
+  window.dispatchEvent(new CustomEvent('devnote:approvals-updated'));
+  ElMessage.success('已推送 SSH 部署至跨端审批队列，可在手机/局域网页面远程批准');
+}
 
-    deploySteps.value = res.steps || [];
-    deployOutput.value = [res.stdout, res.stderr].filter(Boolean).join('\n--- STDERR ---\n');
-    deployHistory.value = appendDeployHistory({
-      hostId: host.id,
-      hostName: host.name,
-      localDir: deployLocalDir.value.trim(),
-      remoteDir: deployRemoteDir.value.trim(),
-      success: res.success,
-      summary: res.message,
-      elapsedMs: res.elapsedMs,
-    });
-
-    if (res.success) {
-      emitPetTaskEvent({
-        type: 'complete',
-        taskId: deployTaskId,
-        title: `SSH 部署至 ${host.name}`,
-        detail: `耗时 ${res.elapsedMs}ms`,
-      });
-      ElMessage.success(`部署成功（${res.elapsedMs}ms）`);
-    } else {
-      emitPetTaskEvent({
-        type: 'error',
-        taskId: deployTaskId,
-        title: `SSH 部署至 ${host.name}`,
-        detail: res.message,
-      });
-      ElMessage.error(`部署失败：${res.message}`);
+async function handleRemoteDeployApproval(e: Event) {
+  const custom = e as CustomEvent<{ id?: string; decision?: 'approved' | 'rejected'; item?: RemoteApprovalItem }>;
+  const item = custom.detail?.item;
+  const decision = custom.detail?.decision;
+  if (!item || item.actionType !== 'ssh_deploy' || item.executed) return;
+  if (decision === 'rejected') {
+    const next = markApprovalExecuted(item.id, '已远程拒绝 SSH 部署');
+    try {
+      await tauriApi.syncWebKvSet({ [REMOTE_APPROVALS_STORAGE_KEY]: JSON.stringify(next) });
+    } catch {
+      // ignore
     }
-  } catch (err) {
-    deployOutput.value = String(err);
-    deployHistory.value = appendDeployHistory({
-      hostId: host.id,
-      hostName: host.name,
-      localDir: deployLocalDir.value.trim(),
-      remoteDir: deployRemoteDir.value.trim(),
-      success: false,
-      summary: String(err),
-      elapsedMs: 0,
-    });
-    emitPetTaskEvent({
-      type: 'error',
-      taskId: deployTaskId,
-      title: `SSH 部署至 ${host.name}`,
-      detail: String(err).slice(0, 60),
-    });
-    ElMessage.error(`部署异常：${String(err)}`);
-  } finally {
-    deploying.value = false;
+    return;
+  }
+  const p = item.payload || {};
+  const host = typeof p.host === 'string' ? p.host : '';
+  const localDir = typeof p.localDir === 'string' ? p.localDir : '';
+  const remoteDir = typeof p.remoteDir === 'string' ? p.remoteDir : '';
+  if (!host || !localDir || !remoteDir) {
+    const next = markApprovalExecuted(item.id, '部署参数不完整，已跳过');
+    try {
+      await tauriApi.syncWebKvSet({ [REMOTE_APPROVALS_STORAGE_KEY]: JSON.stringify(next) });
+    } catch {
+      // ignore
+    }
+    return;
+  }
+  const result = await executeSshDeploy({
+    hostId: typeof p.hostId === 'string' ? p.hostId : 'remote',
+    hostName: typeof p.hostName === 'string' ? p.hostName : host,
+    host,
+    port: typeof p.port === 'number' ? p.port : 22,
+    username: typeof p.username === 'string' ? p.username : 'root',
+    identityFile: typeof p.identityFile === 'string' ? p.identityFile : null,
+    localDir,
+    remoteDir,
+    excludePatterns: Array.isArray(p.excludePatterns) ? (p.excludePatterns as string[]) : DEFAULT_DEPLOY_EXCLUDES,
+    postDeployCmd: typeof p.postDeployCmd === 'string' ? p.postDeployCmd : null,
+  });
+  const next = markApprovalExecuted(item.id, result.message);
+  try {
+    await tauriApi.syncWebKvSet({ [REMOTE_APPROVALS_STORAGE_KEY]: JSON.stringify(next) });
+  } catch {
+    // ignore
   }
 }
+
+onMounted(() => {
+  window.addEventListener('devnote:approval-resolved', handleRemoteDeployApproval);
+});
+
+onBeforeUnmount(() => {
+  window.removeEventListener('devnote:approval-resolved', handleRemoteDeployApproval);
+});
 </script>
 
 <template>
@@ -1262,11 +1396,16 @@ async function handleRunDeploy() {
         </div>
 
         <div class="rounded-xl bg-slate-900 text-slate-100 p-3 space-y-1.5">
-          <div class="text-[11px] text-slate-400 flex items-center justify-between">
+          <div class="text-[11px] text-slate-400 flex flex-wrap items-center justify-between gap-2">
             <span>执行命令预览（Unix 使用 rsync+ssh，Windows 自动切换 tar+ssh）</span>
-            <el-button size="small" type="primary" :loading="deploying" :icon="Upload" @click="handleRunDeploy">
-              {{ deploying ? '部署中…' : '立即执行部署' }}
-            </el-button>
+            <div class="flex items-center gap-1.5">
+              <el-button size="small" plain :disabled="deploying" @click="pushDeployToRemoteApproval">
+                推送跨端审批
+              </el-button>
+              <el-button size="small" type="primary" :loading="deploying" :icon="Upload" @click="handleRunDeploy">
+                {{ deploying ? '部署中…' : '立即执行部署' }}
+              </el-button>
+            </div>
           </div>
           <pre class="text-[11.5px] font-mono whitespace-pre-wrap break-all m-0 leading-relaxed text-slate-200">{{ deployCommandPreview }}</pre>
         </div>

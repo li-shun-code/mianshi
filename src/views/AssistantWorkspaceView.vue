@@ -7,12 +7,14 @@ import {
   CopyDocument,
   Delete,
   Document,
+  Download,
   Expand,
   FolderOpened,
   Grid,
   MagicStick,
   Notebook,
   Paperclip,
+  Picture,
   Plus,
   Position,
   RefreshRight,
@@ -29,6 +31,7 @@ import MemorySkillsModal from '../components/MemorySkillsModal.vue';
 import MultiEngineTeamModal from '../components/MultiEngineTeamModal.vue';
 import GitWorkspaceDrawer from '../components/GitWorkspaceDrawer.vue';
 import BuiltinBrowserDrawer from '../components/BuiltinBrowserDrawer.vue';
+import OfficeStudioModal from '../components/OfficeStudioModal.vue';
 import { useAiProviderStore } from '../utils/aiProviderStore';
 import {
   applyMemoryUpdates,
@@ -56,6 +59,13 @@ import {
   type MentionCandidate,
 } from '../utils/contextInspector';
 import { parseProjectSessionCommand } from '../utils/imBridgeStore';
+import {
+  REMOTE_APPROVALS_STORAGE_KEY,
+  createApprovalRequest,
+  loadRemoteApprovals,
+  markApprovalExecuted,
+  type RemoteApprovalItem,
+} from '../utils/remoteApprovalStore';
 import { buildMcpCatalogPrompt, loadMcpServers } from '../utils/mcpStore';
 import { buildSshCatalogPrompt, loadSshHosts } from '../utils/sshStore';
 import {
@@ -66,9 +76,25 @@ import {
 } from '../utils/multiEngineOrchestrator';
 import {
   isStreamCancelled,
+  isTauriRuntime,
   tauriApi,
   type ChatAttachmentInput,
+  type ChatImageInput,
 } from '../api/tauri';
+import {
+  THINKING_LEVEL_OPTIONS,
+  getEffectiveModelCapability,
+  type ThinkingLevel,
+} from '../utils/modelCapabilitiesStore';
+import {
+  buildDocxBuffer,
+  buildPptxBuffer,
+  buildXlsxBuffer,
+  downloadBinaryInBrowser,
+  extractOfficeBlueprintsFromMarkdown,
+  uint8ArrayToBase64,
+  type OfficeBlueprint,
+} from '../utils/officeSuiteEngine';
 import { emitPetTaskEvent } from '../utils/petStore';
 import {
   ASSISTANT_MODES,
@@ -149,6 +175,150 @@ const emit = defineEmits<{
 }>();
 
 const { activeProvider, switchProviderOrModel } = useAiProviderStore();
+
+// ---- 模型能力联动（上下文窗口上限、图片视觉上传、思考等级选择器） ----
+const modelCapTick = ref(0);
+function refreshModelCapTick() {
+  modelCapTick.value += 1;
+}
+const activeModelCapability = computed(() => {
+  void modelCapTick.value;
+  const p = activeProvider.value;
+  return getEffectiveModelCapability(p?.id ?? null, p?.modelName || p?.providerType || '');
+});
+const selectedThinkingLevel = ref<ThinkingLevel>('off');
+watch(
+  activeModelCapability,
+  (cap) => {
+    selectedThinkingLevel.value = cap.supportsThinking
+      ? (cap.thinkingLevel === 'off' ? 'medium' : cap.thinkingLevel)
+      : 'off';
+  },
+  { immediate: true },
+);
+const selectedThinkingLabel = computed(
+  () => THINKING_LEVEL_OPTIONS.find((o) => o.value === selectedThinkingLevel.value)?.label || '关闭',
+);
+const pendingImages = ref<Array<ChatImageInput & { previewUrl: string; sizeBytes: number }>>([]);
+const imageInputRef = ref<HTMLInputElement | null>(null);
+
+function triggerImagePicker() {
+  if (!activeModelCapability.value.supportsVision) {
+    ElMessage.warning('当前模型未开启图片视觉支持，可在右下角模型切换器中开启「视觉」或切换至视觉模型');
+    return;
+  }
+  imageInputRef.value?.click();
+}
+
+async function addImageFiles(fileList: FileList | File[]) {
+  const files = Array.from(fileList).filter((f) => f.type.startsWith('image/'));
+  if (!files.length) return;
+  if (!activeModelCapability.value.supportsVision) {
+    ElMessage.warning('当前模型未开启图片视觉支持，已拦截图片上传');
+    return;
+  }
+  const MAX_IMAGES = 4;
+  const MAX_BYTES = 10 * 1024 * 1024;
+  for (const file of files) {
+    if (pendingImages.value.length >= MAX_IMAGES) {
+      ElMessage.warning(`单次最多上传 ${MAX_IMAGES} 张图片`);
+      break;
+    }
+    if (file.size > MAX_BYTES) {
+      ElMessage.warning(`图片「${file.name}」超过 10MB 限制，已跳过`);
+      continue;
+    }
+    const dataUrl = await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result || ''));
+      reader.onerror = () => reject(new Error('读取图片失败'));
+      reader.readAsDataURL(file);
+    });
+    const commaIdx = dataUrl.indexOf(',');
+    const dataBase64 = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : dataUrl;
+    pendingImages.value.push({
+      name: file.name || `image-${Date.now()}.png`,
+      mimeType: file.type || 'image/png',
+      dataBase64,
+      previewUrl: dataUrl,
+      sizeBytes: file.size,
+    });
+  }
+}
+
+async function handleImageFileChange(e: Event) {
+  const input = e.target as HTMLInputElement | null;
+  if (input?.files?.length) {
+    await addImageFiles(input.files);
+    input.value = '';
+  }
+}
+
+async function handleComposerPaste(e: ClipboardEvent) {
+  const items = e.clipboardData?.items;
+  if (!items) return;
+  const imgFiles: File[] = [];
+  for (const item of Array.from(items)) {
+    if (item.type.startsWith('image/')) {
+      const f = item.getAsFile();
+      if (f) imgFiles.push(f);
+    }
+  }
+  if (imgFiles.length) {
+    e.preventDefault();
+    await addImageFiles(imgFiles);
+  }
+}
+
+async function handleComposerDrop(e: DragEvent) {
+  const files = e.dataTransfer?.files;
+  if (!files?.length) return;
+  const imgFiles = Array.from(files).filter((f) => f.type.startsWith('image/'));
+  if (imgFiles.length) {
+    await addImageFiles(imgFiles);
+  }
+}
+
+// ---- 办公文档工坊（纯本地 PPT / Word / Excel 生成与互转） ----
+const showOfficeStudio = ref(false);
+
+function getMessageOfficeBlueprints(content: string): OfficeBlueprint[] {
+  return extractOfficeBlueprintsFromMarkdown(content);
+}
+
+async function exportOfficeBlueprint(bp: OfficeBlueprint) {
+  try {
+    const bytes =
+      bp.kind === 'pptx'
+        ? buildPptxBuffer(bp.spec)
+        : bp.kind === 'docx'
+          ? buildDocxBuffer(bp.spec)
+          : buildXlsxBuffer(bp.spec);
+    const safeTitle = (bp.title || 'office-document').replace(/[\\/:*?"<>|]+/g, '_').trim() || 'office-document';
+    const fileName = `${safeTitle}.${bp.kind}`;
+    const mimeMap = {
+      pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+      docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    };
+    if (isTauriRuntime()) {
+      const savePath = await tauriApi.pickSavePath(fileName, bp.kind);
+      if (!savePath) return;
+      await tauriApi.saveBinaryFile(savePath, uint8ArrayToBase64(bytes));
+      ElMessage.success(`已导出真实办公文件：${savePath}`);
+    } else {
+      downloadBinaryInBrowser(fileName, bytes, mimeMap[bp.kind]);
+      ElMessage.success(`已触发下载：${fileName}`);
+    }
+  } catch (err) {
+    ElMessage.error(`导出办公文件失败：${String(err)}`);
+  }
+}
+
+function handleOfficeSendToChat(payload: { title: string; content: string }) {
+  attachments.value.push({ name: payload.title, content: payload.content });
+  ElMessage.success(`已将「${payload.title}」挂载到当前对话`);
+}
 
 // ---- M2/M3/M4: Hermes 记忆、技能/MCP、Git/Browser 抽屉、上下文透视与多引擎协同状态 ----
 const memoryHubVisible = ref(false);
@@ -444,6 +614,7 @@ const contextBreakdown = computed(() => {
     skillsText: `${skillText}\n${mcpText}`,
     mentionsText: mentionText,
     historyText,
+    budgetTokens: activeModelCapability.value.contextWindow,
   });
 });
 
@@ -940,17 +1111,36 @@ async function runProjectAnalysis() {
   }
 }
 
-// ---- 附件与目录挂载 ----
+// ---- 附件与目录挂载（含 PPT / Word / Excel / CSV / PDF 本地解析） ----
 async function attachLocalFile() {
   try {
-    const paths = await tauriApi.pickFiles(true, ['md', 'markdown', 'txt', 'pdf', 'docx', 'json', 'ts', 'java', 'rs', 'py']);
+    const paths = await tauriApi.pickFiles(true, [
+      'pptx',
+      'docx',
+      'xlsx',
+      'csv',
+      'pdf',
+      'md',
+      'markdown',
+      'txt',
+      'json',
+      'html',
+      'ts',
+      'java',
+      'rs',
+      'py',
+    ]);
+    const officeExts = new Set(['pptx', 'docx', 'xlsx', 'csv', 'pdf']);
     for (const p of paths) {
-      const content = await tauriApi.extractResumeAttachmentText(p);
       const name = p.split(/[\\/]/).pop() || p;
+      const ext = (name.split('.').pop() || '').toLowerCase();
+      const content = officeExts.has(ext)
+        ? await tauriApi.parseOfficeDocument(p)
+        : await tauriApi.extractResumeAttachmentText(p);
       attachments.value.push({ name, content });
     }
     if (paths.length) {
-      ElMessage.success(`已挂载 ${paths.length} 个参考文件`);
+      ElMessage.success(`已挂载并解析 ${paths.length} 个参考文件`);
     }
   } catch (err) {
     ElMessage.error(`读取附件失败：${String(err)}`);
@@ -1015,7 +1205,7 @@ async function scrollToBottom() {
 
 async function handleSend() {
   const raw = inputText.value.trim();
-  if (!raw || sending.value) return;
+  if ((!raw && pendingImages.value.length === 0) || sending.value) return;
 
   if (raw.startsWith('/')) {
     // 支持 /browser <url> 直接打开内置浏览器
@@ -1041,15 +1231,19 @@ async function handleSend() {
   }
 
   inputText.value = '';
-  await sendMessage(raw);
+  await sendMessage(raw || '请分析我上传的图片内容。');
 }
 
 async function sendMessage(text: string) {
-  if (!text.trim() || sending.value) return;
+  if ((!text.trim() && pendingImages.value.length === 0) || sending.value) return;
+  const attachedNames = [
+    ...attachments.value.map((a) => a.name),
+    ...pendingImages.value.map((img) => `[图片] ${img.name}`),
+  ];
   const userTurn: ChatMessageRecord = {
     role: 'user',
     content: text.trim(),
-    ...(attachments.value.length ? { attachments: attachments.value.map((a) => a.name) } : {}),
+    ...(attachedNames.length ? { attachments: attachedNames } : {}),
   };
   messages.value.push(userTurn);
   persistMessages();
@@ -1057,6 +1251,12 @@ async function sendMessage(text: string) {
 
   const payloadAttachments = [...attachments.value];
   attachments.value = [];
+  const payloadImages: ChatImageInput[] = pendingImages.value.map(({ name, mimeType, dataBase64 }) => ({
+    name,
+    mimeType,
+    dataBase64,
+  }));
+  pendingImages.value = [];
   const mentionPromptBlock = formatMentionAttachmentsPrompt(mentionAttachments.value);
   mentionAttachments.value = [];
 
@@ -1133,6 +1333,9 @@ async function sendMessage(text: string) {
       userMessage: [assembled.stablePrefix, assembled.dynamicTail].filter(Boolean).join('\n\n'),
       projectPaths: dirs.length ? dirs : null,
       attachments: payloadAttachments.length ? payloadAttachments : null,
+      thinkingLevel: activeModelCapability.value.supportsThinking ? selectedThinkingLevel.value : 'off',
+      maxOutputTokens: activeModelCapability.value.maxOutputTokens,
+      images: payloadImages.length ? payloadImages : null,
     });
 
     const memExtracted = extractMemoryUpdates(rawReply || streamingReply.value);
@@ -1284,6 +1487,106 @@ function dismissPendingActions(msgIdx: number) {
   persistMessages();
 }
 
+async function pushPendingActionsToRemoteApproval(msgIdx: number) {
+  const proj = activeProject.value;
+  const msg = messages.value[msgIdx];
+  if (!proj || !msg?.pendingActions?.length) return;
+  const summary = msg.pendingActions.map((a) => describeAction(a)).join('；').slice(0, 180);
+  createApprovalRequest({
+    title: `项目文档变更：${proj.name}（${msg.pendingActions.length} 项）`,
+    summary,
+    actionType: 'workspace_write',
+    payload: {
+      projectId: proj.id,
+      sessionId: currentSession.value?.id || props.sessionId,
+      msgIdx,
+      actions: msg.pendingActions,
+    },
+  });
+  try {
+    await tauriApi.syncWebKvSet({
+      [REMOTE_APPROVALS_STORAGE_KEY]: JSON.stringify(loadRemoteApprovals()),
+    });
+  } catch {
+    // local approval queue already updated
+  }
+  window.dispatchEvent(new CustomEvent('devnote:approvals-updated'));
+  ElMessage.success('已推送至跨端远程审批队列，可在手机/局域网页面远程批准执行');
+}
+
+async function handleRemoteApprovalResolved(e: Event) {
+  const custom = e as CustomEvent<{ id?: string; decision?: 'approved' | 'rejected'; item?: RemoteApprovalItem }>;
+  const item = custom.detail?.item;
+  const decision = custom.detail?.decision;
+  if (!item || item.actionType !== 'workspace_write' || item.executed) return;
+  const payload = item.payload || {};
+  const targetProjectId = typeof payload.projectId === 'string' ? payload.projectId : activeProject.value?.id;
+  const actions = Array.isArray(payload.actions) ? (payload.actions as ProjectWorkspaceAction[]) : [];
+  const msgIdx = typeof payload.msgIdx === 'number' ? payload.msgIdx : -1;
+
+  if (decision === 'rejected') {
+    if (msgIdx >= 0 && messages.value[msgIdx]?.pendingStatus === 'pending') {
+      dismissPendingActions(msgIdx);
+    }
+    const next = markApprovalExecuted(item.id, '已远程拒绝文档变更');
+    try {
+      await tauriApi.syncWebKvSet({ [REMOTE_APPROVALS_STORAGE_KEY]: JSON.stringify(next) });
+    } catch {
+      // ignore
+    }
+    return;
+  }
+
+  if (!targetProjectId || !actions.length) {
+    const next = markApprovalExecuted(item.id, '缺少有效的项目或变更载荷');
+    try {
+      await tauriApi.syncWebKvSet({ [REMOTE_APPROVALS_STORAGE_KEY]: JSON.stringify(next) });
+    } catch {
+      // ignore
+    }
+    return;
+  }
+
+  const applied = applyProjectAiActions(targetProjectId, actions);
+  if (applied) {
+    if (msgIdx >= 0 && messages.value[msgIdx]) {
+      messages.value[msgIdx] = {
+        ...messages.value[msgIdx],
+        pendingStatus: 'applied',
+        changeBatch: applied.batch,
+      };
+      persistMessages();
+    }
+    refreshProjectData();
+    emit('projects-updated');
+    for (const batchItem of applied.batch.items) {
+      if (
+        batchItem.docId &&
+        (batchItem.kind === 'create_doc' || batchItem.kind === 'update_doc' || batchItem.kind === 'append_doc')
+      ) {
+        const target = applied.project.docs.find((d) => d.id === batchItem.docId);
+        if (target) {
+          void syncDocToKnowledgeBase(applied.project.name, target.title, target.content, true);
+        }
+      }
+    }
+    const next = markApprovalExecuted(item.id, `已远程批准并应用 ${applied.batch.items.length} 项文档变更`);
+    try {
+      await tauriApi.syncWebKvSet({ [REMOTE_APPROVALS_STORAGE_KEY]: JSON.stringify(next) });
+    } catch {
+      // ignore
+    }
+    ElMessage.success(`远程审批通过：已应用 ${applied.batch.items.length} 项文档变更`);
+  } else {
+    const next = markApprovalExecuted(item.id, '无可应用的有效文档变更');
+    try {
+      await tauriApi.syncWebKvSet({ [REMOTE_APPROVALS_STORAGE_KEY]: JSON.stringify(next) });
+    } catch {
+      // ignore
+    }
+  }
+}
+
 function undoChangeBatch(msgIdx: number) {
   const proj = activeProject.value;
   const msg = messages.value[msgIdx];
@@ -1368,11 +1671,15 @@ onMounted(() => {
   void scrollToBottom();
   window.addEventListener('devnote:catalogs-updated', refreshM2RuntimeCatalogs);
   window.addEventListener('devnote:open-browser', handleOpenBrowserEvent);
+  window.addEventListener('devnote:model-capabilities-updated', refreshModelCapTick);
+  window.addEventListener('devnote:approval-resolved', handleRemoteApprovalResolved);
 });
 
 onBeforeUnmount(() => {
   window.removeEventListener('devnote:catalogs-updated', refreshM2RuntimeCatalogs);
   window.removeEventListener('devnote:open-browser', handleOpenBrowserEvent);
+  window.removeEventListener('devnote:model-capabilities-updated', refreshModelCapTick);
+  window.removeEventListener('devnote:approval-resolved', handleRemoteApprovalResolved);
 });
 </script>
 
@@ -1502,6 +1809,13 @@ onBeforeUnmount(() => {
                     @click="toolsPopoverVisible = false; runProjectAnalysis()"
                   >
                     {{ analyzingProject ? '源码分析中…' : '项目源码分析' }}
+                  </button>
+                  <button
+                    type="button"
+                    class="px-2.5 py-2 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 hover:border-slate-300 text-left text-xs text-slate-700 font-medium transition cursor-pointer"
+                    @click="toolsPopoverVisible = false; showOfficeStudio = true"
+                  >
+                    办公文档工坊
                   </button>
                   <button
                     type="button"
@@ -1651,6 +1965,33 @@ onBeforeUnmount(() => {
                   </CollapsibleAiMessage>
                 </div>
 
+                <!-- 内联 AI 办公文档蓝图一键导出卡片 -->
+                <div
+                  v-if="getMessageOfficeBlueprints(msg.content).length"
+                  class="space-y-2"
+                >
+                  <div
+                    v-for="(bp, bpIdx) in getMessageOfficeBlueprints(msg.content)"
+                    :key="bpIdx"
+                    class="rounded-xl border border-[#336699]/30 bg-white px-4 py-3 flex flex-wrap items-center justify-between gap-2.5"
+                  >
+                    <div class="min-w-0">
+                      <div class="flex items-center gap-2">
+                        <span class="px-1.5 py-0.5 rounded bg-[#336699]/10 text-[#336699] font-mono text-[11px] font-semibold uppercase">
+                          .{{ bp.kind }}
+                        </span>
+                        <span class="text-xs font-semibold text-slate-800 truncate">{{ bp.title }}</span>
+                      </div>
+                      <div class="text-[11px] text-slate-500 mt-0.5">
+                        纯本地生成标准 OOXML 文件（PowerPoint / Word / Excel / WPS 可直接编辑）
+                      </div>
+                    </div>
+                    <el-button size="small" type="primary" :icon="Download" @click="exportOfficeBlueprint(bp)">
+                      一键导出 .{{ bp.kind }}
+                    </el-button>
+                  </div>
+                </div>
+
                 <!-- DEC-005 待确认文档变更预览卡片 -->
                 <div
                   v-if="msg.pendingActions?.length && msg.pendingStatus === 'pending'"
@@ -1667,9 +2008,12 @@ onBeforeUnmount(() => {
                       {{ describeAction(act) }}
                     </li>
                   </ul>
-                  <div class="flex items-center gap-2 pt-1">
+                  <div class="flex flex-wrap items-center gap-2 pt-1">
                     <el-button size="small" type="primary" :icon="Check" @click="confirmPendingActions(idx)">
                       确认应用
+                    </el-button>
+                    <el-button size="small" plain @click="pushPendingActionsToRemoteApproval(idx)">
+                      推送至跨端审批
                     </el-button>
                     <el-button size="small" plain :icon="Close" @click="dismissPendingActions(idx)">
                       忽略
@@ -1886,8 +2230,41 @@ onBeforeUnmount(() => {
             </span>
           </div>
 
+          <!-- 待发送图片缩略图预览条 -->
+          <div v-if="pendingImages.length" class="flex flex-wrap gap-2 mb-2">
+            <div
+              v-for="(img, idx) in pendingImages"
+              :key="`img-${idx}`"
+              class="relative group rounded-xl border border-slate-200 bg-white p-1 flex items-center gap-2 pr-6"
+            >
+              <img :src="img.previewUrl" :alt="img.name" class="w-10 h-10 rounded-lg object-cover border border-slate-100" />
+              <div class="text-[11px] text-slate-600 max-w-[120px] truncate">{{ img.name }}</div>
+              <button
+                type="button"
+                class="absolute top-1 right-1 w-4 h-4 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-500 hover:text-slate-800 text-[11px] flex items-center justify-center cursor-pointer"
+                @click="pendingImages.splice(idx, 1)"
+              >
+                ×
+              </button>
+            </div>
+          </div>
+
+          <!-- 隐藏图片文件选择器 -->
+          <input
+            ref="imageInputRef"
+            type="file"
+            accept="image/png,image/jpeg,image/webp,image/gif"
+            multiple
+            class="hidden"
+            @change="handleImageFileChange"
+          />
+
           <!-- 超级输入框卡片 -->
-          <div class="rounded-2xl border border-slate-200/95 bg-white shadow-xs focus-within:border-[#336699]/50 transition">
+          <div
+            class="rounded-2xl border border-slate-200/95 bg-white shadow-xs focus-within:border-[#336699]/50 transition"
+            @dragover.prevent
+            @drop.prevent="handleComposerDrop"
+          >
             <textarea
               ref="textareaRef"
               v-model="inputText"
@@ -1896,10 +2273,11 @@ onBeforeUnmount(() => {
               class="w-full resize-none border-0 bg-transparent px-4 pt-3.5 pb-2 text-sm text-slate-800 placeholder:text-slate-400 focus:outline-none max-h-44"
               @input="autoResizeTextarea"
               @keydown="handleComposerKeydown"
+              @paste="handleComposerPaste"
             />
 
             <div class="px-3 pb-2.5 pt-1 flex flex-wrap items-center justify-between gap-2 border-t border-slate-100/80">
-              <!-- 左下角：三模式药丸 + 四档权限选择器 + 挂载按钮 -->
+              <!-- 左下角：三模式药丸 + 四档权限选择器 + 挂载/图片/思考按钮 -->
               <div class="flex flex-wrap items-center gap-1.5">
                 <div class="inline-flex items-center bg-slate-100/90 p-0.5 rounded-lg">
                   <button
@@ -1948,13 +2326,80 @@ onBeforeUnmount(() => {
                   </template>
                 </el-dropdown>
 
-                <el-tooltip content="挂载本地文件（MD/TXT/PDF/DOCX/代码）" placement="top">
+                <!-- 思考等级选择器（仅当前模型支持思考时展示） -->
+                <el-dropdown
+                  v-if="activeModelCapability.supportsThinking"
+                  trigger="click"
+                  @command="(lvl: ThinkingLevel) => { selectedThinkingLevel = lvl; }"
+                >
+                  <button
+                    type="button"
+                    class="inline-flex items-center gap-1 px-2 py-1 rounded-lg border text-xs transition cursor-pointer"
+                    :class="
+                      selectedThinkingLevel !== 'off'
+                        ? 'border-[#336699]/40 bg-[#336699]/8 text-[#336699] font-medium'
+                        : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
+                    "
+                    title="选择当前回复的深度思考等级（reasoning_effort）"
+                  >
+                    <span>思考·{{ selectedThinkingLabel }}</span>
+                  </button>
+                  <template #dropdown>
+                    <el-dropdown-menu>
+                      <el-dropdown-item
+                        v-for="opt in THINKING_LEVEL_OPTIONS"
+                        :key="opt.value"
+                        :command="opt.value"
+                      >
+                        <div class="py-0.5 max-w-[220px]">
+                          <div class="flex items-center justify-between gap-2">
+                            <span class="text-xs font-semibold text-slate-800">{{ opt.label }}</span>
+                            <el-icon v-if="selectedThinkingLevel === opt.value" class="text-[#336699]" :size="12"><Check /></el-icon>
+                          </div>
+                          <div class="text-[11px] text-slate-500 mt-0.5">{{ opt.hint }}</div>
+                        </div>
+                      </el-dropdown-item>
+                    </el-dropdown-menu>
+                  </template>
+                </el-dropdown>
+
+                <!-- 图片上传按钮（受当前模型 supportsVision 联动控制） -->
+                <el-tooltip
+                  :content="activeModelCapability.supportsVision ? '上传/粘贴/拖拽图片（最多 4 张，单张 ≤ 10MB）' : '当前模型未开启图片视觉支持（点击模型切换器可配置）'"
+                  placement="top"
+                >
+                  <button
+                    type="button"
+                    class="w-7 h-7 rounded-lg flex items-center justify-center transition cursor-pointer"
+                    :class="
+                      activeModelCapability.supportsVision
+                        ? 'text-slate-600 hover:text-[#336699] hover:bg-slate-100'
+                        : 'text-slate-300 hover:bg-slate-50'
+                    "
+                    @click="triggerImagePicker"
+                  >
+                    <el-icon :size="15"><Picture /></el-icon>
+                  </button>
+                </el-tooltip>
+
+                <el-tooltip content="挂载本地文件（PPTX/DOCX/XLSX/CSV/PDF/MD/代码）" placement="top">
                   <button
                     type="button"
                     class="w-7 h-7 rounded-lg flex items-center justify-center text-slate-500 hover:text-slate-800 hover:bg-slate-100 transition cursor-pointer"
                     @click="attachLocalFile"
                   >
                     <el-icon :size="15"><Paperclip /></el-icon>
+                  </button>
+                </el-tooltip>
+
+                <el-tooltip content="打开纯本地办公文档工坊（生成/处理/互转 PPT·Word·Excel）" placement="top">
+                  <button
+                    type="button"
+                    class="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 hover:border-[#336699]/40 text-xs text-slate-600 hover:text-[#336699] transition cursor-pointer"
+                    @click="showOfficeStudio = true"
+                  >
+                    <el-icon :size="13"><Document /></el-icon>
+                    <span>办公工坊</span>
                   </button>
                 </el-tooltip>
 
@@ -1983,7 +2428,7 @@ onBeforeUnmount(() => {
                 <button
                   v-else
                   type="button"
-                  :disabled="!inputText.trim()"
+                  :disabled="!inputText.trim() && pendingImages.length === 0"
                   class="inline-flex items-center gap-1 px-3.5 py-1.5 rounded-xl bg-[#336699] text-white text-xs font-medium hover:bg-[#2a547d] disabled:opacity-40 disabled:cursor-not-allowed transition cursor-pointer"
                   @click="handleSend"
                 >
@@ -2208,6 +2653,16 @@ onBeforeUnmount(() => {
       v-model="browserDrawerVisible"
       :initial-url="browserInitialUrl"
       @send-to-chat="(md) => sendMessage(md)"
+    />
+
+    <!-- 纯本地办公文档工坊（PPT / Word / Excel 生成与互转） -->
+    <OfficeStudioModal
+      v-model="showOfficeStudio"
+      :project-id="activeProject?.id"
+      :project-name="activeProject?.name"
+      :thinking-level="activeModelCapability.supportsThinking ? selectedThinkingLevel : 'off'"
+      :max-output-tokens="activeModelCapability.maxOutputTokens"
+      @send-to-chat="handleOfficeSendToChat"
     />
 
     <!-- 一键沉淀为可复用 Skill 弹窗 -->

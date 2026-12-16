@@ -121,6 +121,7 @@
                     v-model="step.action"
                     class="rounded border border-slate-200 bg-slate-50 px-2 py-1 text-xs text-slate-700 focus:border-[#336699] focus:outline-none"
                   >
+                    <option value="http_request">自定义 HTTP 请求</option>
                     <option value="assert_status">断言 HTTP 状态码</option>
                     <option value="assert_text">断言页面包含文本</option>
                     <option value="assert_selector">断言 DOM 选择器存在</option>
@@ -128,8 +129,31 @@
                     <option value="wait">等待 (ms)</option>
                     <option value="screenshot">Headless 截图</option>
                   </select>
+                  <template v-if="step.action === 'http_request'">
+                    <select
+                      v-model="step.method"
+                      class="rounded border border-slate-200 bg-slate-50 px-2 py-1 font-mono text-xs text-slate-700 focus:border-[#336699] focus:outline-none"
+                    >
+                      <option value="GET">GET</option>
+                      <option value="POST">POST</option>
+                      <option value="PUT">PUT</option>
+                      <option value="DELETE">DELETE</option>
+                    </select>
+                    <input
+                      v-model="step.value"
+                      type="text"
+                      placeholder="请求 URL（留空默认复用地址栏）"
+                      class="min-w-[140px] flex-1 rounded border border-slate-200 px-2 py-1 font-mono text-xs"
+                    />
+                    <input
+                      v-model="step.body"
+                      type="text"
+                      placeholder="可选 JSON Body，如 {&quot;key&quot;:&quot;val&quot;}"
+                      class="min-w-[150px] flex-1 rounded border border-slate-200 px-2 py-1 font-mono text-xs"
+                    />
+                  </template>
                   <input
-                    v-if="step.action === 'assert_selector'"
+                    v-else-if="step.action === 'assert_selector'"
                     v-model="step.selector"
                     type="text"
                     placeholder="CSS 选择器，如 #app / .btn"
@@ -359,6 +383,9 @@ async function handleRunAutomation() {
         action: s.action,
         selector: s.selector,
         value: s.value,
+        method: s.action === 'http_request' ? s.method || 'GET' : undefined,
+        headers: s.headers,
+        body: s.action === 'http_request' ? s.body : undefined,
       })),
       headless: true,
     });

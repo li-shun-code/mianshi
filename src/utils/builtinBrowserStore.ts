@@ -5,9 +5,19 @@ export interface StorageLike {
 
 export interface BrowserTestStep {
   id: string;
-  action: 'assert_status' | 'assert_text' | 'assert_selector' | 'extract_text' | 'wait' | 'screenshot';
+  action:
+    | 'http_request'
+    | 'assert_status'
+    | 'assert_text'
+    | 'assert_selector'
+    | 'extract_text'
+    | 'wait'
+    | 'screenshot';
   selector?: string;
   value?: string;
+  method?: 'GET' | 'POST' | 'PUT' | 'DELETE';
+  headers?: Record<string, string>;
+  body?: string;
 }
 
 export interface BrowserTestRecipe {

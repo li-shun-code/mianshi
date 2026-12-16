@@ -50,6 +50,7 @@ import { onBeforeUnmount, onMounted, ref } from 'vue';
 import { ElMessage } from 'element-plus';
 import { tauriApi } from '../api/tauri';
 import {
+  listApprovedUnexecutedApprovals,
   listPendingApprovals,
   REMOTE_APPROVALS_STORAGE_KEY,
   resolveApprovalRequest,
@@ -57,10 +58,25 @@ import {
 } from '../utils/remoteApprovalStore';
 
 const pendingItems = ref<RemoteApprovalItem[]>([]);
+const dispatchedIds = new Set<string>();
 let timer: ReturnType<typeof setInterval> | null = null;
+
+function dispatchResolvedEvent(item: RemoteApprovalItem, decision: 'approved' | 'rejected') {
+  if (dispatchedIds.has(item.id)) return;
+  dispatchedIds.add(item.id);
+  window.dispatchEvent(
+    new CustomEvent('devnote:approval-resolved', {
+      detail: { id: item.id, decision, item },
+    }),
+  );
+}
 
 function reloadLocal() {
   pendingItems.value = listPendingApprovals();
+  const ready = listApprovedUnexecutedApprovals();
+  for (const item of ready) {
+    dispatchResolvedEvent(item, 'approved');
+  }
 }
 
 async function refreshFromKv() {
@@ -85,16 +101,22 @@ async function decide(id: string, decision: 'approved' | 'rejected') {
   } catch {
     // local state already updated
   }
+  const resolvedItem = next.find((x) => x.id === id);
+  if (resolvedItem) {
+    dispatchResolvedEvent(resolvedItem, decision);
+  }
   ElMessage.success(decision === 'approved' ? '已批准该远程操作' : '已拒绝该远程操作');
 }
 
 onMounted(() => {
   reloadLocal();
   refreshFromKv();
+  window.addEventListener('devnote:approvals-updated', reloadLocal);
   timer = setInterval(refreshFromKv, 6000);
 });
 
 onBeforeUnmount(() => {
+  window.removeEventListener('devnote:approvals-updated', reloadLocal);
   if (timer) clearInterval(timer);
 });
 </script>

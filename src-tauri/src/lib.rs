@@ -104,6 +104,8 @@ pub fn run() {
             commands::ai_optimize_resume,
             commands::read_local_text_file,
             commands::save_text_file,
+            commands::save_binary_file,
+            commands::parse_office_document,
             commands::get_app_version,
             commands::check_github_update,
             commands::download_and_install_update,

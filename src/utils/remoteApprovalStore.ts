@@ -14,6 +14,10 @@ export interface RemoteApprovalItem {
   createdAt: string;
   resolvedAt?: string;
   resolvedBy?: string;
+  payload?: Record<string, unknown>;
+  executed?: boolean;
+  executedAt?: string;
+  executionResult?: string;
 }
 
 export const REMOTE_APPROVALS_STORAGE_KEY = 'mianshi.remote.approvals.v1';
@@ -64,6 +68,7 @@ export function createApprovalRequest(
     title: string;
     summary: string;
     actionType?: RemoteApprovalItem['actionType'];
+    payload?: Record<string, unknown>;
   },
   storage?: StorageLike,
 ): RemoteApprovalItem {
@@ -74,6 +79,7 @@ export function createApprovalRequest(
     actionType: input.actionType || 'other',
     status: 'pending',
     createdAt: new Date().toISOString(),
+    ...(input.payload ? { payload: input.payload } : {}),
   };
   const current = loadRemoteApprovals(storage);
   saveRemoteApprovals([item, ...current], storage);
@@ -100,6 +106,31 @@ export function resolveApprovalRequest(
   return saveRemoteApprovals(next, storage);
 }
 
+export function markApprovalExecuted(
+  id: string,
+  executionResult?: string,
+  storage?: StorageLike,
+): RemoteApprovalItem[] {
+  const current = loadRemoteApprovals(storage);
+  const next = current.map((item) =>
+    item.id === id
+      ? {
+          ...item,
+          executed: true,
+          executedAt: new Date().toISOString(),
+          ...(executionResult !== undefined ? { executionResult } : {}),
+        }
+      : item,
+  );
+  return saveRemoteApprovals(next, storage);
+}
+
 export function listPendingApprovals(storage?: StorageLike): RemoteApprovalItem[] {
   return loadRemoteApprovals(storage).filter((item) => item.status === 'pending');
+}
+
+export function listApprovedUnexecutedApprovals(storage?: StorageLike): RemoteApprovalItem[] {
+  return loadRemoteApprovals(storage).filter(
+    (item) => item.status === 'approved' && !item.executed,
+  );
 }
