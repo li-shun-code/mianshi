@@ -727,7 +727,7 @@ export function buildPptxBuffer(spec: PptxDeckSpec): Uint8Array {
       content: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:dcterms="http://purl.org/dc/terms/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
   <dc:title>${escapeXml(spec.title || '演示文稿')}</dc:title>
-  <dc:creator>${escapeXml(spec.author || 'DevNote Studio')}</dc:creator>
+  <dc:creator>${escapeXml(spec.author || 'ls-agent')}</dc:creator>
   <dcterms:created xsi:type="dcterms:W3CDTF">${nowIso}</dcterms:created>
 </cp:coreProperties>`,
     },
@@ -735,7 +735,7 @@ export function buildPptxBuffer(spec: PptxDeckSpec): Uint8Array {
       name: 'docProps/app.xml',
       content: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties">
-  <Application>DevNote Studio Office Engine</Application>
+  <Application>ls-agent Office Engine</Application>
   <Slides>${slides.length}</Slides>
 </Properties>`,
     },
@@ -801,7 +801,7 @@ export function buildPptxBuffer(spec: PptxDeckSpec): Uint8Array {
     {
       name: 'ppt/theme/theme1.xml',
       content: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="DevNote Steel">
+<a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" name="ls-agent Steel">
   <a:themeElements>
     <a:clrScheme name="Steel">
       <a:dk1><a:srgbClr val="0F172A"/></a:dk1><a:lt1><a:srgbClr val="FFFFFF"/></a:lt1>
@@ -943,7 +943,7 @@ export function buildDocxBuffer(spec: DocxDocumentSpec): Uint8Array {
       content: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:dcterms="http://purl.org/dc/terms/" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
   <dc:title>${escapeXml(spec.title || 'Word 文档')}</dc:title>
-  <dc:creator>${escapeXml(spec.author || 'DevNote Studio')}</dc:creator>
+  <dc:creator>${escapeXml(spec.author || 'ls-agent')}</dc:creator>
   <dcterms:created xsi:type="dcterms:W3CDTF">${nowIso}</dcterms:created>
 </cp:coreProperties>`,
     },
@@ -1301,7 +1301,7 @@ export async function parseOfficeBuffer(fileName: string, bytes: Uint8Array): Pr
     }
     const fallbackText =
       `未能从《${fileName}》直接提取明文文本（可能是扫描件、加密或压缩字体流 PDF）。` +
-      '建议在 DevNote Studio 桌面端（Tauri 本地 PDF 解析引擎）中打开此文件，或先导出为纯文本/Markdown 后再导入。';
+      '建议在 ls-agent 桌面端（Tauri 本地 PDF 解析引擎）中打开此文件，或先导出为纯文本/Markdown 后再导入。';
     return {
       fileName,
       kind: 'pdf',

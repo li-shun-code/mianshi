@@ -654,7 +654,7 @@ pub async fn im_test_connection(
         channel,
         webhook_url,
         target_id,
-        "DevNote Studio 连通性测试：已成功接入，可发送 /projects 查看项目、/project <序号> 切换项目、/sessions 查看会话。".to_string(),
+        "ls-agent 连通性测试：已成功接入，可发送 /projects 查看项目、/project <序号> 切换项目、/sessions 查看会话。".to_string(),
         access_token,
     )
     .await

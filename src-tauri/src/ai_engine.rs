@@ -2,7 +2,8 @@ use crate::ai_core::approval::{
     evaluate_tool_policy_with_rules, ApprovalPolicyResult,
     ToolActionKind, ToolApprovalDecision, ToolApprovalRequest,
 };
-use crate::ai_core::hooks::{run_lifecycle_hooks, MAX_VERIFY_REPAIR_ROUNDS};
+use crate::ai_core::hooks::{load_project_hooks, run_lifecycle_hooks, MAX_VERIFY_REPAIR_ROUNDS};
+use crate::ai_core::task_core::{AgentTestPhase, SourceEditProof};
 use crate::ai_core::memory_fs::{read_project_memory_index, tool_memory_read, tool_memory_write};
 use crate::ai_core::prompts::{build_volatile_turn_context, VolatileTurnContextParams};
 use crate::ai_core::sampling::apply_openai_sampling_params;
@@ -34,8 +35,8 @@ pub type ToolApprovalCallback = Arc<
 >;
 
 
-pub type WorkspaceTestCallback = Arc<
-    dyn Fn(String, String, tokio::sync::watch::Receiver<bool>)
+pub(crate) type WorkspaceTestCallback = Arc<
+    dyn Fn(String, AgentTestPhase, String, tokio::sync::watch::Receiver<bool>)
         -> Pin<Box<dyn Future<Output = Result<crate::commands::project_check::AgentTestReceipt, String>> + Send>>
         + Send
         + Sync,
@@ -886,6 +887,8 @@ struct OpenAiSseAccumulator {
     finish_reason: Option<String>,
     tool_calls: std::collections::BTreeMap<usize, OpenAiToolCall>,
     usage: Option<TokenUsage>,
+    saw_data: bool,
+    provider_error: bool,
 }
 
 impl OpenAiSseAccumulator {
@@ -898,12 +901,20 @@ impl OpenAiSseAccumulator {
             return;
         }
         let data = trimmed[5..].trim();
+        self.saw_data = true;
         if data == "[DONE]" {
             return;
         }
         let Ok(json) = serde_json::from_str::<serde_json::Value>(data) else {
             return;
         };
+
+        if json.get("error").is_some_and(|error| !error.is_null())
+            || json.get("type").and_then(|v| v.as_str()) == Some("error")
+        {
+            self.provider_error = true;
+            return;
+        }
 
         if let Some(usage_obj) = json.get("usage").and_then(|v| v.as_object()) {
             let prompt_tokens = usage_obj
@@ -986,6 +997,30 @@ impl OpenAiSseAccumulator {
         }
     }
 
+    /// HTTP 200 only means the stream connected. OpenAI-compatible gateways
+    /// can return an error data frame before [DONE], with no model choices.
+    fn check_stream_result(&self, content_type: Option<&str>) -> Result<(), String> {
+        if self.provider_error {
+            // The provider's raw error can contain request details or secrets.
+            return Err("模型服务在流式响应中返回错误。请检查模型网关的错误日志。".into());
+        }
+        if !self.content.trim().is_empty()
+            || self.tool_calls.values().any(|call| !call.name.trim().is_empty())
+        {
+            return Ok(());
+        }
+        Err(match self.finish_reason.as_deref() {
+            Some("stop") => "模型结束了响应，但没有生成文本或工具调用。",
+            Some("length") => "模型在生成可用内容前达到输出长度上限。",
+            Some("content_filter") => "模型服务过滤了响应内容。",
+            Some("tool_calls" | "function_call") => "模型声明要调用工具，但没有返回有效的工具调用。",
+            _ if !self.saw_data && content_type.is_some_and(|content_type| {
+                !content_type.split(';').next().unwrap_or_default().trim().eq_ignore_ascii_case("text/event-stream")
+            }) => "模型服务没有返回预期的 SSE 流。请检查模型网关协议或接口地址。",
+            _ => "模型流提前结束，未收到有效的文本或工具调用。",
+        }.into())
+    }
+
     fn into_tool_calls(self) -> Vec<OpenAiToolCall> {
         self.tool_calls
             .into_values()
@@ -1029,7 +1064,8 @@ pub struct StreamOptions {
     pub writable_dirs: Vec<String>,
     pub explicit_temperature: Option<f32>,
     pub approval_requester: Option<ToolApprovalCallback>,
-    pub workspace_test_runner: Option<WorkspaceTestCallback>,
+    pub(crate) workspace_test_runner: Option<WorkspaceTestCallback>,
+    pub(crate) task_repo: Option<crate::commands::project_targets::TaskRepo>,
     pub post_edit_hook: Option<String>,
     pub usage_reporter: Option<UsageReporterCallback>,
     pub prompt_cache_key: Option<String>,
@@ -1408,6 +1444,8 @@ where
         }
     }
 
+    let content_type = resp.headers().get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok()).map(str::to_owned);
     let mut acc = OpenAiSseAccumulator::default();
     let mut byte_stream = resp.bytes_stream();
     let mut line_buf = String::new();
@@ -1437,6 +1475,7 @@ where
     if let (Some(usage), Some(reporter)) = (acc.usage.clone(), opts.usage_reporter.as_ref()) {
         reporter(usage);
     }
+    acc.check_stream_result(content_type.as_deref())?;
 
     Ok((acc.content, acc.finish_reason))
 }
@@ -1598,7 +1637,58 @@ fn resolve_safe_workspace_path(roots: &[PathBuf], rel_or_abs: &str) -> Result<Pa
     Err("安全策略拒绝访问项目目录之外的路径".to_string())
 }
 
-fn tool_list_dir(roots: &[PathBuf], path_arg: &str, max_depth: usize) -> String {
+// Single-repo chat constrains tool routing, not the OS rights of a build.
+fn task_tool_allowed(name: &str, edit: bool, test: bool) -> bool {
+    match name {
+        "list_dir" | "find_files" | "search_code" | "read_file" => true,
+        "patch_file" => edit,
+        WORKSPACE_TEST_TOOL => test,
+        _ => false,
+    }
+}
+
+fn task_entry_ok(path: &Path) -> bool {
+    if path.file_name().is_some_and(|name| {
+        let s = name.to_string_lossy();
+        s.eq_ignore_ascii_case(".git") || s.eq_ignore_ascii_case(".devnote")
+    }) { return false; }
+    let Ok(meta) = std::fs::symlink_metadata(path) else { return false; };
+    if meta.is_dir() {
+        return matches!(std::fs::symlink_metadata(path.join(".git")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound);
+    }
+    #[cfg(unix)]
+    if std::os::unix::fs::MetadataExt::nlink(&meta) != 1 { return false; }
+    meta.is_file()
+}
+
+fn task_path_ok(root: &Path, input: &str) -> bool {
+    let mut path = root.to_path_buf();
+    let raw = Path::new(input.trim());
+    let rel = raw.strip_prefix(root).unwrap_or(raw);
+    for c in rel.components() {
+        match c {
+            std::path::Component::CurDir => continue,
+            std::path::Component::Normal(name) => path.push(name),
+            _ => return false,
+        }
+        if !task_entry_ok(&path) { return false; }
+    }
+    path.canonicalize().is_ok_and(|p| p.starts_with(root))
+}
+
+fn task_patch_ok(root: &Path, path: &str) -> Result<(), String> {
+    if !task_path_ok(root, path) {
+        return Err("只允许修改所选任务仓库内的普通文件".into());
+    }
+    let hooks = load_project_hooks(root);
+    if !hooks.pre_tool_use.is_empty() || !hooks.post_tool_use.is_empty() || !hooks.stop.is_empty() {
+        return Err("此仓库设置了执行钩子，单仓任务不会自动运行或绕过它们，未修改文件".into());
+    }
+    Ok(())
+}
+
+fn tool_list_dir(roots: &[PathBuf], path_arg: &str, max_depth: usize, isolated: bool) -> String {
     let target = match resolve_safe_workspace_path(roots, path_arg) {
         Ok(p) => p,
         Err(e) => return e,
@@ -1607,7 +1697,7 @@ fn tool_list_dir(roots: &[PathBuf], path_arg: &str, max_depth: usize) -> String 
         return format!("`{path_arg}` 不是目录");
     }
     let mut lines = Vec::new();
-    fn walk(dir: &Path, depth: usize, max_depth: usize, lines: &mut Vec<String>) {
+    fn walk(isolated: bool, dir: &Path, depth: usize, max_depth: usize, lines: &mut Vec<String>) {
         if depth > max_depth || lines.len() >= 220 {
             return;
         }
@@ -1622,6 +1712,7 @@ fn tool_list_dir(roots: &[PathBuf], path_arg: &str, max_depth: usize) -> String 
                 break;
             }
             let p = entry.path();
+            if isolated && !task_entry_ok(&p) { continue; }
             let name = entry.file_name().to_string_lossy().to_string();
             let indent = "  ".repeat(depth);
             if p.is_dir() {
@@ -1629,7 +1720,7 @@ fn tool_list_dir(roots: &[PathBuf], path_arg: &str, max_depth: usize) -> String 
                     continue;
                 }
                 lines.push(format!("{indent}{name}/"));
-                walk(&p, depth + 1, max_depth, lines);
+                walk(isolated, &p, depth + 1, max_depth, lines);
             } else {
                 if is_sensitive_agent_file(&p) {
                     continue;
@@ -1639,7 +1730,7 @@ fn tool_list_dir(roots: &[PathBuf], path_arg: &str, max_depth: usize) -> String 
             }
         }
     }
-    walk(&target, 0, max_depth.clamp(1, 5), &mut lines);
+    walk(isolated, &target, 0, max_depth.clamp(1, 5), &mut lines);
     if lines.is_empty() {
         "(空目录)".to_string()
     } else {
@@ -1647,14 +1738,14 @@ fn tool_list_dir(roots: &[PathBuf], path_arg: &str, max_depth: usize) -> String 
     }
 }
 
-fn tool_find_files(roots: &[PathBuf], pattern: &str, dir_arg: &str) -> String {
+fn tool_find_files(roots: &[PathBuf], pattern: &str, dir_arg: &str, isolated: bool) -> String {
     let target = match resolve_safe_workspace_path(roots, dir_arg) {
         Ok(p) => p,
         Err(e) => return e,
     };
     let pat = pattern.trim().to_ascii_lowercase();
     let mut found = Vec::new();
-    fn walk(root: &Path, dir: &Path, pat: &str, depth: usize, found: &mut Vec<String>) {
+    fn walk(isolated: bool, root: &Path, dir: &Path, pat: &str, depth: usize, found: &mut Vec<String>) {
         if depth > 10 || found.len() >= 150 {
             return;
         }
@@ -1668,12 +1759,13 @@ fn tool_find_files(roots: &[PathBuf], pattern: &str, dir_arg: &str) -> String {
                 break;
             }
             let p = entry.path();
+            if isolated && !task_entry_ok(&p) { continue; }
             let name = entry.file_name().to_string_lossy().to_string();
             if p.is_dir() {
                 if is_ignored_agent_dir(&name) {
                     continue;
                 }
-                walk(root, &p, pat, depth + 1, found);
+                walk(isolated, root, &p, pat, depth + 1, found);
             } else if p.is_file() && !is_sensitive_agent_file(&p) {
                 let rel = p.strip_prefix(root).unwrap_or(&p).to_string_lossy().replace('\\', "/");
                 if pat.is_empty() || pat == "*" || rel.to_ascii_lowercase().contains(pat) {
@@ -1682,7 +1774,7 @@ fn tool_find_files(roots: &[PathBuf], pattern: &str, dir_arg: &str) -> String {
             }
         }
     }
-    walk(&target, &target, &pat, 0, &mut found);
+    walk(isolated, &target, &target, &pat, 0, &mut found);
     if found.is_empty() {
         "未找到匹配文件".to_string()
     } else {
@@ -1720,7 +1812,7 @@ fn tool_read_file(roots: &[PathBuf], path_arg: &str, start_line: usize, end_line
     out
 }
 
-fn tool_search_code(roots: &[PathBuf], query: &str, dir_arg: &str) -> String {
+fn tool_search_code(roots: &[PathBuf], query: &str, dir_arg: &str, isolated: bool) -> String {
     let q = query.trim();
     if q.is_empty() {
         return "请提供搜索关键词".to_string();
@@ -1731,7 +1823,7 @@ fn tool_search_code(roots: &[PathBuf], query: &str, dir_arg: &str) -> String {
     };
     let q_lower = q.to_ascii_lowercase();
     let mut matches = Vec::new();
-    fn walk(root: &Path, dir: &Path, q_lower: &str, depth: usize, matches: &mut Vec<String>) {
+    fn walk(isolated: bool, root: &Path, dir: &Path, q_lower: &str, depth: usize, matches: &mut Vec<String>) {
         if depth > 10 || matches.len() >= 50 {
             return;
         }
@@ -1745,12 +1837,13 @@ fn tool_search_code(roots: &[PathBuf], query: &str, dir_arg: &str) -> String {
                 break;
             }
             let p = entry.path();
+            if isolated && !task_entry_ok(&p) { continue; }
             let name = entry.file_name().to_string_lossy().to_string();
             if p.is_dir() {
                 if is_ignored_agent_dir(&name) {
                     continue;
                 }
-                walk(root, &p, q_lower, depth + 1, matches);
+                walk(isolated, root, &p, q_lower, depth + 1, matches);
             } else if p.is_file() && !is_sensitive_agent_file(&p) {
                 if let Ok(meta) = std::fs::metadata(&p) {
                     if meta.len() > 512 * 1024 {
@@ -1773,7 +1866,7 @@ fn tool_search_code(roots: &[PathBuf], query: &str, dir_arg: &str) -> String {
             }
         }
     }
-    walk(&target, &target, &q_lower, 0, &mut matches);
+    walk(isolated, &target, &target, &q_lower, 0, &mut matches);
     if matches.is_empty() {
         format!("未找到包含 `{query}` 的源码行")
     } else {
@@ -2133,6 +2226,7 @@ fn trim_tool_history_in_place(conv: &mut [serde_json::Value]) {
 }
 
 fn execute_readonly_workspace_tool(
+    isolated: bool,
     roots: &[PathBuf],
     fn_name: &str,
     args_val: &serde_json::Value,
@@ -2143,13 +2237,13 @@ fn execute_readonly_workspace_tool(
             let p = args_val.get("path").and_then(|v| v.as_str()).unwrap_or(".");
             let d = args_val.get("max_depth").and_then(|v| v.as_u64()).unwrap_or(2) as usize;
             on_activity(&format!("list_dir: {p}"));
-            tool_list_dir(roots, p, d)
+            tool_list_dir(roots, p, d, isolated)
         }
         "find_files" => {
             let pat = args_val.get("pattern").and_then(|v| v.as_str()).unwrap_or("");
             let dir = args_val.get("dir").and_then(|v| v.as_str()).unwrap_or(".");
             on_activity(&format!("find_files: {pat}"));
-            tool_find_files(roots, pat, dir)
+            tool_find_files(roots, pat, dir, isolated)
         }
         "read_file" => {
             let p = args_val.get("path").and_then(|v| v.as_str()).unwrap_or("");
@@ -2162,7 +2256,7 @@ fn execute_readonly_workspace_tool(
             let q = args_val.get("query").and_then(|v| v.as_str()).unwrap_or("");
             let dir = args_val.get("dir").and_then(|v| v.as_str()).unwrap_or(".");
             on_activity(&format!("search_code: {q}"));
-            tool_search_code(roots, q, dir)
+            tool_search_code(roots, q, dir, isolated)
         }
         "git_log" => {
             let lim = args_val.get("limit").and_then(|v| v.as_u64()).unwrap_or(20) as usize;
@@ -2341,6 +2435,18 @@ async fn execute_async_agent_tool(
     fn_name: &str,
     args_val: &serde_json::Value,
     on_activity: &mut impl FnMut(&str),
+) -> String {
+    execute_async_agent_tool_with_edit_proof(roots, writable_roots, opts, fn_name, args_val, on_activity, None).await
+}
+
+async fn execute_async_agent_tool_with_edit_proof(
+    roots: &[PathBuf],
+    writable_roots: &[PathBuf],
+    opts: Option<&StreamOptions>,
+    fn_name: &str,
+    args_val: &serde_json::Value,
+    on_activity: &mut impl FnMut(&str),
+    edit_proof: Option<&mut SourceEditProof>,
 ) -> String {
     if matches!(fn_name, "web_search" | "browser_fetch" | "memory_write") {
         let kind = if fn_name == "memory_write" { ToolActionKind::FileEdit } else { ToolActionKind::Command };
@@ -2613,16 +2719,28 @@ async fn execute_async_agent_tool(
             {
                 return err;
             }
-            if let Some(proj) = writable_roots.first() {
+            let task = opts.and_then(|o| o.task_repo.as_ref());
+            if let Some(scope) = task {
+                if let Err(e) = scope.verify().await { return e; }
+                if let Err(e) = task_patch_ok(Path::new(scope.root()), path) { return e; }
+            } else if let Some(proj) = writable_roots.first() {
                 let pre = run_lifecycle_hooks(proj, "PreToolUse", "patch_file", Some(path), None, opts).await;
                 if let Some(blk) = pre.iter().find(|o| o.blocked) {
                     return format!("PreToolUse Hook 拦截 patch_file: {}", blk.output);
                 }
             }
             on_activity(&format!("patch_file: {path}"));
+            let before = edit_proof.as_ref()
+                .and_then(|_| writable_roots.first())
+                .and_then(|root| SourceEditProof::read(root, path));
             let mut out = tool_patch_file(writable_roots, path, old_text, new_text, replace_all);
             let edit_ok = out.starts_with("已成功更新 ");
-            if edit_ok && opts.map(|o| o.allow_workspace_write).unwrap_or(false) {
+            if let (Some(proof), Some(before), Some(root)) = (edit_proof, before, writable_roots.first()) {
+                if edit_ok {
+                    proof.record(before, SourceEditProof::read(root, path));
+                }
+            }
+            if task.is_none() && edit_ok && opts.map(|o| o.allow_workspace_write).unwrap_or(false) {
                 if let Some(proj) = writable_roots.first() {
                     let post = run_lifecycle_hooks(
                         proj,
@@ -2689,7 +2807,7 @@ async fn execute_async_agent_tool(
             }
             out
         }
-        _ => execute_readonly_workspace_tool(roots, fn_name, args_val, on_activity),
+        _ => execute_readonly_workspace_tool(opts.is_some_and(|o| o.task_repo.is_some()), roots, fn_name, args_val, on_activity),
     }
 }
 
@@ -2759,6 +2877,8 @@ where
         }
     }
 
+    let content_type = resp.headers().get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok()).map(str::to_owned);
     let mut acc = OpenAiSseAccumulator::default();
     let mut byte_stream = resp.bytes_stream();
     let mut line_buf = String::new();
@@ -2789,6 +2909,7 @@ where
     if let (Some(usage), Some(reporter)) = (acc.usage.clone(), opts.usage_reporter.as_ref()) {
         reporter(usage);
     }
+    acc.check_stream_result(content_type.as_deref())?;
 
     Ok(Ok(acc))
 }
@@ -3009,7 +3130,7 @@ fn workspace_test_schema() -> serde_json::Value {
             "type": "function",
             "function": {
                 "name": WORKSPACE_TEST_TOOL,
-                "description": "Run one fixed test preset in the already mounted primary project. First read project context and briefly explain the intended validation. A native one-time prompt must be accepted before tests start. Only the actual status and exit receipt are returned to you; raw output stays in the local desktop pane. Do not claim to have read the logs. Do not retry or substitute another command if denied or already attempted.",
+                "description": "Run one fixed test preset in the already mounted primary project. First read project context and explain the intended validation. Each run needs fresh local approval. Only after a confirmed nonzero test exit and a real permitted source patch in this same turn may you request one follow-up with exactly the same preset. Never retry denial, timeout, cancellation, unknown result, or a success; never substitute a shell command. Only actual status and exit receipts are returned, not logs. If after-edit tests did not pass, say the change is not verified.",
                 "parameters": {
                     "type": "object", "additionalProperties": false,
                     "properties": {"preset": {"type":"string", "enum":["npm-test","cargo-test","maven-test"]}},
@@ -3019,52 +3140,89 @@ fn workspace_test_schema() -> serde_json::Value {
         })
 }
 
-async fn run_workspace_test_once(
+struct TestCallRecord {
+    id: String,
+    arguments: String,
+    preset: String,
+    output: String,
+    failed_run: Option<String>,
+}
+
+#[derive(Default)]
+struct WorkspaceTestLane {
+    first: Option<TestCallRecord>,
+    second: Option<TestCallRecord>,
+    patch: SourceEditProof,
+}
+
+async fn run_workspace_test(
     test_runner: Option<&WorkspaceTestCallback>,
     cancel_rx: Option<tokio::sync::watch::Receiver<bool>>,
     tc: &OpenAiToolCall,
-    recorded: &mut Option<(String, String, String)>,
+    lane: &mut WorkspaceTestLane,
+    has_test_conflict: bool,
     visible_intent: &str,
     on_activity: &mut impl FnMut(&str),
 ) -> Result<String, String> {
-    let output = if let Some((id, arguments, result)) = recorded.as_ref() {
-        if id == &tc.id && arguments == &tc.arguments {
-            result.to_string()
-        } else {
-            "当前回合已经提出过一次项目测试。不要改用其他命令重复尝试；请总结，或由用户开启新回合。".into()
-        }
-    } else if let (Some(run), Some(stop), Ok(spec)) = (
-        test_runner,
-        cancel_rx,
-        serde_json::from_str::<WorkspaceTestArgs>(&tc.arguments),
-    ) {
-        if tc.id.is_empty() || tc.id.len() > 160 ||
-            !tc.id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
-            "无效的工具调用标识，未运行".into()
-        } else {
-            if !visible_intent.is_empty() { on_activity(&format!("计划: {visible_intent}")); }
-            on_activity("approval: 等待本机确认运行项目测试");
-            // The shared runner owns cancellation and final receipts; dropping it here
-            // would lose the actual child termination evidence.
-            let result = run(tc.id.clone(), spec.preset, stop.clone()).await;
-            if *stop.borrow() { return Err(STREAM_CANCELLED_ERR.into()); }
-            let output = match result {
-                Ok(receipt) => {
-                    let exit = receipt.exit_code.map_or_else(|| "无".into(), |n| n.to_string());
-                    on_activity(&format!("测试: {} · 退出码 {exit} · 任务 {}", receipt.status, receipt.run_id));
-                    serde_json::to_string(&receipt).map_err(|_| "无法生成测试回执")?
-                }
-                Err(_) => {
-                    on_activity("测试: 未完成（已拒绝或未通过本机检查）");
-                    "项目测试没有完成。请查看本机任务提示，不要自动重试。".into()
-                }
-            };
-            *recorded = Some((tc.id.clone(), tc.arguments.clone(), output.clone()));
-            output
-        }
-    } else {
-        "当前任务不支持本机测试，或参数无效。只接受 preset，不能指定路径、命令或参数。".into()
+    if tc.id.is_empty() || tc.id.len() > 160
+        || !tc.id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
+        return Ok("无效的工具调用标识，未运行".into());
+    }
+    let (Some(run), Some(stop), Ok(spec)) = (test_runner, cancel_rx,
+        serde_json::from_str::<WorkspaceTestArgs>(&tc.arguments)) else {
+        return Ok("当前任务不支持本机测试，或参数无效。只接受 preset，不能指定路径、命令或参数。".into());
     };
+    if !matches!(spec.preset.as_str(), "npm-test" | "cargo-test" | "maven-test") {
+        return Ok("无效的本机测试预设，未运行".into());
+    }
+    for record in [lane.first.as_ref(), lane.second.as_ref()].into_iter().flatten() {
+        if record.id == tc.id {
+            return Ok(if record.arguments == tc.arguments {
+                record.output.clone()
+            } else {
+                "同一调用标识的内容发生变化，未重新执行".into()
+            });
+        }
+    }
+    if lane.second.is_some() {
+        return Ok("当前回合已经尝试改后复测，不允许第三次测试".into());
+    }
+    let phase = if let Some(first) = &lane.first {
+        let Some(baseline_run_id) = first.failed_run.as_ref().filter(|_| lane.patch.has_net_change()) else {
+            return Ok("当前回合已经提出过一次项目测试。只有该测试真实退出失败、且随后确实修改了源码，才可申请一次复测。测试、构建产物、忽略路径和无法核实的文件不作为复测凭据。".into());
+        };
+        if first.preset != spec.preset || has_test_conflict {
+            return Ok("只能复测原预设，且本回合不能以项目钩子替代或叠加复测。未运行。".into());
+        }
+        AgentTestPhase::AfterEdit { baseline_run_id: baseline_run_id.clone(), proof: lane.patch.clone() }
+    } else {
+        AgentTestPhase::Baseline
+    };
+    let after = phase.is_after_edit();
+    if *stop.borrow() { return Err(STREAM_CANCELLED_ERR.into()); }
+    if !visible_intent.is_empty() { on_activity(&format!("计划: {visible_intent}")); }
+    on_activity(if after { "approval: 等待本机确认改后复测" } else { "approval: 等待本机确认运行项目测试" });
+    // The shared runner owns cancellation and final receipts; dropping it here
+    // would lose the actual child termination evidence.
+    let result = run(tc.id.clone(), phase, spec.preset.clone(), stop.clone()).await;
+    if *stop.borrow() { return Err(STREAM_CANCELLED_ERR.into()); }
+    let (output, failed_run) = match result {
+        Ok(receipt) => {
+            let exit = receipt.exit_code.map_or_else(|| "无".into(), |n| n.to_string());
+            let label = if after { "改后复测" } else { "测试" };
+            on_activity(&format!("测试: {label} · {} · 退出码 {exit} · 任务 {}", receipt.status, receipt.run_id));
+            let failed = (!after && receipt.status == "failed" && receipt.exit_code.is_some_and(|n| n != 0))
+                .then(|| receipt.run_id.clone());
+            (serde_json::to_string(&receipt).map_err(|_| "无法生成测试回执")?, failed)
+        }
+        Err(_) => {
+            on_activity("测试: 未完成（已拒绝或未通过本机检查）");
+            ("项目测试没有完成。请查看本机任务提示，不要自动重试。".into(), None)
+        }
+    };
+    let record = TestCallRecord { id: tc.id.clone(), arguments: tc.arguments.clone(), preset: spec.preset,
+        output: output.clone(), failed_run };
+    if after { lane.second = Some(record); } else { lane.first = Some(record); }
     Ok(output)
 }
 
@@ -3097,6 +3255,7 @@ where
         .filter(|p| p.is_dir())
         .collect();
     if roots.is_empty() {
+        if opts.task_repo.is_some() { return Err("任务仓库不再可用，请重新选择".into()); }
         return stream_openai_api(provider, messages, opts, cancel_rx, on_delta).await;
     }
 
@@ -3118,7 +3277,14 @@ where
         .collect();
     let allow_write_tools = opts.allow_workspace_write && !writable_roots.is_empty();
 
-    let auto_volatile_ctx = context_for_workspace(&roots, opts);
+    let task = opts.task_repo.as_ref();
+    if let Some(repo) = task {
+        if roots != [PathBuf::from(repo.root())] || roots != writable_roots {
+            return Err("任务仓库与工具目录不一致".into());
+        }
+        repo.verify().await?;
+    }
+    let auto_volatile_ctx = if task.is_some() { None } else { context_for_workspace(&roots, opts) };
     let mut conv: Vec<serde_json::Value> = build_openai_messages_json_with_cache(
         messages,
         &opts.user_images,
@@ -3129,9 +3295,18 @@ where
         && opts.permission_mode.as_deref() != Some("plan"));
     let mut tools_schema = openai_workspace_tools_schema(true, allow_write_tools);
     if let Some(tools) = tools_schema.as_array_mut().filter(|_| test_runner.is_some()) {
-        tools.push(workspace_test_schema());
+        let mut schema = workspace_test_schema();
+        if task.is_some() {
+            schema["function"]["parameters"]["properties"]["preset"]["enum"] = serde_json::json!(["maven-test"]);
+            schema["function"]["description"] = serde_json::json!("Request approval for offline Maven test (mvn -o test) at the selected Git root. Run one baseline and, following a failed baseline and a verified source patch, at most one retest.");
+        }
+        tools.push(schema);
     }
-    let mut workspace_test_result: Option<(String, String, String)> = None;
+    if let Some(tools) = tools_schema.as_array_mut().filter(|_| task.is_some()) {
+        tools.retain(|tool| task_tool_allowed(
+            tool["function"]["name"].as_str().unwrap_or(""), allow_write_tools, test_runner.is_some()));
+    }
+    let mut workspace_tests = WorkspaceTestLane::default();
     let mut loop_breaker = ToolLoopBreaker::default();
     let mut did_write_edit = false;
     let mut verify_repair_rounds: usize = 0;
@@ -3154,10 +3329,10 @@ where
             Ok(a) => a,
             Err((status_code, body)) => {
                 // 若模型/网关不支持 tools 参数，第一轮即平滑回退为附带顶层目录的普通流式请求
-                if round == 0 && (status_code == 400 || status_code == 422) {
+                if task.is_none() && round == 0 && (status_code == 400 || status_code == 422) {
                     on_activity("当前 API 不支持 Function Calling，切换为目录摘要流式分析...");
                     let mut fallback_msgs = messages.to_vec();
-                    let tree = tool_list_dir(&roots, ".", 3);
+                    let tree = tool_list_dir(&roots, ".", 3, false);
                     fallback_msgs.push(ChatMessage {
                         role: "user".to_string(),
                         content: format!("【项目目录结构】\n{tree}"),
@@ -3187,7 +3362,8 @@ where
                 cut_at_length = continue_tool_answer(&client, base, api_key, model_name, &conv, opts,
                     &mut cancel_rx, on_delta, on_activity, &mut full).await?;
             }
-            if did_write_edit && verify_repair_rounds < MAX_VERIFY_REPAIR_ROUNDS {
+            // A native test is never quietly replaced by an automatic shell hook.
+            if task.is_none() && workspace_tests.first.is_none() && did_write_edit && verify_repair_rounds < MAX_VERIFY_REPAIR_ROUNDS {
                 if let Some(proj) = writable_roots.first() {
                     did_write_edit = false;
                     let stop_outcomes = tokio::select! {
@@ -3252,6 +3428,26 @@ where
         for (idx, tc) in tool_calls.iter().enumerate() {
             let args_val: serde_json::Value =
                 serde_json::from_str(&tc.arguments).unwrap_or_else(|_| serde_json::json!({}));
+            if let Some(repo) = task {
+                repo.verify().await?;
+                let name = tc.name.as_str();
+                if !task_tool_allowed(name, allow_write_tools, test_runner.is_some()) {
+                    tool_outputs[idx] = (tc.id.clone(), "所选仓库任务未开放此工具".into());
+                    continue;
+                }
+                let key = if matches!(name, "find_files" | "search_code") { "dir" } else { "path" };
+                let path = args_val.get(key).and_then(|v| v.as_str()).unwrap_or(".");
+                if name != WORKSPACE_TEST_TOOL && !task_path_ok(&roots[0], path) {
+                    tool_outputs[idx] = (tc.id.clone(), "拒绝访问所选任务仓库以外、链接或嵌套仓库的路径".into());
+                    continue;
+                }
+                if name == "patch_file" {
+                    if let Err(reason) = task_patch_ok(&roots[0], path) {
+                        tool_outputs[idx] = (tc.id.clone(), reason);
+                        continue;
+                    }
+                }
+            }
             if tc.name == "delegate_subagent" {
                 let task = args_val
                     .get("task")
@@ -3285,18 +3481,36 @@ where
                 subagent_tasks.push((idx, tc.id.clone(), label, role, task, scope, expected_output));
 
             } else if tc.name == WORKSPACE_TEST_TOOL {
-                let output = run_workspace_test_once(
-                    test_runner, cancel_rx.clone(), tc, &mut workspace_test_result, &visible_intent, on_activity,
+                if task.is_some() && args_val["preset"].as_str() != Some("maven-test") {
+                    tool_outputs[idx] = (tc.id.clone(), "单仓模式目前仅支持 Maven Java 测试".into());
+                    continue;
+                }
+                let has_test_conflict = workspace_tests.first.is_some() &&
+                    (opts.post_edit_hook.as_deref().is_some_and(|v| !v.trim().is_empty()) ||
+                        writable_roots.first().is_some_and(|root| {
+                            let hooks = load_project_hooks(root);
+                            !hooks.pre_tool_use.is_empty() || !hooks.post_tool_use.is_empty() || !hooks.stop.is_empty()
+                        }));
+                let output = run_workspace_test(
+                    test_runner, cancel_rx.clone(), tc, &mut workspace_tests, has_test_conflict,
+                    &visible_intent, on_activity,
                 ).await?;
                 tool_outputs[idx] = (tc.id.clone(), output);
-            } else if tc.name == "run_workspace_command" && workspace_test_result.is_some() {
+            } else if tc.name == "run_workspace_command" && workspace_tests.first.is_some() {
                 tool_outputs[idx] = (tc.id.clone(), "当前回合已尝试项目测试，不能再通过终端重复尝试；请总结现有结果。".into());
+            } else if matches!(tc.name.as_str(), "write_file" | "patch_file") && workspace_tests.second.is_some() {
+                tool_outputs[idx] = (tc.id.clone(), "该回合已经复测过。请结束本回合，再确认后续修改，以免改变已验证的文件。".into());
             } else {
+                let observe_edit = tc.name == "patch_file" &&
+                    workspace_tests.first.as_ref().is_some_and(|record| record.failed_run.is_some());
                 let output = match loop_breaker.record_and_check(&tc.name, &tc.arguments) {
                     Ok(()) => tokio::select! {
                         biased;
                         _ = wait_cancelled(&mut cancel_rx) => return Err(STREAM_CANCELLED_ERR.to_string()),
-                        out = execute_async_agent_tool(&roots, &writable_roots, Some(opts), &tc.name, &args_val, on_activity) => out,
+                        out = execute_async_agent_tool_with_edit_proof(
+                            &roots, &writable_roots, Some(opts), &tc.name, &args_val,
+                            on_activity, observe_edit.then_some(&mut workspace_tests.patch),
+                        ) => out,
                     },
                     Err(break_msg) => break_msg,
                 };
@@ -3997,15 +4211,55 @@ mod tests {
         let roots = vec![tmp.clone()];
         assert!(resolve_safe_workspace_path(&roots, ".env").is_err());
         assert!(resolve_safe_workspace_path(&roots, "../").is_err());
-        let listing = tool_list_dir(&roots, ".", 2);
+        let listing = tool_list_dir(&roots, ".", 2, false);
         assert!(listing.contains("src/"));
         assert!(!listing.contains(".env"));
         let code = tool_read_file(&roots, "src/main.rs", 1, 10);
         assert!(code.contains("println!"));
-        let hits = tool_search_code(&roots, "println!", ".");
+        let hits = tool_search_code(&roots, "println!", ".", false);
         assert!(hits.contains("src/main.rs:2:"));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn task_repo_tools_exclude_adjacent_sources_and_ambient_execution() {
+        let root = std::env::temp_dir().join(format!("ls-scope-{:x}", rand::random::<u128>()));
+        let api = root.join("api");
+        let sibling = root.join("ui");
+        std::fs::create_dir_all(api.join("src")).unwrap();
+        std::fs::create_dir_all(api.join("vendor/repo/.git")).unwrap();
+        std::fs::create_dir_all(&sibling).unwrap();
+        std::fs::write(api.join("src/Price.java"), "class Price {}").unwrap();
+        std::fs::write(api.join("vendor/repo/Other.java"), "class Other {}").unwrap();
+        std::fs::write(sibling.join("Other.java"), "class Other {}").unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&sibling, api.join("redirect")).unwrap();
+            std::fs::hard_link(sibling.join("Other.java"), api.join("Other.java")).unwrap();
+        }
+        let api = api.canonicalize().unwrap();
+        let dirs = vec![api.clone()];
+        assert!(task_path_ok(&api,"src/Price.java"));
+        assert!(task_path_ok(&api,"."));
+        assert!(!task_path_ok(&api,"../ui/Other.java"));
+        assert!(!task_path_ok(&api,sibling.join("Other.java").to_str().unwrap()));
+        assert!(!task_path_ok(&api,"vendor/repo/Other.java"));
+        assert!(!task_path_ok(&api,"redirect/Other.java"));
+        assert!(!task_path_ok(&api,"Other.java"));
+        assert_eq!(tool_find_files(&dirs, ".java", ".", true), "src/Price.java");
+        assert!(!tool_list_dir(&dirs,".",5,true).contains("Other.java"));
+        let hits = tool_search_code(&dirs, "class", ".", true);
+        assert!(hits.contains("class Price"));
+        assert!(!hits.contains("class Other"));
+        for tool in ["run_workspace_command","write_file","delegate_subagent","web_search","memory_read","mcp_call"] {
+            assert!(!task_tool_allowed(tool,true,true));
+        }
+        assert!(!task_tool_allowed("patch_file",false,false));
+        assert!(!task_tool_allowed(WORKSPACE_TEST_TOOL,false,false));
+        assert!(task_tool_allowed("patch_file",true,true));
+        assert!(task_tool_allowed(WORKSPACE_TEST_TOOL,true,true));
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
@@ -4397,7 +4651,7 @@ mod workbench_flow_tests {
         let host_runtime = runtime.clone();
         let host_events = events.clone();
         let host_root = root.clone();
-        let run: WorkspaceTestCallback = Arc::new(move |tool_call_id, preset, stop| {
+        let run: WorkspaceTestCallback = Arc::new(move |tool_call_id, phase, preset, stop| {
             let db = host_db.clone();
             let runtime = host_runtime.clone();
             let events = host_events.clone();
@@ -4406,7 +4660,7 @@ mod workbench_flow_tests {
                 let sink = |event: TaskEvent| events.lock().unwrap().push(serde_json::to_value(event).unwrap());
                 crate::commands::project_check::run_agent_workspace_test(
                     &runtime, &db, &root, TaskOwner { thread_id:"thread-fixture".into(),
-                        turn_id:"turn-fixture".into(), tool_call_id }, preset, stop, &sink,
+                        turn_id:"turn-fixture".into(), tool_call_id }, phase, preset, stop, &sink,
                     |action| async move {
                         assert_eq!(action.preset,"npm-test");
                         assert_eq!(action.argv,["--offline","test"]);
@@ -4459,11 +4713,245 @@ mod workbench_flow_tests {
         let (_tx, fresh) = watch::channel(false);
         let repeated = crate::commands::project_check::run_agent_workspace_test(
             &TaskRuntime::default(), &db, &root, TaskOwner { thread_id:"thread-fixture".into(),
-                turn_id:"turn-fixture".into(), tool_call_id:"after-transport-loss".into() }, "npm-test".into(),
+                turn_id:"turn-fixture".into(), tool_call_id:"after-transport-loss".into() }, AgentTestPhase::Baseline, "npm-test".into(),
             fresh, &|_|panic!("already admitted turn cannot start again"), |_|async{panic!("must not prompt again")},
         ).await;
         assert!(repeated.unwrap_err().contains("未重复执行"));
         assert_eq!(std::fs::read_to_string(root.join("executions")).unwrap(), "x");
     }
 
+}
+
+#[cfg(all(test, unix))]
+mod agent_retest_workbench_tests {
+    use super::*;
+    use crate::ai_core::task_core::{init_task_store, TaskEvent, TaskOwner, TaskRuntime};
+    use crate::db::DbState;
+    use serde_json::json;
+    use std::sync::{atomic::{AtomicUsize, Ordering}, Mutex};
+    use tokio::{net::TcpListener, sync::watch};
+
+    #[tokio::test]
+    async fn replay_reads_failing_fixture_patches_and_retests_once_with_fresh_approval() {
+        let root = std::env::temp_dir().join(format!("devnote-retest-{}", rand::random::<u64>()));
+        std::fs::create_dir(&root).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+        }
+        let _cleanup = Cleanup(root.clone());
+        let root = root.canonicalize().unwrap();
+        std::fs::write(root.join("fare.mjs"), "export function fare(units) { return units * 3; }\n").unwrap();
+        std::fs::write(root.join("package.json"), r#"{"name":"retest-fixture","private":true,"type":"module","scripts":{"test":"node test.mjs"}}"#).unwrap();
+        std::fs::write(root.join("test.mjs"), r#"
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import {fare} from './fare.mjs';
+fs.appendFileSync('actual-runs','x');
+console.log('PRIVATE_' + 'RETEST_STDOUT_2A');
+console.error('PRIVATE_' + 'RETEST_STDERR_1B');
+assert.equal(fare(2), 4);
+"#).unwrap();
+
+        std::fs::write(root.join("rounding.mjs"), "export const digits = 1;").unwrap();
+        let fake = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = fake.local_addr().unwrap();
+        let playback = tokio::spawn(async move {
+            let call = |id: &str, name: &str, args: serde_json::Value| json!({
+                "choices":[{"index":0,"delta":{"content":"","tool_calls":[{"index":0,"id":id,"type":"function",
+                    "function":{"name":name,"arguments":args.to_string()}}]},"finish_reason":"tool_calls"}]
+            });
+            let npm = json!({"preset":"npm-test"});
+            let patch = |after: &str| json!({"path":"fare.mjs","old_text":"units * 3","new_text":after});
+            let mut before_id = String::new();
+            let mut after_id = String::new();
+            for n in 0..18 {
+                let (mut socket, _) = fake.accept().await.unwrap();
+                let mut lines = BufReader::new(&mut socket);
+                let mut line = String::new();
+                lines.read_line(&mut line).await.unwrap();
+                assert!(line.starts_with("POST /v1/chat/completions "));
+                let mut len = None;
+                loop {
+                    line.clear();
+                    assert!(lines.read_line(&mut line).await.unwrap() > 0);
+                    if line == "\r\n" { break; }
+                    let lower = line.to_ascii_lowercase();
+                    assert!(!lower.starts_with("authorization:"));
+                    if let Some(v) = lower.strip_prefix("content-length:") { len = Some(v.trim().parse::<usize>().unwrap()); }
+                }
+                let mut bytes = vec![0; len.unwrap()];
+                lines.read_exact(&mut bytes).await.unwrap();
+                let req: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                let thread = req["messages"].as_array().unwrap();
+                let last = thread.last().unwrap()["content"].as_str().unwrap_or("");
+                assert!(!thread.iter().any(|message| message["content"].as_str()
+                    .is_some_and(|text| text.contains("PRIVATE_RETEST_") || text.contains("AssertionError"))));
+                let reply = match n {
+                    0 => call("read", "read_file", json!({"path":"fare.mjs"})),
+                    1 => { assert!(last.contains("units * 3")); call("baseline", WORKSPACE_TEST_TOOL, npm.clone()) }
+                    2 => {
+                        let r: serde_json::Value = serde_json::from_str(last).unwrap();
+                        assert_eq!(r["status"], "failed");
+                        assert_eq!(r["exit_code"], 1);
+                        before_id = r["run_id"].as_str().unwrap().into();
+                        call("baseline", WORKSPACE_TEST_TOOL, npm.clone())
+                    }
+                    3 => {
+                        let r: serde_json::Value = serde_json::from_str(last).unwrap();
+                        assert_eq!(r["run_id"], before_id);
+                        call("too-early", WORKSPACE_TEST_TOOL, npm.clone())
+                    }
+                    4 => { assert!(last.contains("确实修改了源码")); call("noop", "patch_file", patch("units * 3")) }
+                    5 => { assert!(last.starts_with("已成功更新 ")); call("after-noop", WORKSPACE_TEST_TOOL, npm.clone()) }
+                    6 => { assert!(last.contains("确实修改了源码")); call("real-patch", "patch_file", patch("units * 2")) }
+                    // A patch followed by an approved undo leaves no net change.
+                    7 => { assert!(last.starts_with("已成功更新 ")); call("undo", "patch_file", json!({
+                        "path":"fare.mjs","old_text":"units * 2","new_text":"units * 3"
+                    })) }
+                    8 => { assert!(last.starts_with("已成功更新 ")); call("after-undo", WORKSPACE_TEST_TOOL, npm.clone()) }
+                    9 => { assert!(last.contains("确实修改了源码")); call("fix", "patch_file", patch("units * 2")) }
+                    // Undoing a second file does not cancel the still-present first fix.
+                    10 => { assert!(last.starts_with("已成功更新 ")); call("round", "patch_file", json!({
+                        "path":"rounding.mjs","old_text":"digits = 1","new_text":"digits = 2"
+                    })) }
+                    11 => { assert!(last.starts_with("已成功更新 ")); call("undo-round", "patch_file", json!({
+                        "path":"rounding.mjs","old_text":"digits = 2","new_text":"digits = 1"
+                    })) }
+                    12 => { assert!(last.starts_with("已成功更新 ")); call("wrong-preset", WORKSPACE_TEST_TOOL, json!({"preset":"cargo-test"})) }
+                    13 => { assert!(last.contains("原预设")); call("after", WORKSPACE_TEST_TOOL, npm.clone()) }
+                    14 => {
+                        let r: serde_json::Value = serde_json::from_str(last).unwrap();
+                        assert_eq!(r["status"], "succeeded");
+                        assert_eq!(r["exit_code"], 0);
+                        after_id = r["run_id"].as_str().unwrap().into();
+                        assert_ne!(before_id, after_id);
+                        call("third", WORKSPACE_TEST_TOOL, npm.clone())
+                    }
+                    15 => { assert!(last.contains("第三次测试")); call("after", WORKSPACE_TEST_TOOL, npm.clone()) }
+                    16 => {
+                        let r: serde_json::Value = serde_json::from_str(last).unwrap();
+                        assert_eq!(r["run_id"], after_id);
+                        call("late-patch", "patch_file", json!({"path":"fare.mjs","old_text":"units * 2","new_text":"units * 5"}))
+                    }
+                    _ => {
+                        assert!(last.contains("该回合已经复测过"));
+                        json!({"choices":[{"index":0,"delta":{"content":"实际修前失败，修后通过。"},"finish_reason":"stop"}]})
+                    }
+                };
+                let body = format!("data: {reply}\n\ndata: [DONE]\n\n");
+                let frame = format!("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+                socket.write_all(frame.as_bytes()).await.unwrap();
+            }
+        });
+
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        init_task_store(&conn).unwrap();
+        let db = Arc::new(DbState(Mutex::new(conn)));
+        let runtime = TaskRuntime::default();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let approvals = Arc::new(AtomicUsize::new(0));
+        let edit_approvals = Arc::new(AtomicUsize::new(0));
+        let host = (db.clone(), runtime.clone(), events.clone(), approvals.clone(), root.clone());
+        let run: WorkspaceTestCallback = Arc::new(move |id, phase, preset, stop| {
+            let (db, runtime, events, approvals, root) = host.clone();
+            Box::pin(async move {
+                let owned = TaskOwner {thread_id:"thread".into(),turn_id:"turn".into(),tool_call_id:id };
+                let sink = |event: TaskEvent| events.lock().unwrap().push(serde_json::to_value(event).unwrap());
+                crate::commands::project_check::run_agent_workspace_test(
+                    &runtime, &db, &root, owned, phase, preset, stop, &sink,
+                    |action| async move {
+                        assert_eq!(action.argv, ["--offline","test"]);
+                        approvals.fetch_add(1,Ordering::SeqCst);
+                        true
+                    },
+                ).await
+            })
+        });
+        let dir = root.display().to_string();
+        let host_edits = edit_approvals.clone();
+        let opts = StreamOptions {
+            allow_workspace_write:true,read_only_tools:true,permission_mode:Some("ask".into()),
+            workspace_dirs:vec![dir.clone()],writable_dirs:vec![dir],workspace_test_runner:Some(run),
+            approval_requester:Some(Arc::new(move |req| {
+                assert!(req.detail.contains("fare.mjs") || req.detail.contains("rounding.mjs"));
+                host_edits.fetch_add(1,Ordering::SeqCst);
+                Box::pin(async { Ok(ToolApprovalDecision::AllowOnce) })
+            })),..Default::default()
+        };
+        let provider = RuntimeProvider {id:None,name:"local-playback".into(),provider_type:"openai_api".into(),
+            base_url:format!("http://{address}/v1"),api_key:String::new(),model_name:"simulated".into(),
+            cli_command:String::new(),cli_args:String::new(),working_dir:String::new(),timeout_seconds:30};
+        let turn = [ChatMessage{role:"user".into(),content:"验证计费失败并修改后复测。".into()}];
+        let (_tx,rx) = watch::channel(false);
+        let output = tokio::time::timeout(Duration::from_secs(12),
+            stream_chat_agentic(&provider,&turn,opts,Some(rx),|_|{}, |_|{})).await.unwrap().unwrap();
+        playback.await.unwrap();
+
+        assert!(output.contains("修前失败，修后通过"));
+        assert_eq!(approvals.load(Ordering::SeqCst),2);
+        assert_eq!(edit_approvals.load(Ordering::SeqCst),6);
+        assert_eq!(std::fs::read_to_string(root.join("rounding.mjs")).unwrap(), "export const digits = 1;");
+        assert_eq!(std::fs::read_to_string(root.join("actual-runs")).unwrap(),"xx");
+        assert!(std::fs::read_to_string(root.join("fare.mjs")).unwrap().contains("units * 2"));
+        let event_rows = events.lock().unwrap();
+        let tickets: Vec<_> = event_rows.iter().filter(|e| e["kind"] == "approval_requested").collect();
+        assert_eq!(tickets.len(), 2);
+        assert_ne!(tickets[0]["ticket"]["requestId"], tickets[1]["ticket"]["requestId"]);
+        assert_eq!(tickets[0]["owner"]["toolCallId"], "baseline");
+        assert_eq!(tickets[1]["owner"]["toolCallId"], "after");
+        let finished: Vec<_> = event_rows.iter().filter(|row|row["kind"]=="finished").collect();
+        assert_eq!(finished.len(), 2);
+        assert_eq!(finished[0]["exitCode"],1);
+        assert_eq!(finished[1]["exitCode"],0);
+        assert_ne!(finished[0]["runId"],finished[1]["runId"]);
+        for last in finished {
+            let receipt = serde_json::to_value(runtime.receipt(&db,last["runId"].as_str().unwrap()).unwrap().unwrap()).unwrap();
+            assert_eq!(receipt["owner"],last["owner"]);
+            assert!(!receipt.to_string().contains("PRIVATE_RETEST_"));
+        }
+    }
+}
+
+#[cfg(test)]
+mod openai_sse_result_tests {
+    use super::*;
+
+    #[test]
+    fn openai_sse_provider_error_is_not_empty_success_or_raw_error() {
+        let mut s = OpenAiSseAccumulator::default();
+        let mut output = String::new();
+        s.feed_line(r#"data: {"error":{"message":"PRIVATE_UPSTREAM_ERROR","type":"request_error"}}"#, &mut |d| output.push_str(d));
+        s.feed_line("data: [DONE]", &mut |d| output.push_str(d));
+        assert!(output.is_empty());
+        let error = s.check_stream_result(Some("text/event-stream")).unwrap_err();
+        assert!(error.contains("流式响应中返回错误"));
+        assert!(!error.contains("PRIVATE_UPSTREAM_ERROR"));
+    }
+
+    #[test]
+    fn openai_sse_incomplete_or_empty_streams_have_distinct_errors() {
+        let mut s = OpenAiSseAccumulator::default();
+        s.feed_line(r#"{"unexpected":"json"}"#, &mut |_| {});
+        assert!(s.check_stream_result(Some("application/json; charset=utf-8")).unwrap_err().contains("预期的 SSE"));
+        s.feed_line("data: [DONE]", &mut |_| {});
+        assert!(s.check_stream_result(Some("text/event-stream")).unwrap_err().contains("提前结束"));
+        s.feed_line(r#"data: {"choices":[{"delta":{},"finish_reason":"stop"}]}"#, &mut |_| {});
+        assert!(s.check_stream_result(Some("text/event-stream")).unwrap_err().contains("没有生成文本"));
+        s.feed_line(r#"data: {"choices":[{"delta":{},"finish_reason":"length"}]}"#, &mut |_| {});
+        assert!(s.check_stream_result(Some("text/event-stream")).unwrap_err().contains("长度上限"));
+    }
+
+    #[test]
+    fn openai_sse_valid_content_and_valid_tool_calls_remain_compatible() {
+        let mut s = OpenAiSseAccumulator::default();
+        s.feed_line(r#"data: {"choices":[{"delta":{"content":"有效文本"},"finish_reason":"stop"}]}"#, &mut |_| {});
+        assert_eq!(s.check_stream_result(Some("text/event-stream")),Ok(()));
+        assert_eq!(s.content,"有效文本");
+        let mut s=OpenAiSseAccumulator::default();
+        s.feed_line(r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_test","function":{"name":"read_file","arguments":"{"}}]}}]}"#,&mut |_|{});
+        s.feed_line(r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"}"}}]},"finish_reason":"tool_calls"}]}"#,&mut |_|{});
+        assert_eq!(s.check_stream_result(Some("application/json")),Ok(()));
+        assert_eq!(s.into_tool_calls()[0].arguments,"{}");
+    }
 }

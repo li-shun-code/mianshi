@@ -135,11 +135,11 @@ test('Req 5: "展开完整回复" collapse wrapper is completely removed', () =>
   assert.doesNotMatch(workspace, /CollapsibleAiMessage/, 'AssistantWorkspaceView.vue must not wrap AI replies in CollapsibleAiMessage');
 });
 
-test('Bug 5: README.md and GLOSSARY.md reflect current DevNote Studio architecture', () => {
+test('Bug 5: README.md and GLOSSARY.md reflect current ls-agent architecture', () => {
   const readme = read('README.md');
   const glossary = read('GLOSSARY.md');
 
-  assert.match(readme, /DevNote Studio/, 'README.md must title the app DevNote Studio');
+  assert.match(readme, /ls-agent/, 'README.md must title the app ls-agent');
   assert.match(readme, /ai_core/, 'README.md must document unified ai_core architecture');
   assert.match(readme, /空闲超时|Idle Timeout/i, 'README.md must document local CLI idle timeout');
   assert.doesNotMatch(readme, /--output-format text/, 'README.md must not describe obsolete non-streaming CLI flag');

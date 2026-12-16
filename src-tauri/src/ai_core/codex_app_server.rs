@@ -242,7 +242,7 @@ impl AppServer {
 
     async fn initialize(&mut self, home: &Path) -> Result<String, String> {
         let response: Initialized = self.call("initialize", json!({
-            "clientInfo": {"name":"devnote_workbench","title":"DevNote Studio","version":env!("CARGO_PKG_VERSION")}
+            "clientInfo": {"name":"devnote_workbench","title":"ls-agent","version":env!("CARGO_PKG_VERSION")}
         })).await?;
         if response.codex_home.canonicalize().ok().as_deref() != home.canonicalize().ok().as_deref()
             || !home.is_dir()

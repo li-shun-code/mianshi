@@ -1,4 +1,4 @@
-# DevNote Studio（纯客户端 · Tauri v2）
+# ls-agent（纯客户端 · Tauri v2）
 
 面向研发工程师的本地 AI 工作台与技术文档工作空间，基于 **Tauri v2 (Rust) + Vue 3 + TypeScript + Tailwind CSS + Element Plus** 构建，原生支持 **macOS (Apple Silicon / Intel)** 与 **Windows (x64)**，所有数据与会话均保存在本地应用目录，零外部数据库依赖。
 

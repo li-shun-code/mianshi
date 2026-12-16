@@ -622,7 +622,7 @@ async function runSimulatedCommand(raw: string) {
     logs.value = appendImLog({
       channel: simPlatform.value,
       direction: 'outbound',
-      senderId: 'DevNote Bot',
+      senderId: 'ls-agent',
       projectId: parsed.projectId ?? props.activeProjectId,
       sessionId: parsed.sessionId ?? props.activeSessionId,
       text: parsed.replyText,
@@ -648,7 +648,7 @@ async function runSimulatedCommand(raw: string) {
     logs.value = appendImLog({
       channel: simPlatform.value,
       direction: 'outbound',
-      senderId: 'DevNote Bot',
+      senderId: 'ls-agent',
       projectId: props.activeProjectId,
       sessionId: props.activeSessionId,
       text: reply?.trim() || 'AI 未返回内容，请检查当前模型配置。',
@@ -657,7 +657,7 @@ async function runSimulatedCommand(raw: string) {
     logs.value = appendImLog({
       channel: simPlatform.value,
       direction: 'outbound',
-      senderId: 'DevNote Bot',
+      senderId: 'ls-agent',
       projectId: props.activeProjectId,
       sessionId: props.activeSessionId,
       text: `AI 调用失败：${err instanceof Error ? err.message : String(err)}`,

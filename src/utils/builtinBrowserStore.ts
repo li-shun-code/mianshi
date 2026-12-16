@@ -38,7 +38,7 @@ export const BUILTIN_BROWSER_STORAGE_KEY = 'mianshi.builtin.browser.v1';
 
 const DEFAULT_BOOKMARKS = [
   { label: 'Vite 本地服务', url: 'http://localhost:5173' },
-  { label: 'DevNote Web 服务', url: 'http://127.0.0.1:19420' },
+  { label: 'ls-agent Web 服务', url: 'http://127.0.0.1:19420' },
   { label: 'React / Next 本地', url: 'http://localhost:3000' },
   { label: '后端 API 健康检查', url: 'http://localhost:8080/health' },
 ];

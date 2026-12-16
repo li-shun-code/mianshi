@@ -133,6 +133,7 @@ pub(crate) fn now_str() -> String {
 
 
 pub mod browser_im;
+pub mod git_review;
 pub mod git_workspace;
 pub mod harness_v2;
 pub mod interview;
@@ -140,6 +141,7 @@ pub mod interviewers;
 pub mod knowledge;
 pub mod mcp_skills;
 pub mod project_check;
+pub mod project_targets;
 pub mod providers;
 pub mod resume;
 pub mod ssh;
@@ -147,6 +149,7 @@ pub mod system_web;
 pub mod workspace_chat;
 
 pub use browser_im::*;
+pub use git_review::*;
 pub use git_workspace::*;
 pub use harness_v2::*;
 pub use interview::*;
@@ -154,6 +157,7 @@ pub use interviewers::*;
 pub use knowledge::*;
 pub use mcp_skills::*;
 pub use project_check::*;
+pub use project_targets::*;
 pub use providers::*;
 pub use resume::*;
 pub use ssh::*;

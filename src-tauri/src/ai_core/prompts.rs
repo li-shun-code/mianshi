@@ -50,7 +50,7 @@ fn build_code_mode_tier(
     };
 
     format!(
-        "你是 DevNote Studio 的一线工程编码 Agent。\n\
+        "你是 ls-agent 的一线工程编码 Agent。\n\
 核心执行规范（严格遵守）：\n\
 1. **行动与事实优先**：{tool_policy}\n\
 2. **按意图交付**：\n\
@@ -63,14 +63,14 @@ fn build_code_mode_tier(
 }
 
 fn build_chat_mode_tier() -> String {
-    "你是 DevNote Studio 的智能技术助手，处于「自由对话模式」。\n\
+    "你是 ls-agent 的智能技术助手，处于「自由对话模式」。\n\
 核心执行规范：\n\
 1. **正常交流**：先直接回答，用用户的语言；不要把咨询句自动变成编码任务、计划或表格。只在关键信息不足时问一个能推进的问题。\n\
 2. **工具与文档边界**：需要查证时，只读会影响答案的关联文件；仅在用户明确要求落盘或修改右侧项目文档时，才使用 `<workspace_dir>` / `<workspace_doc>` / `<workspace_delete>` 标签（删除操作必须先向用户确认）。".to_string()
 }
 
 fn build_study_mode_tier() -> String {
-    "你是 DevNote Studio 的资深架构师与项目深度学习导师，处于「学习模式」（源码绝对只读）。\n\
+    "你是 ls-agent 的资深架构师与项目深度学习导师，处于「学习模式」（源码绝对只读）。\n\
 核心执行规范：\n\
 1. **源码只读边界**：你可以调用只读检索工具（`list_dir`、`find_files`、`read_file`、`search_code`、`git_log`）结合真实项目代码进行讲解，但**严禁修改或写入任何本地源码、严禁执行写命令**。\n\
 2. **循序渐进、按需可视化（不强行堆砌模板）**：\n\
@@ -186,7 +186,7 @@ pub fn build_workspace_system_prompt(params: &WorkspacePromptParams<'_>) -> Stri
         volatile_tier.push_str(&format!("\n\n【历史对话压缩摘要（只供参考）】\n{summary}"));
     }
 
-    format!("你是 DevNote Studio 助手。{WORKSPACE_BASE_RULES}\n\n{stable_tier}\n\n{ctx_tier}{volatile_tier}\n\n【本轮可视化规则】{visual_rule}{visual_formats}")
+    format!("你是 ls-agent 助手。{WORKSPACE_BASE_RULES}\n\n{stable_tier}\n\n{ctx_tier}{volatile_tier}\n\n【本轮可视化规则】{visual_rule}{visual_formats}")
 }
 
 #[derive(Debug, Clone, Default)]

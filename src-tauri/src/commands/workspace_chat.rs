@@ -1141,6 +1141,41 @@ fn explicit_code_dirs(paths: Option<Vec<String>>) -> Vec<String> {
         .map(|p| p.to_string_lossy().into_owned()).collect()
 }
 
+fn task_system_prompt(root: &str, patch_allowed: bool) -> String {
+    let tools = if patch_allowed {
+        "只可用 list_dir、find_files、search_code、read_file 读取该仓；修改既有文件用 patch_file 等待逐项审批。若该仓普通 pom.xml 可用且没有 .mvn 覆盖，可单独申请 run_workspace_test，preset 固定 maven-test（mvn -o test）；基线失败并实际修改源码后最多申请一次复测。"
+    } else {
+        "本次是只读。仅可用 list_dir、find_files、search_code、read_file 读取该仓；不得修改、执行测试或运行命令。"
+    };
+    format!("你是 ls-agent 的单仓编码助手。本轮根目录为 {root}，所有相对路径都从该目录解析。{tools}\n\
+            不读取相邻仓库，不搬用旧计划、上下文或项目文档，不执行通用终端、钩子、委派或插件。\
+            用普通文本回答，不输出计划操作标签或自动应用的项目动作。说明实际完成和未验证的部分。")
+}
+
+pub(crate) async fn route_chat_roots(
+    project_paths: Option<Vec<String>>,
+    agent_target: Option<project_targets::AgentTarget>,
+    desktop_main: bool,
+    is_work_mode: bool,
+    permission: &str,
+    session_id: Option<&str>,
+) -> Result<(Vec<String>, Option<project_targets::TaskRepo>), String> {
+    // The trusted main window binds one explicitly selected repo to this turn.
+    // Never append a docs mirror or extra review roots to a selected task.
+    let task_repo = match agent_target {
+        Some(target) => Some(project_targets::TaskRepo::bind(
+            project_paths.as_deref().unwrap_or_default(), target, desktop_main,
+            is_work_mode, permission, session_id,
+        ).await?),
+        None => None,
+    };
+    let code_dirs = match &task_repo {
+        Some(repo) => vec![repo.root().to_owned()],
+        None => explicit_code_dirs(project_paths),
+    };
+    Ok((code_dirs, task_repo))
+}
+
 /// Keep completed replies compatible with legacy callers expecting a string.
 #[derive(Debug, Clone, Serialize)]
 #[serde(untagged)]
@@ -1181,9 +1216,10 @@ pub async fn project_chat_workspace(
     post_edit_hook: Option<String>,
     active_plan_context: Option<String>,
     sdd_phase_hint: Option<String>,
+    agent_target: Option<project_targets::AgentTarget>,
 ) -> Result<ProjectWorkspaceChatReply, String> {
     project_chat_workspace_inner(
-        app, db, crypto, streams, approvals, project_id, session_id, project_name, project_role, directory_tree, active_doc_path, active_doc_content, docs_snapshot, context_summary, learning_anchor, history, user_message, project_paths, attachments, thinking_level, max_output_tokens, images, assistant_mode, response_visual_intent, permission_mode, enabled_rule_files, post_edit_hook, active_plan_context, sdd_phase_hint, window.label() == "main",
+        app, db, crypto, streams, approvals, project_id, session_id, project_name, project_role, directory_tree, active_doc_path, active_doc_content, docs_snapshot, context_summary, learning_anchor, history, user_message, project_paths, attachments, thinking_level, max_output_tokens, images, assistant_mode, response_visual_intent, permission_mode, enabled_rule_files, post_edit_hook, active_plan_context, sdd_phase_hint, agent_target, window.label() == "main",
     ).await
 }
 
@@ -1217,20 +1253,10 @@ pub(crate) async fn project_chat_workspace_inner(
     post_edit_hook: Option<String>,
     active_plan_context: Option<String>,
     sdd_phase_hint: Option<String>,
+    agent_target: Option<project_targets::AgentTarget>,
     desktop_main: bool,
 ) -> Result<ProjectWorkspaceChatReply, String> {
     let provider = load_active_runtime_provider(&db, &crypto)?;
-    // Text, prior answers and references are not permission to mount local folders.
-    let code_dirs = explicit_code_dirs(project_paths);
-    let mut workspace_dirs = code_dirs.clone();
-
-    let docs_mirror_dir = materialize_project_docs_mirror(&project_id, &docs_snapshot);
-    if let Some(ref mirror) = docs_mirror_dir {
-        if !workspace_dirs.contains(mirror) {
-            workspace_dirs.push(mirror.clone());
-        }
-    }
-
     let mode_norm = assistant_mode
         .as_deref()
         .map(str::trim)
@@ -1246,37 +1272,56 @@ pub(crate) async fn project_chat_workspace_inner(
         .filter(|s| !s.is_empty())
         .unwrap_or("ask")
         .to_ascii_lowercase();
+    let (code_dirs, task_repo) = route_chat_roots(
+        project_paths, agent_target, desktop_main, is_work_mode, &perm_norm, session_id.as_deref(),
+    ).await?;
+    let mut workspace_dirs = code_dirs.clone();
+    let docs_mirror_dir = if task_repo.is_some() { None } else {
+        materialize_project_docs_mirror(&project_id, &docs_snapshot)
+    };
+    if let Some(ref mirror) = docs_mirror_dir {
+        if !workspace_dirs.contains(mirror) {
+            workspace_dirs.push(mirror.clone());
+        }
+    }
     let allow_workspace_write = is_work_mode && perm_norm != "plan" && !code_dirs.is_empty();
     let effective_perm = if is_work_mode { perm_norm.as_str() } else { "plan" };
 
-    let project_rules_text = crate::ai_core::project_rules::build_enabled_project_rules_prompt(
-        &code_dirs,
-        enabled_rule_files.as_deref(),
-    );
+    // Select the narrow prompt before any auto-context partition is read.
+    // History, summaries, plans and documents are renderer inputs, not authority.
+    let sys = if let Some(repo) = &task_repo {
+        task_system_prompt(repo.root(), allow_workspace_write)
+    } else {
+        let project_rules_text = crate::ai_core::project_rules::build_enabled_project_rules_prompt(
+            &code_dirs,
+            enabled_rule_files.as_deref(),
+        );
 
-    let sys = build_workspace_system_prompt(&WorkspacePromptParams {
-        assistant_mode: &mode_norm,
-        response_visual_intent: response_visual_intent.as_deref(),
-        permission_mode: effective_perm,
-        allow_workspace_write,
-        project_name: &project_name,
-        project_role: &project_role,
-        directory_tree: &directory_tree,
-        active_doc_path: &active_doc_path,
-        active_doc_content: &active_doc_content,
-        learning_anchor: learning_anchor.as_deref(),
-        context_summary: context_summary.as_deref(),
-        docs_mirror_dir: docs_mirror_dir.as_deref(),
-        code_dirs: &code_dirs,
-        project_rules_text: project_rules_text.as_deref(),
-        active_plan_context: active_plan_context.as_deref(),
-        sdd_phase_hint: sdd_phase_hint.as_deref(),
-    });
+        build_workspace_system_prompt(&WorkspacePromptParams {
+            assistant_mode: &mode_norm,
+            response_visual_intent: response_visual_intent.as_deref(),
+            permission_mode: effective_perm,
+            allow_workspace_write,
+            project_name: &project_name,
+            project_role: &project_role,
+            directory_tree: &directory_tree,
+            active_doc_path: &active_doc_path,
+            active_doc_content: &active_doc_content,
+            learning_anchor: learning_anchor.as_deref(),
+            context_summary: context_summary.as_deref(),
+            docs_mirror_dir: docs_mirror_dir.as_deref(),
+            code_dirs: &code_dirs,
+            project_rules_text: project_rules_text.as_deref(),
+            active_plan_context: active_plan_context.as_deref(),
+            sdd_phase_hint: sdd_phase_hint.as_deref(),
+        })
+    };
 
     let mut msgs = vec![ChatMessage {
         role: "system".to_string(),
         content: sys,
     }];
+    let history = if task_repo.is_some() { Vec::new() } else { history };
     for turn in history.into_iter().rev().take(12).collect::<Vec<_>>().into_iter().rev() {
         let r = if turn.role.eq_ignore_ascii_case("assistant") {
             "assistant"
@@ -1331,6 +1376,7 @@ pub(crate) async fn project_chat_workspace_inner(
         }
     }
 
+    let scoped_turn = task_repo.is_some();
     let approval_state = approvals.inner().clone();
     let approval_requester: Option<ToolApprovalCallback> = if allow_workspace_write {
         let app_appr = app.clone();
@@ -1343,7 +1389,12 @@ pub(crate) async fn project_chat_workspace_inner(
             Box::pin(async move {
                 let id = req.approval_id.clone();
                 let (_pending, rx) = state_inner.register_request(&id, &req.session_id)?;
-                if let Err(e) = app_inner.emit("tool-approval-request", &req) {
+                let emitted = if scoped_turn {
+                    app_inner.emit_to("main", "tool-approval-request", &req)
+                } else {
+                    app_inner.emit("tool-approval-request", &req)
+                };
+                if let Err(e) = emitted {
                     return Err(format!("推送工具审批卡片失败: {e}"));
                 }
                 match tokio::time::timeout(std::time::Duration::from_secs(300), rx).await {
@@ -1372,22 +1423,47 @@ pub(crate) async fn project_chat_workspace_inner(
                 let host = app.clone();
                 let thread_id = thread.to_string();
                 let turn_id = session_key.clone();
-                Some(Arc::new(move |tool_call_id, preset, stop| {
+                let test_repo = task_repo.clone();
+                Some(Arc::new(move |tool_call_id, phase, preset, stop| {
                     let host = host.clone();
                     let root = std::path::PathBuf::from(&root);
+                    let test_repo = test_repo.clone();
                     let owner = crate::ai_core::task_core::TaskOwner {
                         thread_id: thread_id.clone(), turn_id: turn_id.clone(), tool_call_id,
                     };
                     Box::pin(async move {
+                        let manifest = if let Some(repo) = &test_repo {
+                            if preset != "maven-test" {
+                                return Err("单仓模式目前仅支持 Maven Java 测试".into());
+                            }
+                            Some(repo.maven_snapshot()?)
+                        } else { None };
                         let runtime = host.state::<crate::ai_core::task_core::TaskRuntime>();
                         let db = host.state::<DbState>();
                         let sink = |event: crate::ai_core::task_core::TaskEvent| {
                             let _ = host.emit_to("main", "workspace-task-event", event);
                         };
-                        crate::commands::project_check::run_agent_workspace_test(
-                            &runtime, &db, &root, owner, preset, stop, &sink,
-                            |action| crate::commands::project_check::confirm_test(host.clone(), action, true),
-                        ).await
+                        let is_after_edit = phase.is_after_edit();
+                        let result = crate::commands::project_check::run_agent_workspace_test(
+                            &runtime, &db, &root, owner, phase, preset, stop, &sink,
+                            |action| async {
+                                let consent = crate::commands::project_check::confirm_test(host.clone(), action, true, is_after_edit).await;
+                                if let Some(repo) = &test_repo {
+                                    return consent && repo.verify().await.is_ok()
+                                        && repo.maven_snapshot().as_ref().ok() == manifest.as_ref();
+                                }
+                                consent
+                            },
+                        ).await;
+                        if result.is_err() {
+                            if let Some(repo) = &test_repo {
+                                repo.verify().await?;
+                                if repo.maven_snapshot().ok() != manifest {
+                                    return Err("审批时的 Maven 清单或配置已变化，未运行测试".into());
+                                }
+                            }
+                        }
+                        result
                     })
                 }))
             }
@@ -1395,7 +1471,7 @@ pub(crate) async fn project_chat_workspace_inner(
             None
         };
 
-    let is_local_native_test_turn = workspace_test_runner.is_some();
+    let is_local_native_test_turn = scoped_turn || workspace_test_runner.is_some();
     let app_usage = app.clone();
     let sid_usage = session_key.clone();
     let opts = ai_engine::StreamOptions {
@@ -1412,7 +1488,7 @@ pub(crate) async fn project_chat_workspace_inner(
         explicit_temperature: None,
         approval_requester,
         workspace_test_runner,
-        post_edit_hook: post_edit_hook
+        post_edit_hook: post_edit_hook.filter(|_| task_repo.is_none())
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty()),
         usage_reporter: Some(Arc::new(move |u: ai_engine::TokenUsage| {
@@ -1426,9 +1502,10 @@ pub(crate) async fn project_chat_workspace_inner(
                 },
             );
         })),
-        prompt_cache_key: Some(format!("project-chat:{}", session_key.rsplit_once(":run:").map_or(session_key.as_str(), |(s,_)| s))),
+        prompt_cache_key: (!scoped_turn).then(|| format!("project-chat:{}", session_key.rsplit_once(":run:").map_or(session_key.as_str(), |(s,_)| s))),
         volatile_turn_context: None,
         mcp_servers_json: None,
+        task_repo,
     };
     let mut reply = ai_engine::stream_workspace_chat(
         &provider,
@@ -1876,6 +1953,17 @@ pub fn delete_quiz_session(db: State<DbState>, id: i64) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn task_prompt_matches_selected_permissions() {
+        let plan = super::task_system_prompt("/private/work/repo", false);
+        let ask = super::task_system_prompt("/private/work/repo", true);
+        assert!(plan.contains("不得修改、执行测试"));
+        assert!(!plan.contains("patch_file") && !plan.contains("run_workspace_test"));
+        assert!(ask.contains("patch_file") && ask.contains("mvn -o test"));
+        assert!(!ask.contains("run_workspace_command") && !ask.contains("delegate_subagent"));
+    }
+
     use super::*;
     use std::io::{Cursor, Write};
 

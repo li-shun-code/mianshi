@@ -1,16 +1,18 @@
 <template>
   <el-drawer
     :model-value="modelValue"
-    title="Git 工作区 · Diff / Checkpoint / Worktree"
-    size="680px"
+    :title="reviewing ? '项目改动' : 'Git 工作区 · 主仓库'"
+    :size="reviewing ? 'min(96vw, 1560px)' : 'min(100vw, 680px)'"
     destroy-on-close
     @update:model-value="emit('update:modelValue', $event)"
   >
-    <div v-if="!repoDir" class="rounded-xl border border-slate-200 bg-slate-50 p-5 text-sm text-slate-600">
+    <GitReview v-if="modelValue && reviewing && repoDir" :repo-dir="repoDir" :project-id="projectId || ''" :test-summaries="testSummaries" @manage="manage = true" />
+    <div v-else-if="!repoDir" class="rounded-xl border border-slate-200 bg-slate-50 p-5 text-sm text-slate-600">
       当前对话尚未关联本地源码目录。请先在左侧选择已关联本地目录的项目，或先给项目绑定本地代码路径。
     </div>
 
-    <div v-else class="flex h-full flex-col gap-3">
+    <div v-else-if="modelValue" class="flex h-full flex-col gap-3">
+      <button v-if="desktop" type="button" class="self-start text-xs text-slate-600" @click="manage = false">← 返回多仓库审阅</button>
       <!-- 顶部仓库状态栏 -->
       <div class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs">
         <div class="min-w-0 flex-1">
@@ -237,7 +239,8 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
-import { tauriApi } from '../api/tauri';
+import { isTauriRuntime, tauriApi } from '../api/tauri';
+import GitReview from './GitReview.vue';
 import {
   deleteGitCheckpoint,
   loadGitCheckpoints,
@@ -247,9 +250,13 @@ import {
   type GitCheckpointRecord,
 } from '../utils/gitWorkspaceStore';
 
+import type { TestSummary } from '../utils/projectChecks';
+
 const props = defineProps<{
   modelValue: boolean;
   repoDir: string;
+  projectId?: string;
+  testSummaries?: ReadonlyMap<string, TestSummary>;
 }>();
 
 const emit = defineEmits<{
@@ -257,6 +264,9 @@ const emit = defineEmits<{
   (e: 'switch-worktree', path: string): void;
 }>();
 
+const desktop = isTauriRuntime();
+const manage = ref(false);
+const reviewing = computed(() => desktop && !manage.value);
 const activeTab = ref<'diff' | 'checkpoints' | 'worktrees'>('diff');
 const loading = ref(false);
 const diffLoading = ref(false);
@@ -439,9 +449,10 @@ async function handleRemoveWorktree(wtPath: string) {
 }
 
 watch(
-  () => [props.modelValue, props.repoDir],
+  () => [props.modelValue, props.repoDir, reviewing.value],
   ([open]) => {
-    if (open && props.repoDir) {
+    if (!open) manage.value = false;
+    if (open && props.repoDir && !reviewing.value) {
       refreshAll();
     }
   },

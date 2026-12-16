@@ -1,34 +1,22 @@
 {
-  "active_feature": "e2e-crash-security-and-ui-hardening",
-  "phase": "DONE",
+  "active_feature": "agent-harness-v3",
+  "phase": "SPEC_REVIEW",
   "current_task": null,
   "current_tasks": [],
-  "spec_approved": true,
-  "plan_approved": true,
-  "red_verified": true,
-  "green_verified": true,
-  "verify_passed": true,
-  "updated_at": "2026-12-16T04:36:00Z",
+  "spec_approved": false,
+  "plan_approved": false,
+  "red_verified": false,
+  "green_verified": false,
+  "completed_tasks": [],
+  "queued_features": [
+    "daily-weekly-report"
+  ],
   "history": [
     {
-      "feature": "coding-workflow-git-diff-at-mentions-context",
+      "feature": "agent-harness-v2-refactor",
       "phase": "DONE",
-      "updated_at": "2026-12-15T17:30:00-08:00"
-    },
-    {
-      "feature": "model-capabilities-and-office-suite",
-      "completed_at": "2026-12-16T03:20:00Z",
-      "status": "DONE"
-    },
-    {
-      "feature": "real-business-closure-and-behavioral-tests",
-      "completed_at": "2026-12-16T04:10:00Z",
-      "status": "DONE"
-    },
-    {
-      "feature": "e2e-crash-security-and-ui-hardening",
-      "completed_at": "2026-12-16T04:36:00Z",
-      "status": "DONE"
+      "completed_at": "2026-12-16T11:20:00Z"
     }
-  ]
+  ],
+  "updated_at": "2026-12-16T11:45:00Z"
 }

@@ -1,7 +1,7 @@
 [package]
 name = "zhimian-ai-desktop"
 version = "1.6.0"
-description = "智面 AI 纯客户端桌面版（AI 面试官 & 简历工坊，支持自定义加密大模型与 Claude Code / Codex / Pi 本地 AI）"
+description = "ls-agent 本地 AI 编码与学习工作台，支持兼容模型 API 与本地 CLI"
 authors = ["Zhimian AI"]
 edition = "2021"
 

@@ -61,7 +61,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           tagName: v__VERSION__
-          releaseName: 'DevNote Studio v__VERSION__'
+          releaseName: 'ls-agent v__VERSION__'
           releaseBody: '纯客户端跨平台桌面版：包含 macOS Universal (.dmg，兼容 Apple Silicon & Intel) 与 Windows x64 (.exe / .msi)。'
           releaseDraft: false
           prerelease: false
@@ -74,6 +74,6 @@ jobs:
       - name: Upload installer artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: zhimian-ai-${{ matrix.name }}
+          name: ls-agent-${{ matrix.name }}
           path: ${{ matrix.artifact_paths }}
           if-no-files-found: warn

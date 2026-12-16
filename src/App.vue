@@ -862,7 +862,7 @@ onBeforeUnmount(() => {
           >
             <el-icon class="w-7 h-7 shrink-0 rounded-md bg-slate-200/70 text-slate-700" :size="15"><ChatDotRound /></el-icon>
             <span v-if="!sidebarCollapsed" class="font-semibold text-[14px] text-[#1F2937] tracking-tight truncate">
-              DevNote Studio
+              ls-agent
             </span>
           </button>
 

@@ -3,7 +3,7 @@ use super::*;
 use crate::ai_core::{
     runner::{run_streaming, RunResult},
     task_core::{
-        fingerprint, ApprovalTicket, LocalAction, LocalActionRequest, TaskEvent, TaskOwner,
+        fingerprint, AgentTestPhase, ApprovalTicket, LocalAction, LocalActionRequest, TaskEvent, TaskOwner,
         TaskReceipt, TaskRuntime, WorkspaceBinding, WorkspaceTask,
     },
 };
@@ -311,7 +311,7 @@ async fn run_workspace_action<F>(
     runtime: &TaskRuntime,
     db: &DbState,
     request_id: String,
-    owner: Option<TaskOwner>,
+    agent: Option<(TaskOwner, AgentTestPhase)>,
     binding: &WorkspaceBinding,
     request: LocalActionRequest,
     stop: watch::Receiver<bool>,
@@ -323,8 +323,9 @@ where
     F: std::future::Future<Output = bool>,
 {
     let mut prepared = prepare_bound_check(binding, &request)?;
-    let agent_owned = owner.is_some();
-    let mut task = WorkspaceTask::open(runtime, db, request_id, &prepared.action, owner, sink)?;
+    let phase = agent.as_ref().map(|(_, phase)| phase.clone());
+    let agent_owned = phase.is_some();
+    let mut task = WorkspaceTask::open(runtime, db, request_id, &prepared.action, agent, sink)?;
     let needs_approval = prepared.action.approval_required;
     let run_id = task.run_id().to_string();
     if *stop.borrow() {
@@ -372,7 +373,9 @@ where
         });
     }
     if agent_owned {
-        if let Err(reason) = check_agent_workspace_test_policy(&prepared.action) {
+        let checked = check_agent_workspace_test_policy(&prepared.action)
+            .and_then(|()| phase.as_ref().map_or(Ok(()), |phase| phase.validate_edit(&prepared.action)));
+        if let Err(reason) = checked {
             task.finish("rejected", None, false)?;
             return Err(reason);
         }
@@ -449,9 +452,23 @@ pub(crate) struct AgentTestReceipt {
     pub run_id: String,
     pub status: &'static str,
     pub exit_code: Option<i32>,
-    has_stdout: bool,
-    has_stderr: bool,
-    truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    has_stdout: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    has_stderr: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    truncated: Option<bool>,
+}
+
+fn replayed_test_result(receipt: TaskReceipt) -> AgentTestReceipt {
+    let status = match receipt.status.as_str() {
+        "succeeded" => "succeeded", "failed" => "failed", "cancelled" => "cancelled",
+        "denied" => "denied", "rejected" => "rejected", "timeout" => "timeout",
+        // Never interpret in-flight or pre-crash history as an outcome.
+        _ => "unconfirmed",
+    };
+    AgentTestReceipt { run_id: receipt.run_id, status, exit_code: receipt.exit_code,
+        has_stdout: None, has_stderr: None, truncated: None }
 }
 
 pub(crate) async fn run_agent_workspace_test<F>(
@@ -459,6 +476,7 @@ pub(crate) async fn run_agent_workspace_test<F>(
     db: &DbState,
     root: &Path,
     owner: TaskOwner,
+    phase: AgentTestPhase,
     preset: String,
     stop: watch::Receiver<bool>,
     sink: &(dyn Fn(TaskEvent) + Sync),
@@ -477,26 +495,43 @@ where
     };
     let prepared = prepare_bound_check(&binding, &request)?;
     check_agent_workspace_test_policy(&prepared.action)?;
-    let outcome = run_workspace_action(
+    if *stop.borrow() { return Err("测试已取消".into()); }
+    if let Some(receipt) = runtime.exact_agent_replay(db, &owner, &phase, &prepared.action)? {
+        return Ok(replayed_test_result(receipt));
+    }
+    let run = run_workspace_action(
         runtime,
         db,
         format!("turn-tool:{}", owner.tool_call_id),
-        Some(owner),
+        Some((owner.clone(), phase.clone())),
         &binding,
         request,
-        stop,
+        stop.clone(),
         sink,
         |_, action| approve(action),
         |_, _| {},
     )
-    .await?;
+    .await;
+    let outcome = match run {
+        Ok(outcome) => outcome,
+        Err(reason) => {
+            // A concurrent request might have claimed the same phase. Reuse its
+            // ledger receipt rather than granting another approval or spawning.
+            if !*stop.borrow() {
+                if let Some(receipt) = runtime.exact_agent_replay(db, &owner, &phase, &prepared.action)? {
+                    return Ok(replayed_test_result(receipt));
+                }
+            }
+            return Err(reason);
+        }
+    };
     Ok(AgentTestReceipt {
         run_id: outcome.run_id,
         status: outcome.result.status,
         exit_code: outcome.result.exit_code,
-        has_stdout: !outcome.result.stdout.is_empty(),
-        has_stderr: !outcome.result.stderr.is_empty(),
-        truncated: outcome.result.truncated,
+        has_stdout: Some(!outcome.result.stdout.is_empty()),
+        has_stderr: Some(!outcome.result.stderr.is_empty()),
+        truncated: Some(outcome.result.truncated),
     })
 }
 
@@ -504,6 +539,7 @@ pub(crate) async fn confirm_test<R: tauri::Runtime>(
     app: AppHandle<R>,
     action: LocalAction,
     is_agent_test: bool,
+    is_after_edit: bool,
 ) -> bool {
     let (reply, answer) = tokio::sync::oneshot::channel();
     let prompt = format!(
@@ -517,7 +553,7 @@ pub(crate) async fn confirm_test<R: tauri::Runtime>(
     };
     app.dialog()
         .message(prompt)
-        .title("允许在本机运行测试？")
+        .title(if is_after_edit { "允许在本机复测修改？" } else { "允许在本机运行测试？" })
         .kind(MessageDialogKind::Warning)
         .buttons(MessageDialogButtons::OkCancelCustom(
             "仅运行一次".into(),
@@ -546,6 +582,7 @@ pub async fn run_project_check<R: tauri::Runtime>(
     project_dir: String,
     task_id: String,
     preset: String,
+    test_target: Option<TestTarget>,
 ) -> Result<ProjectCheckOutcome, String> {
     if window.label() != "main" {
         return Err("项目任务只能由工作台主窗口运行".into());
@@ -553,16 +590,17 @@ pub async fn run_project_check<R: tauri::Runtime>(
     if !is_local_task_id(&task_id) {
         return Err("无效的任务编号".into());
     }
-    let binding = WorkspaceBinding::selected(Path::new(&project_dir))?;
-    let request = LocalActionRequest {
-        preset,
-        cwd: PathBuf::from(project_dir),
+    let (binding, cwd) = match &test_target {
+        Some(target) => target.resolve(&project_dir, &preset).await?,
+        None => (WorkspaceBinding::selected(Path::new(&project_dir))?, PathBuf::from(&project_dir)),
     };
+    let request = LocalActionRequest { preset: preset.clone(), cwd };
     let (_guard, stop) = register_local_check(&streams, format!("local-check:{task_id}"))?;
     let sink = |event: TaskEvent| {
         let _ = app.emit_to("main", "workspace-task-event", event);
     };
-    run_workspace_action(
+    let mut stale = false;
+    let outcome = run_workspace_action(
         &runtime,
         &db,
         task_id.clone(),
@@ -571,7 +609,15 @@ pub async fn run_project_check<R: tauri::Runtime>(
         request,
         stop,
         &sink,
-        |_, action| confirm_test(app.clone(), action, false),
+        |_, action| async {
+            if !confirm_test(app.clone(), action, false, false).await {
+                return false;
+            }
+            if let Some(target) = &test_target {
+                stale = target.resolve(&project_dir, &preset).await.is_err();
+            }
+            !stale
+        },
         |stderr, bytes| {
             let _ = app.emit_to(
                 "main",
@@ -580,7 +626,8 @@ pub async fn run_project_check<R: tauri::Runtime>(
             );
         },
     )
-    .await
+    .await;
+    if stale { Err(project_targets::STALE.into()) } else { outcome }
 }
 
 #[tauri::command]
@@ -894,6 +941,54 @@ mod tests {
         .await;
         assert!(repeated.unwrap_err().contains("未重复执行"));
         assert_eq!(std::fs::read(root.0.join("counter")).unwrap(), b"x");
+    }
+
+
+    #[tokio::test]
+    async fn changed_after_edit_proof_during_approval_never_executes_and_replays_terminal_receipt() {
+        use crate::ai_core::task_core::SourceEditProof;
+        assert!(crate::ai_engine::resolve_executable("npm").is_some());
+        let root = Fixture(fixture_root());
+        let source = root.0.join("code.mjs");
+        std::fs::write(&source,"export const good = false;").unwrap();
+        std::fs::write(root.0.join("package.json"),r#"{"name":"retest-proof","private":true,"type":"module","scripts":{"test":"node check.mjs"}}"#).unwrap();
+        std::fs::write(root.0.join("check.mjs"),r#"
+import fs from 'node:fs';
+import {good} from './code.mjs';
+fs.appendFileSync('executions','x');
+process.exit(good ? 0 : 2);
+"#).unwrap();
+        let db = fixture_db();
+        let runtime = TaskRuntime::default();
+        let (_tx, stop) = watch::channel(false);
+        let owner = |call: &str| TaskOwner {thread_id:"thread-proof".into(),turn_id:"turn-proof".into(),tool_call_id:call.into()};
+        let events = Mutex::new(Vec::new());
+        let sink = |event: TaskEvent| events.lock().unwrap().push(serde_json::to_value(event).unwrap());
+        let first = run_agent_workspace_test(&runtime,&db,&root.0,owner("first"),AgentTestPhase::Baseline,
+            "npm-test".into(),stop.clone(),&sink,|_|async{true}).await.unwrap();
+        assert_eq!(first.exit_code,Some(2));
+        let before = SourceEditProof::read(&root.0,"code.mjs").unwrap();
+        std::fs::write(&source,"export const good = true;").unwrap();
+        let proof = SourceEditProof::checked(before,SourceEditProof::read(&root.0,"code.mjs").unwrap()).unwrap();
+        let phase = AgentTestPhase::AfterEdit { baseline_run_id:first.run_id, proof };
+        let blocked = run_agent_workspace_test(&runtime,&db,&root.0,owner("after"),phase.clone(),
+            "npm-test".into(),stop.clone(),&sink,|_|async {
+                std::fs::write(&source,"export const good = false;").unwrap();
+                true
+            }).await.unwrap();
+        assert_eq!(blocked.status,"rejected");
+        assert!(blocked.exit_code.is_none() && blocked.has_stdout.is_none());
+        let replay = run_agent_workspace_test(&TaskRuntime::default(),&db,&root.0,owner("after"),phase.clone(),
+            "npm-test".into(),stop.clone(),&|_|panic!("existing run must not emit duplicate events"),
+            |_|async {panic!("existing run must not re-open approval")}).await.unwrap();
+        assert_eq!((replay.status,replay.run_id),("rejected",blocked.run_id));
+        std::fs::write(&source,"export const good = true;").unwrap();
+        assert!(run_agent_workspace_test(&runtime,&db,&root.0,owner("third"),phase,"npm-test".into(),stop,
+            &|_|panic!("third run must not emit events"),|_|async{panic!("third run must not prompt")}).await.is_err());
+        assert_eq!(std::fs::read_to_string(root.0.join("executions")).unwrap(),"x");
+        let events=events.lock().unwrap();
+        assert_eq!(events.iter().filter(|e|e["kind"]=="approval_requested").count(),2);
+        assert_eq!(events.iter().filter(|e|e["kind"]=="process_starting").count(),1);
     }
 
     #[tokio::test]

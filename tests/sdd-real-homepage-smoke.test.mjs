@@ -84,6 +84,9 @@ def run_viewport_check(browser, width, height):
     page.goto(origin + "/", wait_until="domcontentloaded", timeout=30000)
     page.wait_for_selector("textarea", timeout=15000)
     page.wait_for_timeout(600)
+    expect(page).to_have_title("ls-agent")
+    if width >= 1024:
+        expect(page.locator("#workspace-sidebar").get_by_role("button", name="返回当前对话")).to_have_text("ls-agent")
     composer = page.locator("textarea").first
     composer_visible = composer.is_visible() & composer.evaluate("(e) => { const b=e.getBoundingClientRect(); return b.top>=0 && b.bottom<=innerHeight && b.right<=innerWidth; }")
     empty_heading = page.get_by_role("heading", name="有什么我可以帮你的？")
@@ -177,6 +180,7 @@ with sync_playwright() as p:
         pp = phone.new_page()
         pp.goto(origin + "/", wait_until="domcontentloaded", timeout=30000)
         pp.get_by_title("展开导航侧边栏").click()
+        expect(pp.locator("#workspace-sidebar").get_by_text("ls-agent", exact=True)).to_be_visible()
         more = pp.get_by_role("button", name="更多", exact=True)
         more.click()
         extension = pp.get_by_role("menuitem", name="管理扩展", exact=True)

@@ -679,7 +679,7 @@ async fn handle_connection(mut stream: TcpStream, app: Arc<AppHandle>) -> Result
                 "收到空消息。可发送 /projects 查看项目、/project <序号或名称> 切换项目、/sessions 查看会话、/status 查看当前状态。".to_string()
             } else if lower_cmd == "/projects" || lower_cmd == "/list" {
                 if projects.is_empty() {
-                    "当前暂无项目，请先在 DevNote Studio 桌面端创建项目，或发送 /general 进入自由对话。".to_string()
+                    "当前暂无项目，请先在 ls-agent 桌面端创建项目，或发送 /general 进入自由对话。".to_string()
                 } else {
                     let lines: Vec<String> = projects
                         .iter()
@@ -849,7 +849,7 @@ async fn handle_connection(mut stream: TcpStream, app: Arc<AppHandle>) -> Result
                     .unwrap_or_default();
 
                 let sys_prompt = format!(
-                    "你是 DevNote Studio 的 IM 智能助手，当前正在通过 {channel} 响应用户消息。\n\
+                    "你是 ls-agent 的 IM 智能助手，当前正在通过 {channel} 响应用户消息。\n\
                     绑定项目：{proj_name}（角色：{proj_role}）\n\
                     项目文档目录：{}\n\
                     请用简洁、准确的中文直接回答用户问题。",
@@ -933,7 +933,7 @@ async fn handle_connection(mut stream: TcpStream, app: Arc<AppHandle>) -> Result
                 "id": format!("im-out-{}", chrono::Utc::now().timestamp_millis()),
                 "channel": channel,
                 "direction": "outbound",
-                "senderId": "DevNote Bot",
+                "senderId": "ls-agent",
                 "projectId": bound_project_id,
                 "sessionId": bound_session_id,
                 "text": reply,
@@ -1193,6 +1193,9 @@ async fn dispatch_command(app: &AppHandle, cmd: &str, args: Value) -> Result<Val
             .await,
         ),
         "project_chat_workspace" => {
+            if args.get("agentTarget").is_some_and(|v| !v.is_null()) {
+                return Err("任务仓库只能在桌面主窗口选择".into());
+            }
             let docs_snapshot = serde_json::from_value(args.get("docsSnapshot").cloned().unwrap_or(json!([])))
                 .map_err(|e| e.to_string())?;
             let history = serde_json::from_value(args.get("history").cloned().unwrap_or(json!([])))
@@ -1242,6 +1245,7 @@ async fn dispatch_command(app: &AppHandle, cmd: &str, args: Value) -> Result<Val
                     post_edit_hook,
                     active_plan_context,
                     sdd_phase_hint,
+                    None,
                     false, // raw HTTP does not gain a desktop local-task authority
                 )
                 .await,

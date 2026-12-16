@@ -21,10 +21,13 @@ import {
   Setting,
   Upload,
 } from '@element-plus/icons-vue';
-import type { UnlistenFn } from '@tauri-apps/api/event';
+import { listen, type UnlistenFn } from '@tauri-apps/api/event';
+import { createAgentRunEvidence, type AgentRun } from '../utils/agentRunEvidence';
 import MarkdownWithMermaid from '../components/MarkdownWithMermaid.vue';
 import ToolActivityTimeline from '../components/ToolActivityTimeline.vue';
 import ToolApprovalCard from '../components/ToolApprovalCard.vue';
+import TaskRepoPicker from '../components/TaskRepoPicker.vue';
+import type { AgentTarget } from '../api/tauri';
 import ModelSwitcher from '../components/ModelSwitcher.vue';
 import MemorySkillsModal from '../components/MemorySkillsModal.vue';
 import MultiEngineTeamModal from '../components/MultiEngineTeamModal.vue';
@@ -427,6 +430,11 @@ function handleEngineSwitched(payload: {
   providerId: number;
   modelName?: string;
 }) {
+  if (taskTarget.value) {
+    pendingHandoffPacket.value = '';
+    pendingHandoffNotice.value = '';
+    return;
+  }
   if (!messages.value.length) return;
   const packet = buildSeamlessHandoffPacket({
     fromEngine: payload.fromName,
@@ -443,6 +451,10 @@ function handleEngineSwitched(payload: {
 
 async function handleLaunchTeam(payload: { task: string; stages: MultiEngineStageConfig[] }) {
   if (runningTeamPipeline.value || sending.value) return;
+  if (taskTarget.value) {
+    ElMessage.info('多引擎流水线不能使用任务仓库，请先退出单仓任务');
+    return;
+  }
   const originalProviderId = activeProvider.value?.id ?? null;
   const originalModelName = activeProvider.value?.modelName || undefined;
   const proj = activeProject.value;
@@ -493,7 +505,7 @@ async function handleLaunchTeam(payload: { task: string; stages: MultiEngineStag
       runStage: async (_stage, stagePrompt) => {
         const assembled = buildCacheFriendlyPrompt({
           sessionId: sessionKey,
-          stableSystemCore: '你是 DevNote Studio 多引擎协同流水线中的专家节点，请严格履行本阶段职责并输出清晰 Markdown。',
+          stableSystemCore: '你是 ls-agent 多引擎协同流水线中的专家节点，请严格履行本阶段职责并输出清晰 Markdown。',
           frozenMemoryText: frozenSnap.combinedPrompt,
           skillCatalogText: [skillCatalog, mcpCatalog].filter(Boolean).join('\n\n'),
           frozenProjectAnchor: proj ? `项目：${proj.name}` : '',
@@ -551,7 +563,10 @@ async function handleLaunchTeam(payload: { task: string; stages: MultiEngineStag
 // ---- 三模式（聊天 / 工作 / 学习）与权限状态 ----
 const activeMode = ref<AssistantMode>(getDefaultAssistantMode(Boolean(props.projectId)));
 const permissionMode = ref<PermissionMode>(loadPermissionMode() === 'plan' ? 'plan' : 'ask');
-const visiblePermissions = PERMISSION_MODES.filter(p => p.id !== 'bypass');
+const taskTarget = ref<AgentTarget | null>(null);
+const visiblePermissions = computed(() => PERMISSION_MODES.filter(p =>
+  p.id !== 'bypass' && (!taskTarget.value || p.id === 'ask' || p.id === 'plan'),
+));
 
 const activeModeMeta = computed(
   () => ASSISTANT_MODES.find((m) => m.id === activeMode.value) || ASSISTANT_MODES[0],
@@ -597,6 +612,10 @@ function selectMode(mode: AssistantMode): boolean {
 }
 
 function selectPermission(mode: PermissionMode) {
+  if (taskTarget.value && mode !== 'ask' && mode !== 'plan') {
+    ElMessage.info('单仓任务仅支持逐次审批或只读');
+    return;
+  }
   permissionMode.value = mode;
   savePermissionMode(mode === 'plan' ? 'plan' : 'ask');
   const meta = PERMISSION_MODES.find((p) => p.id === mode);
@@ -741,13 +760,61 @@ const projectPanel = ref<InstanceType<typeof ProjectCheckPanel> | null>(null);
 const sessionDrafts = new Map<string, string>();
 // Invalidate reads even if the user comes back to A before A's dialog/IPC resolves.
 let workspaceEpoch = 0;
+const agentRuns = ref<AgentRun[]>([]);
+let agentEvidence: ReturnType<typeof createAgentRunEvidence> | null = null;
+let unlistenAgentEvidence: UnlistenFn | undefined;
+let agentEvidenceDisposed = false;
+const agentEvidenceReady = isTauriRuntime()
+  ? listen<unknown>('workspace-task-event', ({ payload }) => {
+      if (agentEvidence?.receive(payload)) agentRuns.value = agentEvidence.rows();
+    }).then((off) => {
+      if (agentEvidenceDisposed) off();
+      else unlistenAgentEvidence = off;
+    }).catch(() => { /* Local evidence is optional; never fall back to web events. */ })
+  : Promise.resolve();
+
+function clearAgentEvidence() {
+  agentEvidence = null;
+  agentRuns.value = [];
+}
+onBeforeUnmount(() => {
+  agentEvidenceDisposed = true;
+  clearAgentEvidence();
+  unlistenAgentEvidence?.();
+});
 watch([currentSessionKey, activeRepoDir], () => {
+  if (taskTarget.value && sending.value) void stopStreaming();
+  taskTarget.value = null;
   workspaceEpoch++;
+  clearAgentEvidence();
   attachments.value = [];
   pendingImages.value = [];
   mentionAttachments.value = [];
   workspaceFilesCache.value = [];
 }, { flush: 'sync' });
+
+function changeTaskRepo(target: AgentTarget | null) {
+  if (sending.value || runningTeamPipeline.value) return;
+  workspaceEpoch++;
+  taskTarget.value = target;
+  if (target) {
+    pendingHandoffPacket.value = '';
+    pendingHandoffNotice.value = '';
+  }
+  if (target && permissionMode.value !== 'plan') permissionMode.value = 'ask';
+  clearAgentEvidence();
+  // An old @file or @git-diff reference must not follow a repo switch.
+  mentionAttachments.value = [];
+  workspaceFilesCache.value = [];
+}
+
+function taskRouteReady() {
+  if (!taskTarget.value) return true;
+  if (isTauriRuntime() && activeProject.value?.projectDir && activeMode.value === 'work'
+      && activeProvider.value?.providerType === 'openai_api') return true;
+  ElMessage.warning('单仓任务仅支持内置编码引擎。请切回或明确退出单仓任务。');
+  return false;
+}
 
 function captureWorkspace() {
   const epoch = workspaceEpoch;
@@ -769,16 +836,16 @@ watch(currentSessionKey, (session, previous) => {
 
 const activeAtState = computed(() => extractTrailingAtQuery(inputText.value));
 const mentionCandidates = computed<MentionCandidate[]>(() => {
-  if (!activeAtState.value.active) return [];
+  if (taskTarget.value || !activeAtState.value.active) return [];
   return filterMentionCandidates(activeAtState.value.query, workspaceFilesCache.value, Boolean(activeRepoDir.value), 12);
 });
 const mentionMenuVisible = computed(
   () => activeAtState.value.active && mentionCandidates.value.length > 0,
 );
 
-watch([activeRepoDir, currentSessionKey], async ([dir]) => {
+watch([activeRepoDir, currentSessionKey, taskTarget], async ([dir]) => {
   const stillHere = captureWorkspace();
-  if (!dir) {
+  if (!dir || taskTarget.value) {
     workspaceFilesCache.value = [];
     return;
   }
@@ -811,6 +878,7 @@ const contextBreakdown = computed(() => {
 });
 
 async function selectMentionCandidate(cand: MentionCandidate) {
+  if (taskTarget.value) return;
   const stillHere = captureWorkspace();
   const at = activeAtState.value;
   if (at.active) {
@@ -1586,7 +1654,7 @@ function persistSessionExtra(
 }
 
 const activeSessionPlan = computed<SessionPlanState | null>(
-  () => currentSession.value?.activePlan || null,
+  () => taskTarget.value ? null : currentSession.value?.activePlan || null,
 );
 
 const hasUnfinishedActivePlan = computed(() => {
@@ -1625,16 +1693,18 @@ async function handleSubmitClarification(
   block: PlanQuestionsBlock,
   payload: { answers: Record<string, string[]>; note: string },
 ) {
+  if (taskTarget.value) return;
   const prompt = buildClarificationSubmitPrompt(block.questions, payload.answers, payload.note);
   await sendMessage(prompt);
 }
 
 function handleUpdateSessionPlan(plan: SessionPlanState) {
-  if (!currentSession.value) return;
+  if (taskTarget.value || !currentSession.value) return;
   persistSessionExtra(currentNamespace.value, currentSession.value.id, { activePlan: plan });
 }
 
 async function handleApprovePlan(payload: { plan: SessionPlanState; permission: 'accept_edits' | 'ask' }) {
+  if (taskTarget.value) return;
   if (currentSession.value) {
     persistSessionExtra(currentNamespace.value, currentSession.value.id, { activePlan: payload.plan });
   }
@@ -1648,6 +1718,7 @@ async function handleApprovePlan(payload: { plan: SessionPlanState; permission: 
 }
 
 async function handleResumePlan(plan: SessionPlanState) {
+  if (taskTarget.value) return;
   if (permissionMode.value === 'plan') {
     selectPermission(plan.approvedPermission || 'accept_edits');
   }
@@ -1777,12 +1848,15 @@ async function handleSend() {
     }
   }
 
+  if (!taskRouteReady()) return;
   inputText.value = '';
   await sendMessage(raw || '请分析我上传的图片内容。', raw);
 }
 
 async function sendMessage(text: string, directVisualRequest = '') {
   if ((!text.trim() && pendingImages.value.length === 0) || sending.value || runningTeamPipeline.value) return;
+  if (!taskRouteReady()) return;
+  const selectedRepo = taskTarget.value ? { ...taskTarget.value } : null;
   const targetNamespace = currentNamespace.value;
   const targetSessionId = currentSession.value?.id || props.sessionId || 'default';
   const targetSessionKey = `${targetNamespace}:${targetSessionId}`;
@@ -1793,7 +1867,8 @@ async function sendMessage(text: string, directVisualRequest = '') {
   const targetPermission = turn.permissionMode;
   const turnToken = targetSessionKey + ':run:' + Array.from(crypto.getRandomValues(new Uint32Array(4)), n => n.toString(16).padStart(8, '0')).join('');
   const targetDir = turn.directory;
-  const interrupted = () => cancelledTurnTokens.has(turnToken) || currentSessionKey.value !== targetSessionKey || activeRepoDir.value !== targetDir;
+  const turnWorkspaceEpoch = workspaceEpoch;
+  const interrupted = () => turnWorkspaceEpoch !== workspaceEpoch || cancelledTurnTokens.has(turnToken) || currentSessionKey.value !== targetSessionKey || activeRepoDir.value !== targetDir;
   sending.value = true;
   stopping.value = false;
   activeTurnToken.value = turnToken;
@@ -1840,6 +1915,7 @@ async function sendMessage(text: string, directVisualRequest = '') {
     cancelledTurnTokens.delete(turnToken);
     return;
   }
+  clearAgentEvidence();
   void scrollToBottom();
 
   const payloadAttachments = [...attachments.value];
@@ -1917,7 +1993,7 @@ async function sendMessage(text: string, directVisualRequest = '') {
     const assembled = buildCacheFriendlyPrompt({
       sessionId: targetSessionKey,
       stableSystemCore:
-        '你是 DevNote Studio 助手。当用户明确告知个人习惯/编码规范或长期事实时，可在回复末尾附带 <memory_update target="user|memory" op="add">简洁要点</memory_update> 沉淀记忆。',
+        '你是 ls-agent 助手。当用户明确告知个人习惯/编码规范或长期事实时，可在回复末尾附带 <memory_update target="user|memory" op="add">简洁要点</memory_update> 沉淀记忆。',
       frozenMemoryText: frozenSnap.combinedPrompt,
       skillCatalogText: [skillCatalog, mcpCatalog].filter(Boolean).join('\n\n'),
       frozenProjectAnchor: proj ? `项目：${proj.name}` : '',
@@ -1937,28 +2013,38 @@ async function sendMessage(text: string, directVisualRequest = '') {
 
     const dirs: string[] = [];
     if (proj?.projectDir) dirs.push(proj.projectDir);
-    for (const d of extraProjectDirs.value) {
+    for (const d of selectedRepo ? [] : extraProjectDirs.value) {
       if (!dirs.includes(d)) dirs.push(d);
     }
 
+    if (isTauriRuntime() && targetMode === 'work' && targetPermission !== 'plan' && dirs.length) {
+      await agentEvidenceReady;
+      if (interrupted()) throw new Error('__STREAM_CANCELLED__');
+      if (!agentEvidenceDisposed && turnWorkspaceEpoch === workspaceEpoch) {
+        agentEvidence = createAgentRunEvidence(targetSessionKey, turnToken);
+      }
+    }
     const reply = await tauriApi.projectChatWorkspaceWithOutcome({
       projectId: proj?.id || GENERAL_CHAT_NAMESPACE,
       sessionId: turnToken,
       projectName: proj?.name || '个人 AI 助手',
       projectRole: proj?.role || '开发者',
-      directoryTree: proj
+      directoryTree: !selectedRepo && proj
         ? proj.docs.map((d) => formatDocFullPath(d)).join('\n')
         : '',
-      activeDocPath: activeDoc.value ? formatDocFullPath(activeDoc.value) : '',
-      activeDocContent: activeDoc.value?.content || '',
-      docsSnapshot: proj
+      activeDocPath: !selectedRepo && activeDoc.value ? formatDocFullPath(activeDoc.value) : '',
+      activeDocContent: selectedRepo ? '' : activeDoc.value?.content || '',
+      docsSnapshot: !selectedRepo && proj
         ? proj.docs.slice(0, 12).map((d) => ({ path: formatDocFullPath(d), content: d.content }))
         : [],
-      contextSummary: currentSession.value?.contextSummary || null,
-      learningAnchor: proj ? buildLearningAnchorText(proj) : null,
-      history: historyTurns,
-      userMessage: [assembled.stablePrefix, assembled.dynamicTail].filter(Boolean).join('\n\n'),
+      contextSummary: selectedRepo ? null : currentSession.value?.contextSummary || null,
+      learningAnchor: !selectedRepo && proj ? buildLearningAnchorText(proj) : null,
+      // The conversation remains visible, but old results and plans from another
+      // repository are not automatically replayed in a newly scoped task.
+      history: selectedRepo ? [] : historyTurns,
+      userMessage: selectedRepo ? text.trim() : [assembled.stablePrefix, assembled.dynamicTail].filter(Boolean).join('\n\n'),
       projectPaths: dirs.length ? dirs : null,
+      agentTarget: selectedRepo,
       attachments: payloadAttachments.length ? payloadAttachments : null,
       thinkingLevel: activeModelCapability.value.supportsThinking ? selectedThinkingLevel.value : 'off',
       maxOutputTokens: activeModelCapability.value.maxOutputTokens,
@@ -1966,20 +2052,20 @@ async function sendMessage(text: string, directVisualRequest = '') {
       assistantMode: targetMode,
       responseVisualIntent: visualIntent,
       permissionMode: targetPermission,
-      enabledRuleFiles: projectRuleFiles.value.length ? enabledRuleFileNames.value : null,
+      enabledRuleFiles: !selectedRepo && projectRuleFiles.value.length ? enabledRuleFileNames.value : null,
       postEditHook:
-        proj?.postEditHookEnabled && proj?.postEditHookCommand?.trim()
+        !selectedRepo && proj?.postEditHookEnabled && proj?.postEditHookCommand?.trim()
           ? proj.postEditHookCommand.trim()
           : null,
-      activePlanContext: buildActivePlanContextString(currentSession.value?.activePlan) || null,
-      sddPhaseHint: buildSddPhaseHint(projectSddState.value) || null,
+      activePlanContext: selectedRepo ? null : buildActivePlanContextString(currentSession.value?.activePlan) || null,
+      sddPhaseHint: selectedRepo ? null : buildSddPhaseHint(projectSddState.value) || null,
     });
 
     if (interrupted()) throw new Error('__STREAM_CANCELLED__');
     const rawReply = reply.text;
     const truncated = reply.finishReason === 'length';
     const memExtracted = extractMemoryUpdates(rawReply || streamingReply.value);
-    if (!truncated && memExtracted.updates.length > 0) {
+    if (!selectedRepo && !truncated && memExtracted.updates.length > 0) {
       applyMemoryUpdates(memExtracted.updates);
       ElMessage.success(`Hermes 已自动沉淀 ${memExtracted.updates.length} 条长期记忆（新会话生效以保护缓存）`);
     }
@@ -1987,22 +2073,22 @@ async function sendMessage(text: string, directVisualRequest = '') {
     const parsed = parseWorkspaceReply(memExtracted.cleanText);
 
     // 同步学习大纲与阶段小结（仅在项目文件夹内持久化）
-    if (!truncated && proj && parsed.learningOutline?.length) {
+    if (!selectedRepo && !truncated && proj && parsed.learningOutline?.length) {
       upsertProjectLearningOutline(proj.id, parsed.learningOutline, parsed.learningOutlineReplace);
       refreshProjectData();
       emit('projects-updated');
     }
-    if (!truncated && proj && parsed.learningSummary) {
+    if (!selectedRepo && !truncated && proj && parsed.learningSummary) {
       addProjectLearningSummary(proj.id, parsed.learningSummary);
       refreshProjectData();
       emit('projects-updated');
     }
 
     const finalRawText = rawReply || streamingReply.value || '';
-    const parsedPlan = truncated ? null : parseExecutionPlanBlock(finalRawText);
+    const parsedPlan = selectedRepo || truncated ? null : parseExecutionPlanBlock(finalRawText);
     if (parsedPlan) {
       persistSessionExtra(targetNamespace, targetSessionId, { activePlan: parsedPlan });
-    } else if (!truncated) {
+    } else if (!selectedRepo && !truncated) {
       const progressUpdates = parsePlanProgressTags(finalRawText);
       const latestSession = loadChatSessions(targetNamespace, DEFAULT_ASSISTANT_GREETING).sessions.find(
         (s) => s.id === targetSessionId,
@@ -2012,7 +2098,7 @@ async function sendMessage(text: string, directVisualRequest = '') {
         persistSessionExtra(targetNamespace, targetSessionId, { activePlan: updatedPlan });
       }
     }
-    if (activeRepoDir.value) {
+    if (!selectedRepo && activeRepoDir.value) {
       void refreshProjectSddState();
     }
 
@@ -2024,7 +2110,7 @@ async function sendMessage(text: string, directVisualRequest = '') {
     };
 
     // 依据 4 档权限模式决定动作预览 vs 自动应用（delete_doc 永远不自动放行）
-    if (!truncated && targetMode === 'work' && proj && parsed.actions.length > 0 && targetPermission !== 'plan') {
+    if (!selectedRepo && !truncated && targetMode === 'work' && proj && parsed.actions.length > 0 && targetPermission !== 'plan') {
       if (shouldAutoApplyActions(targetPermission, parsed.actions)) {
         const applied = applyProjectAiActions(proj.id, parsed.actions);
         if (applied) {
@@ -2074,6 +2160,10 @@ async function sendMessage(text: string, directVisualRequest = '') {
     if (unlistenAct) unlistenAct();
     if (unlistenApproval) unlistenApproval();
     if (unlistenUsage) unlistenUsage();
+    if (agentEvidence && turnWorkspaceEpoch === workspaceEpoch && activeTurnToken.value === turnToken) {
+      agentEvidence.endTurn();
+      agentRuns.value = agentEvidence.rows();
+    }
     pendingToolApproval.value = null;
     sending.value = false;
     activeStreamSessionKey.value = null;
@@ -2470,6 +2560,7 @@ async function handleSaveHarnessPolicy(payload: { settingsJson: string; hooksJso
         ref="projectPanel"
         :directory="activeRepoDir"
         :session-key="currentSessionKey"
+        :agent-runs="agentRuns"
         :disabled="permissionMode === 'plan'"
         @pick="bindLocalProjectDir"
       />
@@ -2477,7 +2568,7 @@ async function handleSaveHarnessPolicy(payload: { settingsJson: string; hooksJso
       <WorkspaceMessageList container-class="flex-1 min-h-0 flex flex-col">
       <!-- 无感引擎切换交接提示条 -->
       <div
-        v-if="pendingHandoffNotice"
+        v-if="!taskTarget && pendingHandoffNotice"
         class="px-5 py-1.5 bg-[#336699]/8 border-b border-[#336699]/20 flex items-center justify-between text-xs text-slate-700 shrink-0"
       >
         <span>已无感切换引擎：<strong>{{ pendingHandoffNotice }}</strong>，下条消息将自动附带紧凑交接上下文。</span>
@@ -2628,7 +2719,7 @@ async function handleSaveHarnessPolicy(payload: { settingsJson: string; hooksJso
                 </p>
 
                 <PlanModeCard
-                  v-if="getMessagePlanQuestions(msg.content) || getMessageExecutionPlan(msg.content)"
+                  v-if="!taskTarget && (getMessagePlanQuestions(msg.content) || getMessageExecutionPlan(msg.content))"
                   :questions-block="getMessagePlanQuestions(msg.content)"
                   :plan="getMessageExecutionPlan(msg.content)"
                   :disabled="sending || msg.cancelled || msg.finishReason === 'length'"
@@ -2771,7 +2862,7 @@ async function handleSaveHarnessPolicy(payload: { settingsJson: string; hooksJso
                 <div v-else-if="!streamingPlan.questions" class="text-xs text-slate-400">
                   {{ streamingPlan.pending ? '正在整理需要确认的选项…' : '正在思考并组织回答…' }}
                 </div>
-                <PlanModeCard v-if="streamingPlan.questions" :questions-block="streamingPlan.questions" disabled />
+                <PlanModeCard v-if="!taskTarget && streamingPlan.questions" :questions-block="streamingPlan.questions" disabled />
                 <div v-if="streamingView.liveHints.length" class="mt-3 pt-2 border-t border-slate-100 flex flex-wrap gap-1.5">
                   <span
                     v-for="hint in streamingView.liveHints"
@@ -2886,6 +2977,15 @@ async function handleSaveHarnessPolicy(payload: { settingsJson: string; hooksJso
             </div>
           </div>
 
+          <TaskRepoPicker
+            v-if="isTauriRuntime() && activeProject?.projectDir && (taskTarget || (activeMode === 'work' && activeProvider?.providerType === 'openai_api'))"
+            :key="JSON.stringify([currentSessionKey, activeRepoDir])"
+            :project="activeProject.projectDir"
+            :selected="taskTarget"
+            :read-only="permissionMode === 'plan'"
+            :disabled="sending || runningTeamPipeline"
+            @choose="changeTaskRepo"
+          />
           <!-- 已挂载附件 / @ 引用 / 目录条 -->
           <div v-if="attachments.length || mentionAttachments.length || extraProjectDirs.length" class="flex flex-wrap gap-1.5 mb-2">
             <span
@@ -2906,7 +3006,7 @@ async function handleSaveHarnessPolicy(payload: { settingsJson: string; hooksJso
               <button type="button" class="text-slate-400 hover:text-slate-700 cursor-pointer" @click="attachments.splice(idx, 1)">×</button>
             </span>
             <span
-              v-for="(dir, idx) in extraProjectDirs"
+              v-for="(dir, idx) in taskTarget ? [] : extraProjectDirs"
               :key="`dir-${idx}`"
               class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white border border-slate-200 text-xs text-slate-700"
             >
@@ -3332,7 +3432,9 @@ async function handleSaveHarnessPolicy(payload: { settingsJson: string; hooksJso
     <GitWorkspaceDrawer
       :key="JSON.stringify([currentSessionKey, activeRepoDir])"
       v-model="gitDrawerVisible"
+      :project-id="activeProject?.id || ''"
       :repo-dir="activeRepoDir"
+      :test-summaries="projectPanel?.testSummaries"
       @switch-worktree="handleSwitchWorktreeDir"
     />
 

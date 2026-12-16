@@ -238,7 +238,7 @@ const navTabs: Array<{ key: SettingsTabKey; label: string; desc: string }> = [
         </div>
         <div>
           <div class="text-base font-bold text-slate-900 leading-tight">应用设置</div>
-          <div class="text-[11px] text-slate-500 mt-0.5">DevNote Studio · 大模型引擎、本地 Web 访问与在线更新</div>
+          <div class="text-[11px] text-slate-500 mt-0.5">ls-agent · 大模型引擎、本地 Web 访问与在线更新</div>
         </div>
       </div>
     </template>
@@ -393,7 +393,7 @@ const navTabs: Array<{ key: SettingsTabKey; label: string; desc: string }> = [
           <div class="rounded-2xl border border-slate-200/80 bg-slate-50/60 p-5 flex flex-wrap items-center justify-between gap-4">
             <div>
               <div class="text-xs text-slate-500">当前桌面端版本</div>
-              <div class="text-lg font-bold text-slate-900 font-mono mt-0.5">DevNote Studio v{{ appVersion }}</div>
+              <div class="text-lg font-bold text-slate-900 font-mono mt-0.5">ls-agent v{{ appVersion }}</div>
               <div v-if="updateInfo?.hasUpdate" class="text-xs text-emerald-700 font-medium mt-1">
                 发现新版本 v{{ updateInfo.latestVersion }}（{{ updateInfo.releaseName }}）
               </div>

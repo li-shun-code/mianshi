@@ -1,6 +1,8 @@
 import { invoke as tauriInvoke } from '@tauri-apps/api/core';
 import { listen as tauriListen, type UnlistenFn } from '@tauri-apps/api/event';
 import { open, save } from '@tauri-apps/plugin-dialog';
+import type { ReviewResult, ReviewPatch } from '../utils/gitReview';
+import type { TargetList, TestTarget } from '../utils/projectChecks';
 import { sanitizeForIpc } from '../utils/unicodeSanitizer';
 
 export function isTauriRuntime(): boolean {
@@ -63,6 +65,7 @@ async function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T
   if (isTauriRuntime()) {
     return tauriInvoke<T>(cmd, safeArgs);
   }
+  if (args?.agentTarget != null) throw new Error('任务仓库仅支持桌面主窗口');
   const resp = await fetch(`/api/invoke/${encodeURIComponent(cmd)}`, {
     method: 'POST',
     headers: buildWebAuthHeaders({ 'Content-Type': 'application/json' }),
@@ -339,6 +342,7 @@ export interface SimpleChatTurn {
 }
 
 export interface ProjectCheckResult {
+  runId?: string;
   status: 'succeeded' | 'failed' | 'timeout' | 'cancelled';
   exitCode: number | null;
   stdout: string;
@@ -427,6 +431,11 @@ export function isStreamCancelled(err: unknown): boolean {
   return String(err).includes(STREAM_CANCELLED_ERR);
 }
 
+export interface AgentTarget {
+  root: string;
+  revision: string;
+}
+
 const callWorkspaceChat = (params: {
     projectId: string;
     projectName: string;
@@ -440,6 +449,7 @@ const callWorkspaceChat = (params: {
     history: SimpleChatTurn[];
     userMessage: string;
     projectPaths?: string[] | null;
+    agentTarget?: AgentTarget | null;
     attachments?: ChatAttachmentInput[] | null;
     thinkingLevel?: string | null;
     maxOutputTokens?: number | null;
@@ -466,6 +476,7 @@ const callWorkspaceChat = (params: {
       history: params.history,
       userMessage: params.userMessage,
       projectPaths: params.projectPaths ?? null,
+      agentTarget: params.agentTarget ?? null,
       attachments: params.attachments ?? null,
       thinkingLevel: params.thinkingLevel ?? null,
       maxOutputTokens: params.maxOutputTokens ?? null,
@@ -486,8 +497,12 @@ export const tauriApi = {
   // Never forward a local task to the remote web API.
   onProjectCheckOutput: (cb: (payload: { taskId: string; stderr: boolean; bytes: number[] }) => void) =>
     tauriListen<{ taskId: string; stderr: boolean; bytes: number[] }>('project-check-output', ev => cb(ev.payload)),
-  runProjectCheck: (projectDir: string, taskId: string, preset: string) =>
-    tauriInvoke<ProjectCheckResult>('run_project_check', { projectDir, taskId, preset }),
+  projectAgentTargets: (projectDir: string) =>
+    tauriInvoke<{ targets: AgentTarget[]; limited: boolean; skipped: number }>('project_agent_targets', { projectDir }),
+  projectTestTargets: (projectDir: string, preset: string) =>
+    tauriInvoke<TargetList>('project_test_targets', { projectDir, preset }),
+  runProjectCheck: (projectDir: string, taskId: string, preset: string, testTarget?: TestTarget) =>
+    tauriInvoke<ProjectCheckResult>('run_project_check', { projectDir, taskId, preset, testTarget }),
   cancelAiStream: (streamKey: string) => invoke<boolean>('cancel_ai_stream', { streamKey }),
 
   // AI Providers & Local CLIs
@@ -968,6 +983,11 @@ export const tauriApi = {
   },
 
   // Module A: Git Workspace (Diff / Checkpoint / Worktree) & @Mentions
+  // Review snapshots stay on the desktop. No web relay, command strings or model context.
+  gitReviewIndex: (source: string, children: boolean) =>
+    tauriInvoke<ReviewResult>('git_review_index', sanitizeForIpc({ source, children })),
+  gitReviewPatch: (ticket: string, row: number) =>
+    tauriInvoke<ReviewPatch>('git_review_patch', { ticket, row }),
   gitWorkspaceStatus: (repoDir: string) =>
     invoke<{
       isGitRepo: boolean;

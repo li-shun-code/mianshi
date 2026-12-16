@@ -1,4 +1,4 @@
-# DevNote Studio Glossary
+# ls-agent Glossary
 
 Personal technical workspace for organizing software projects, unified AI coding/documentation workflows, architecture diagrams, and reusable engineering knowledge.
 

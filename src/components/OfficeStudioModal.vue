@@ -484,7 +484,7 @@ const transformActions: Array<{ action: OfficeTransformAction; label: string; de
 const DEFAULT_TEMPLATES: Record<'pptx' | 'docx' | 'xlsx', object> = {
   pptx: {
     title: '2026 项目架构与业务进展汇报',
-    subtitle: '纯本地零云端依赖方案 · DevNote Studio',
+    subtitle: '纯本地零云端依赖方案 · ls-agent',
     theme: 'steel',
     slides: [
       {
@@ -529,7 +529,7 @@ const DEFAULT_TEMPLATES: Record<'pptx' | 'docx' | 'xlsx', object> = {
   },
   docx: {
     title: '项目技术方案与实施报告',
-    subtitle: 'DevNote Studio 纯本地导出',
+    subtitle: 'ls-agent 纯本地导出',
     blocks: [
       { type: 'heading', level: 1, text: '一、背景与建设目标' },
       { type: 'paragraph', text: '本方案旨在构建纯本地、零云端依赖的多模型能力管理与办公文档处理体系，满足日常汇报、方案撰写与数据分析需求。' },

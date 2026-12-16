@@ -19,6 +19,7 @@ use tauri::Manager;
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .manage(commands::ReviewRegistry::default())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
         .setup(|app| {
@@ -44,6 +45,8 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::cancel_ai_stream,
             commands::run_project_check,
+            commands::project_test_targets,
+            commands::project_agent_targets,
             commands::get_workspace_task_receipt,
             commands::respond_tool_approval,
             commands::detect_local_ai_clis,
@@ -68,6 +71,8 @@ pub fn run() {
             commands::test_ssh_host,
             commands::run_ssh_command,
             commands::deploy_project_via_ssh,
+            commands::git_review_index,
+            commands::git_review_patch,
             commands::git_workspace_status,
             commands::git_file_diff,
             commands::git_create_checkpoint,
@@ -149,5 +154,5 @@ pub fn run() {
             commands::save_project_settings_and_hooks,
         ])
         .run(tauri::generate_context!())
-        .expect("error while running Zhimian AI Desktop application");
+        .expect("error while running ls-agent");
 }

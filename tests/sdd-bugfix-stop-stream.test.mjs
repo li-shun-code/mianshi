@@ -52,8 +52,8 @@ test('run_openai_tool_agent wraps async tool execution and subagent join_all in 
   const agentBlock = aiEngineRs.slice(agentIdx, agentEnd);
   assert.match(
     agentBlock,
-    /tokio::select!\s*\{[\s\S]{0,220}wait_cancelled\(&mut cancel_rx\)[\s\S]{0,260}execute_async_agent_tool\(/,
-    'execute_async_agent_tool must be cancellable via tokio::select! + wait_cancelled',
+    /tokio::select!\s*\{[\s\S]{0,220}wait_cancelled\(&mut cancel_rx\)[\s\S]{0,260}execute_async_agent_tool_with_edit_proof\(/,
+    'execute_async_agent_tool_with_edit_proof must be cancellable via tokio::select! + wait_cancelled',
   );
   assert.match(
     agentBlock,

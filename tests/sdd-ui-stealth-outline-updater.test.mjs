@@ -10,15 +10,21 @@ function readFile(relPath) {
   return __readMod(ROOT, relPath);
 }
 
-test('Req 1: App title & brand use neutral English name DevNote Studio without 面试', () => {
+test('Req 1: App title & brand use neutral English name ls-agent without 面试', () => {
   const indexHtml = readFile('index.html');
   const tauriConf = readFile('src-tauri/tauri.conf.json');
   const appVue = readFile('src/App.vue');
 
-  assert.match(indexHtml, /<title>DevNote Studio<\/title>/);
+  assert.match(indexHtml, /<title>ls-agent<\/title>/);
   assert.doesNotMatch(indexHtml, /面试/);
-  assert.match(tauriConf, /"title":\s*"DevNote Studio"/);
-  assert.match(appVue, /DevNote Studio/);
+  assert.match(tauriConf, /"title":\s*"ls-agent"/);
+  assert.match(appVue, /ls-agent/);
+  const conf = JSON.parse(tauriConf);
+  assert.equal(conf.productName, 'ls-agent');
+  assert.equal(conf.identifier, 'com.mianshi.zhimian.desktop', 'Do not fork existing installations’ data');
+  assert.match(readFile('src/components/SettingsModal.vue'), /ls-agent v/);
+  assert.equal(JSON.parse(readFile('package.json')).name, 'ls-agent');
+  assert.equal(JSON.parse(readFile('package-lock.json')).packages[''].name, 'ls-agent');
 });
 
 test('Req 2 & 3: Bottom-left Settings button opens SettingsModal with AI, Web Access, and Update tabs (legacy mode switcher removed)', () => {
