@@ -1,12 +1,9 @@
 {
-  "active_feature": null,
+  "active_feature": "runtime-and-cli-hardening",
   "phase": "DONE",
-  "current_task": null,
-  "current_tasks": [],
   "spec_approved": true,
   "plan_approved": true,
-  "red_verified": true,
-  "green_verified": true,
+  "current_tasks": [],
   "completed_tasks": [
     "T-001",
     "T-002",
@@ -15,27 +12,9 @@
     "T-005",
     "T-006",
     "T-007",
-    "T-008"
-  ],
-  "queued_features": [
-    "daily-weekly-report"
-  ],
-  "history": [
-    {
-      "feature": "agent-harness-v2-refactor",
-      "phase": "DONE",
-      "completed_at": "2026-12-16T11:20:00Z"
-    },
-    {
-      "feature": "agent-harness-v3",
-      "phase": "DONE",
-      "completed_at": "2026-12-17T00:45:00Z"
-    },
-    {
-      "feature": "codex-workbench-ui",
-      "phase": "DONE",
-      "completed_at": "2026-12-17T02:08:00Z"
-    }
-  ],
-  "updated_at": "2026-12-17T02:08:00Z"
+    "T-008",
+    "T-009",
+    "T-010",
+    "T-011"
+  ]
 }

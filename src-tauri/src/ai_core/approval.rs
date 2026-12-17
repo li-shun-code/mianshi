@@ -133,6 +133,7 @@ impl ToolApprovalState {
         }
     }
 
+    #[cfg(test)]
     pub fn clear_session_allows(&self, session_scope: &str) {
         if let Ok(mut map) = self.session_allowlist.lock() {
             map.remove(session_scope);

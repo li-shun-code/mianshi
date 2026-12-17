@@ -4,7 +4,7 @@ export interface StorageLike {
   removeItem?(key: string): void;
 }
 
-export type SshAuthType = 'key' | 'agent' | 'config';
+export type SshAuthType = 'key' | 'agent' | 'config' | 'password';
 
 export interface SshHostRecord {
   id: string;
@@ -92,7 +92,7 @@ export function loadSshHosts(storage?: StorageLike): SshHostRecord[] {
         ...item,
         port: Number(item.port) > 0 ? Number(item.port) : 22,
         username: (item.username || 'root').trim(),
-        authType: item.authType === 'agent' || item.authType === 'config' ? item.authType : 'key',
+        authType: item.authType === 'agent' || item.authType === 'config' || item.authType === 'password' ? item.authType : 'key',
         defaultRemoteDir: (item.defaultRemoteDir || '/opt/apps').trim(),
         excludePatterns:
           Array.isArray(item.excludePatterns) && item.excludePatterns.length > 0
@@ -106,14 +106,40 @@ export function loadSshHosts(storage?: StorageLike): SshHostRecord[] {
   }
 }
 
+// Session-only in-memory SSH password map (NEVER persisted to localStorage)
+const sessionSshPasswords = new Map<string, string>();
+
+export function setSessionSshPassword(hostId: string, password: string): void {
+  const cleanId = hostId.trim();
+  if (!cleanId) return;
+  if (password) {
+    sessionSshPasswords.set(cleanId, password);
+  } else {
+    sessionSshPasswords.delete(cleanId);
+  }
+}
+
+export function getSessionSshPassword(hostId: string): string | undefined {
+  return sessionSshPasswords.get(hostId.trim());
+}
+
+export function clearSessionSshPassword(hostId: string): void {
+  sessionSshPasswords.delete(hostId.trim());
+}
+
 function saveSshHosts(hosts: SshHostRecord[], storage?: StorageLike): SshHostRecord[] {
   const store = resolveStorage(storage);
+  const sanitized = hosts.map((h) => {
+    const copy = { ...h } as Record<string, unknown>;
+    delete copy.password;
+    return copy as unknown as SshHostRecord;
+  });
   try {
-    store?.setItem(SSH_HOSTS_KEY, JSON.stringify(hosts));
+    store?.setItem(SSH_HOSTS_KEY, JSON.stringify(sanitized));
   } catch {
     // ignore storage quota errors
   }
-  return hosts;
+  return sanitized;
 }
 
 export function upsertSshHost(

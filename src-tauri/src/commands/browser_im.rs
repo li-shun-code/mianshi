@@ -661,3 +661,31 @@ pub async fn im_test_connection(
 }
 
 
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserChromeStatus {
+    pub detected: bool,
+    pub executable_path: Option<String>,
+    pub install_hint: String,
+}
+
+#[tauri::command]
+pub fn browser_detect_chrome() -> Result<BrowserChromeStatus, String> {
+    let bin = detect_local_chromium_bin();
+    let detected = bin.is_some();
+    let install_hint = if detected {
+        "已检测到本机 Chrome/Chromium，支持真实 Headless 渲染与截图".to_string()
+    } else if cfg!(target_os = "macos") {
+        "未检测到 Chrome/Edge，自动化测试将降级为纯 HTTP 抓取模式。可通过 brew install --cask google-chrome 安装。".to_string()
+    } else if cfg!(target_os = "windows") {
+        "未检测到 Chrome/Edge，自动化测试将降级为纯 HTTP 抓取模式。请安装 Google Chrome 或 Microsoft Edge。".to_string()
+    } else {
+        "未检测到 Chrome/Chromium，自动化测试将降级为纯 HTTP 抓取模式。请安装 chromium-browser 或 google-chrome。".to_string()
+    };
+    Ok(BrowserChromeStatus {
+        detected,
+        executable_path: bin,
+        install_hint,
+    })
+}

@@ -160,17 +160,23 @@ pub(crate) fn normalize_local_dir(raw: &str) -> Result<String, String> {
     Ok(s)
 }
 
-fn build_ssh_base_args(port: u16, identity_file: Option<&str>) -> Vec<String> {
+fn build_ssh_base_args(port: u16, identity_file: Option<&str>, has_password: bool) -> Vec<String> {
     let mut args = vec![
         "-p".to_string(),
         port.max(1).to_string(),
         "-o".to_string(),
-        "BatchMode=yes".to_string(),
+        if has_password { "BatchMode=no".to_string() } else { "BatchMode=yes".to_string() },
         "-o".to_string(),
         "ConnectTimeout=8".to_string(),
         "-o".to_string(),
         "StrictHostKeyChecking=accept-new".to_string(),
     ];
+    if has_password {
+        args.push("-o".to_string());
+        args.push("NumberOfPasswordPrompts=1".to_string());
+        args.push("-o".to_string());
+        args.push("PreferredAuthentications=publickey,keyboard-interactive,password".to_string());
+    }
     if let Some(key) = identity_file.map(str::trim).filter(|s| !s.is_empty()) {
         args.push("-i".to_string());
         args.push(expand_tilde_path(key));
@@ -257,13 +263,19 @@ pub async fn test_ssh_host(
     port: Option<u16>,
     username: String,
     identity_file: Option<String>,
+    password: Option<String>,
 ) -> Result<SshTestResult, String> {
     let (clean_host, clean_user) = validate_ssh_target(&host, &username)?;
+    let has_pw = password.as_deref().map(|s| !s.is_empty()).unwrap_or(false);
     let started = std::time::Instant::now();
     let mut cmd = build_platform_command("ssh");
-    for arg in build_ssh_base_args(port.unwrap_or(22), identity_file.as_deref()) {
+    for arg in build_ssh_base_args(port.unwrap_or(22), identity_file.as_deref(), has_pw) {
         cmd.arg(arg);
     }
+    let _askpass_guard = crate::ai_core::pty_ssh::SshAskpassGuard::prepare_for_command(
+        &mut cmd,
+        password.as_deref(),
+    )?;
     cmd.arg(format!("{clean_user}@{clean_host}"));
     cmd.arg("echo __DEVNOTE_SSH_OK__ && uname -sr");
 
@@ -303,6 +315,7 @@ pub async fn run_ssh_command(
     port: Option<u16>,
     username: String,
     identity_file: Option<String>,
+    password: Option<String>,
     remote_command: String,
     timeout_seconds: Option<u64>,
 ) -> Result<SshCommandResult, String> {
@@ -311,12 +324,17 @@ pub async fn run_ssh_command(
     if clean_cmd.is_empty() {
         return Err("远程命令不能为空".to_string());
     }
+    let has_pw = password.as_deref().map(|s| !s.is_empty()).unwrap_or(false);
     let timeout_secs = timeout_seconds.unwrap_or(60).clamp(5, 300);
     let started = std::time::Instant::now();
     let mut cmd = build_platform_command("ssh");
-    for arg in build_ssh_base_args(port.unwrap_or(22), identity_file.as_deref()) {
+    for arg in build_ssh_base_args(port.unwrap_or(22), identity_file.as_deref(), has_pw) {
         cmd.arg(arg);
     }
+    let _askpass_guard = crate::ai_core::pty_ssh::SshAskpassGuard::prepare_for_command(
+        &mut cmd,
+        password.as_deref(),
+    )?;
     cmd.arg(format!("{clean_user}@{clean_host}"));
     cmd.arg(&clean_cmd);
 
@@ -342,12 +360,14 @@ pub async fn deploy_project_via_ssh(
     port: Option<u16>,
     username: String,
     identity_file: Option<String>,
+    password: Option<String>,
     local_dir: String,
     remote_dir: String,
     exclude_patterns: Option<Vec<String>>,
     post_deploy_cmd: Option<String>,
 ) -> Result<SshDeployResult, String> {
     let (clean_host, clean_user) = validate_ssh_target(&host, &username)?;
+    let has_pw = password.as_deref().map(|s| !s.is_empty()).unwrap_or(false);
     let clean_local = normalize_local_dir(&local_dir)?;
     let clean_remote = validate_remote_dir(&remote_dir)?;
     let clean_key = validate_identity_file(identity_file.as_deref())?;
@@ -362,9 +382,13 @@ pub async fn deploy_project_via_ssh(
     // Step 1: Ensure remote directory exists
     let safe_remote = clean_remote.replace('\'', "'\\''");
     let mut mkdir_cmd = build_platform_command("ssh");
-    for arg in build_ssh_base_args(port_num, clean_key.as_deref()) {
+    for arg in build_ssh_base_args(port_num, clean_key.as_deref(), has_pw) {
         mkdir_cmd.arg(arg);
     }
+    let _mkdir_askpass = crate::ai_core::pty_ssh::SshAskpassGuard::prepare_for_command(
+        &mut mkdir_cmd,
+        password.as_deref(),
+    )?;
     mkdir_cmd.arg("--").arg(&target);
     mkdir_cmd.arg(format!("mkdir -p -- '{safe_remote}'"));
     let mkdir_out = tokio::time::timeout(std::time::Duration::from_secs(20), mkdir_cmd.output())
@@ -399,14 +423,23 @@ pub async fn deploy_project_via_ssh(
         let ssh_bin = ai_engine::resolve_executable("ssh")
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_else(|| "ssh".to_string());
+        let batch_opt = if has_pw {
+            "BatchMode=no -o NumberOfPasswordPrompts=1"
+        } else {
+            "BatchMode=yes"
+        };
         let mut ssh_transport = format!(
-            "'{ssh_bin}' -p {port_num} -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new"
+            "'{ssh_bin}' -p {port_num} -o {batch_opt} -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new"
         );
         if let Some(ref key_path) = clean_key {
             ssh_transport.push_str(&format!(" -i '{key_path}'"));
         }
 
         let mut rsync_cmd = build_platform_command("rsync");
+        let _rsync_askpass = crate::ai_core::pty_ssh::SshAskpassGuard::prepare_for_command(
+            &mut rsync_cmd,
+            password.as_deref(),
+        )?;
         rsync_cmd.arg("-avz").arg("--delete").arg("--protect-args");
         for pat in &excludes {
             let p = pat.trim();
@@ -472,9 +505,13 @@ pub async fn deploy_project_via_ssh(
         }
 
         let mut upload_cmd = build_platform_command("ssh");
-        for arg in build_ssh_base_args(port_num, clean_key.as_deref()) {
+        for arg in build_ssh_base_args(port_num, clean_key.as_deref(), has_pw) {
             upload_cmd.arg(arg);
         }
+        let _upload_askpass = crate::ai_core::pty_ssh::SshAskpassGuard::prepare_for_command(
+            &mut upload_cmd,
+            password.as_deref(),
+        )?;
         upload_cmd.arg("--").arg(&target);
         upload_cmd.arg(format!("tar -xzf - -C '{safe_remote}'"));
         upload_cmd
@@ -536,9 +573,13 @@ pub async fn deploy_project_via_ssh(
     // Step 3: Optional remote post-deploy command
     if let Some(post_cmd) = post_deploy_cmd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         let mut post = build_platform_command("ssh");
-        for arg in build_ssh_base_args(port_num, clean_key.as_deref()) {
+        for arg in build_ssh_base_args(port_num, clean_key.as_deref(), has_pw) {
             post.arg(arg);
         }
+        let _post_askpass = crate::ai_core::pty_ssh::SshAskpassGuard::prepare_for_command(
+            &mut post,
+            password.as_deref(),
+        )?;
         post.arg("--").arg(&target);
         post.arg(format!("cd -- '{safe_remote}' && {post_cmd}"));
 
@@ -600,10 +641,12 @@ pub async fn list_ssh_dir(
     port: Option<u16>,
     username: String,
     identity_file: Option<String>,
+    password: Option<String>,
     remote_path: Option<String>,
 ) -> Result<Vec<SshRemoteEntry>, String> {
     let (clean_host, clean_user) = validate_ssh_target(&host, &username)?;
     let clean_key = validate_identity_file(identity_file.as_deref())?;
+    let has_pw = password.as_deref().map(|s| !s.is_empty()).unwrap_or(false);
     let path_str = remote_path.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("~");
     let safe_path = if path_str == "~" {
         "~".to_string()
@@ -613,9 +656,13 @@ pub async fn list_ssh_dir(
     };
 
     let mut cmd = build_platform_command("ssh");
-    for arg in build_ssh_base_args(port.unwrap_or(22), clean_key.as_deref()) {
+    for arg in build_ssh_base_args(port.unwrap_or(22), clean_key.as_deref(), has_pw) {
         cmd.arg(arg);
     }
+    let _askpass_guard = crate::ai_core::pty_ssh::SshAskpassGuard::prepare_for_command(
+        &mut cmd,
+        password.as_deref(),
+    )?;
     cmd.arg("--").arg(format!("{clean_user}@{clean_host}"));
     cmd.arg(format!("ls -la -- {safe_path}"));
 
@@ -662,17 +709,23 @@ pub async fn read_ssh_file(
     port: Option<u16>,
     username: String,
     identity_file: Option<String>,
+    password: Option<String>,
     remote_path: String,
 ) -> Result<String, String> {
     let (clean_host, clean_user) = validate_ssh_target(&host, &username)?;
     let clean_key = validate_identity_file(identity_file.as_deref())?;
+    let has_pw = password.as_deref().map(|s| !s.is_empty()).unwrap_or(false);
     let valid_path = validate_remote_dir(&remote_path)?;
     let safe_path = valid_path.replace('\'', "'\\''");
 
     let mut cmd = build_platform_command("ssh");
-    for arg in build_ssh_base_args(port.unwrap_or(22), clean_key.as_deref()) {
+    for arg in build_ssh_base_args(port.unwrap_or(22), clean_key.as_deref(), has_pw) {
         cmd.arg(arg);
     }
+    let _askpass_guard = crate::ai_core::pty_ssh::SshAskpassGuard::prepare_for_command(
+        &mut cmd,
+        password.as_deref(),
+    )?;
     cmd.arg("--").arg(format!("{clean_user}@{clean_host}"));
     cmd.arg(format!("head -c 65536 -- '{safe_path}'"));
 
@@ -692,11 +745,13 @@ pub async fn upload_file_via_ssh(
     port: Option<u16>,
     username: String,
     identity_file: Option<String>,
+    password: Option<String>,
     local_file: String,
     remote_dir: String,
 ) -> Result<String, String> {
     let (clean_host, clean_user) = validate_ssh_target(&host, &username)?;
     let clean_key = validate_identity_file(identity_file.as_deref())?;
+    let has_pw = password.as_deref().map(|s| !s.is_empty()).unwrap_or(false);
     let valid_remote = validate_remote_dir(&remote_dir)?;
     let expanded_local = expand_tilde_path(&local_file);
     let local_p = std::path::Path::new(&expanded_local);
@@ -709,11 +764,18 @@ pub async fn upload_file_via_ssh(
     cmd.arg("-P")
         .arg(port_num.to_string())
         .arg("-o")
-        .arg("BatchMode=yes")
+        .arg(if has_pw { "BatchMode=no" } else { "BatchMode=yes" })
         .arg("-o")
         .arg("ConnectTimeout=10")
         .arg("-o")
         .arg("StrictHostKeyChecking=accept-new");
+    if has_pw {
+        cmd.arg("-o").arg("NumberOfPasswordPrompts=1");
+    }
+    let _askpass_guard = crate::ai_core::pty_ssh::SshAskpassGuard::prepare_for_command(
+        &mut cmd,
+        password.as_deref(),
+    )?;
     if let Some(ref key_path) = clean_key {
         cmd.arg("-i").arg(key_path);
     }
@@ -731,3 +793,66 @@ pub async fn upload_file_via_ssh(
     Ok(format!("已成功上传至 {clean_user}@{clean_host}:{valid_remote}/"))
 }
 
+
+// =====================================================================
+// Module C2: True POSIX PTY Interactive SSH Terminal
+// =====================================================================
+
+#[tauri::command]
+pub fn ssh_pty_open(
+    app: AppHandle,
+    pty: State<'_, crate::ai_core::pty_ssh::SshPtyState>,
+    host: String,
+    port: Option<u16>,
+    username: String,
+    identity_file: Option<String>,
+    password: Option<String>,
+    cols: Option<u16>,
+    rows: Option<u16>,
+) -> Result<crate::ai_core::pty_ssh::SshPtyOpenResult, String> {
+    let (clean_host, clean_user) = validate_ssh_target(&host, &username)?;
+    let clean_key = validate_identity_file(identity_file.as_deref())?;
+    let has_pw = password.as_deref().map(|s| !s.is_empty()).unwrap_or(false);
+    let ssh_bin = ai_engine::resolve_executable("ssh")
+        .unwrap_or_else(|| std::path::PathBuf::from("ssh"));
+
+    let mut args = vec!["-tt".to_string()];
+    args.extend(build_ssh_base_args(port.unwrap_or(22), clean_key.as_deref(), has_pw));
+    args.push(format!("{clean_user}@{clean_host}"));
+
+    pty.open_ssh_pty(
+        app,
+        ssh_bin,
+        args,
+        password,
+        cols.unwrap_or(100),
+        rows.unwrap_or(28),
+    )
+}
+
+#[tauri::command]
+pub fn ssh_pty_write(
+    pty: State<'_, crate::ai_core::pty_ssh::SshPtyState>,
+    session_id: String,
+    data: String,
+) -> Result<(), String> {
+    pty.write(&session_id, &data)
+}
+
+#[tauri::command]
+pub fn ssh_pty_resize(
+    pty: State<'_, crate::ai_core::pty_ssh::SshPtyState>,
+    session_id: String,
+    cols: u16,
+    rows: u16,
+) -> Result<(), String> {
+    pty.resize(&session_id, cols, rows)
+}
+
+#[tauri::command]
+pub fn ssh_pty_close(
+    pty: State<'_, crate::ai_core::pty_ssh::SshPtyState>,
+    session_id: String,
+) -> Result<(), String> {
+    pty.close(&session_id)
+}

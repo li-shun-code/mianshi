@@ -6,6 +6,27 @@
     destroy-on-close
     @update:model-value="emit('update:modelValue', $event)"
   >
+    <div class="mb-3 grid grid-cols-1 gap-2 sm:grid-cols-2 text-[11.5px]">
+      <div class="rounded-xl border border-slate-200 bg-slate-50/90 px-3 py-2">
+        <div class="font-semibold text-slate-800">单向 Webhook 推送</div>
+        <p class="mt-0.5 text-[11px] text-slate-500">无需公网或内置 Web 服务，粘贴机器人 Webhook 即可把 AI 结论发到群里。</p>
+      </div>
+      <div class="rounded-xl border px-3 py-2" :class="webServerRunning ? 'border-emerald-200 bg-emerald-50/60' : 'border-amber-200 bg-amber-50/60'">
+        <div class="flex items-center justify-between gap-2">
+          <span class="font-semibold text-slate-800">双向反向控制（Webhook 回调）</span>
+          <span
+            class="rounded-full px-2 py-0.5 text-[10px] font-semibold"
+            :class="webServerRunning ? 'bg-emerald-100 text-emerald-700' : 'bg-amber-100 text-amber-800'"
+          >
+            {{ webServerRunning ? 'Web 服务运行中' : 'Web 服务未启动' }}
+          </span>
+        </div>
+        <p class="mt-0.5 text-[11px] text-slate-600 truncate">
+          回调基址：<code class="font-mono">{{ baseUrl }}</code>
+        </p>
+      </div>
+    </div>
+
     <el-tabs v-model="activeTab">
       <!-- Tab 1: 企业微信 / 微信 1 步接入 -->
       <el-tab-pane label="企业微信 / 微信" name="wechat">
@@ -450,6 +471,7 @@ const activeTab = ref<'wechat' | 'qq' | 'simulator'>('wechat');
 const channels = ref<ImChannelConfig[]>(loadImChannels());
 const logs = ref<ImMessageLog[]>(loadImLogs());
 const baseUrl = ref(`${LOCAL_PROTO}127.0.0.1:19420`);
+const webServerRunning = ref(false);
 const testingChannel = ref<string | null>(null);
 const simPlatform = ref<'wechat' | 'qq'>('wechat');
 const simInput = ref('');
@@ -670,6 +692,7 @@ async function runSimulatedCommand(raw: string) {
 async function refreshServerUrl() {
   try {
     const st = await tauriApi.getWebServerStatus();
+    webServerRunning.value = Boolean(st.running);
     if (st.lanUrl) {
       baseUrl.value = st.lanUrl;
     } else if (st.localUrl) {

@@ -1076,7 +1076,6 @@ pub struct StreamOptions {
     pub approval_session_scope: Option<String>,
     pub(crate) workspace_test_runner: Option<WorkspaceTestCallback>,
     pub(crate) task_repo: Option<crate::commands::project_targets::TaskRepo>,
-    pub post_edit_hook: Option<String>,
     pub usage_reporter: Option<UsageReporterCallback>,
     pub prompt_cache_key: Option<String>,
     pub volatile_turn_context: Option<String>,
@@ -3156,7 +3155,7 @@ async fn execute_async_agent_tool_with_edit_proof(
                 if let Err(e) = scope.verify().await { return e; }
                 if let Err(e) = task_patch_ok(Path::new(scope.root()), path) { return e; }
             } else if let Some(proj) = writable_roots.first() {
-                let pre = run_lifecycle_hooks(proj, "PreToolUse", "patch_file", Some(path), None, opts).await;
+                let pre = run_lifecycle_hooks(proj, "PreToolUse", "patch_file", Some(path), opts).await;
                 if let Some(blk) = pre.iter().find(|o| o.blocked) {
                     return format!("PreToolUse Hook 拦截 patch_file: {}", blk.output);
                 }
@@ -3179,7 +3178,6 @@ async fn execute_async_agent_tool_with_edit_proof(
                         "PostToolUse",
                         "patch_file",
                         Some(path),
-                        opts.and_then(|o| o.post_edit_hook.as_deref()),
                         opts,
                     )
                     .await;
@@ -3213,7 +3211,7 @@ async fn execute_async_agent_tool_with_edit_proof(
                 return err;
             }
             if let Some(proj) = writable_roots.first() {
-                let pre = run_lifecycle_hooks(proj, "PreToolUse", "write_file", Some(path), None, opts).await;
+                let pre = run_lifecycle_hooks(proj, "PreToolUse", "write_file", Some(path), opts).await;
                 if let Some(blk) = pre.iter().find(|o| o.blocked) {
                     return format!("PreToolUse Hook 拦截 write_file: {}", blk.output);
                 }
@@ -3228,7 +3226,6 @@ async fn execute_async_agent_tool_with_edit_proof(
                         "PostToolUse",
                         "write_file",
                         Some(path),
-                        opts.and_then(|o| o.post_edit_hook.as_deref()),
                         opts,
                     )
                     .await;
@@ -3888,7 +3885,7 @@ where
                     let stop_outcomes = tokio::select! {
                         biased;
                         _ = wait_cancelled(&mut cancel_rx) => return Err(STREAM_CANCELLED_ERR.to_string()),
-                        results = run_lifecycle_hooks(proj, "Stop", "stop", None, None, Some(opts)) => results,
+                        results = run_lifecycle_hooks(proj, "Stop", "stop", None, Some(opts)) => results,
                     };
                     let failed: Vec<String> = stop_outcomes
                         .iter()
@@ -4013,11 +4010,10 @@ where
                     continue;
                 }
                 let has_test_conflict = workspace_tests.first.is_some() &&
-                    (opts.post_edit_hook.as_deref().is_some_and(|v| !v.trim().is_empty()) ||
-                        writable_roots.first().is_some_and(|root| {
-                            let hooks = load_project_hooks(root);
-                            !hooks.pre_tool_use.is_empty() || !hooks.post_tool_use.is_empty() || !hooks.stop.is_empty()
-                        }));
+                    writable_roots.first().is_some_and(|root| {
+                        let hooks = load_project_hooks(root);
+                        !hooks.pre_tool_use.is_empty() || !hooks.post_tool_use.is_empty() || !hooks.stop.is_empty()
+                    });
                 let output = run_workspace_test(
                     test_runner, cancel_rx.clone(), tc, &mut workspace_tests, has_test_conflict,
                     &visible_intent, on_activity,
@@ -4196,6 +4192,86 @@ where
     let prompt = format_messages_as_prompt(messages);
     let extra = parse_extra_args(&provider.cli_args);
     let model = provider.model_name.trim();
+
+    let valid_dirs_for_pool: Vec<String> = opts
+        .workspace_dirs
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && Path::new(s).is_dir())
+        .collect();
+
+    // AC-1: Use persistent local CLI session pool for Claude Code & Codex when a session key is present
+    if matches!(provider.provider_type.as_str(), "claude_code" | "codex") {
+        if let Some(session_key) = opts
+            .prompt_cache_key
+            .as_deref()
+            .or(opts.approval_session_scope.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let sig = crate::ai_core::cli_session_pool::CliSessionSignature {
+                provider_id: provider.id,
+                provider_type: provider.provider_type.clone(),
+                executable: resolved.clone(),
+                model_name: model.to_string(),
+                working_dir: provider.working_dir.trim().to_string(),
+                workspace_dirs: valid_dirs_for_pool.clone(),
+                permission_mode: opts
+                    .permission_mode
+                    .clone()
+                    .unwrap_or_else(|| "ask".to_string()),
+                allow_workspace_write: opts.allow_workspace_write,
+                read_only_tools: opts.read_only_tools,
+                cli_args: provider.cli_args.trim().to_string(),
+            };
+            let turn_prompt = messages
+                .iter()
+                .rev()
+                .find(|m| m.role == "user")
+                .map(|m| m.content.as_str())
+                .unwrap_or(prompt.as_str());
+            let pool = crate::ai_core::cli_session_pool::CliSessionPool::global();
+            let res = if provider.provider_type == "claude_code" {
+                pool.run_claude_turn(
+                    session_key,
+                    sig,
+                    turn_prompt,
+                    &extra,
+                    provider.timeout_seconds,
+                    cancel_rx,
+                    on_delta,
+                    on_activity,
+                )
+                .await
+            } else {
+                pool.run_codex_turn(
+                    session_key,
+                    sig,
+                    turn_prompt,
+                    &extra,
+                    provider.timeout_seconds,
+                    cancel_rx,
+                    on_delta,
+                    on_activity,
+                )
+                .await
+            };
+            return res.map(|r| {
+                if r.resumed_after_crash {
+                    on_activity(&format!(
+                        "status: 已自动续接会话 (pid={:?}, sid={:?})",
+                        r.pid, r.remote_session_id
+                    ));
+                } else if r.reused_process {
+                    on_activity(&format!(
+                        "status: 常驻会话响应完成 (pid={:?}, sid={:?})",
+                        r.pid, r.remote_session_id
+                    ));
+                }
+                r.text
+            });
+        }
+    }
 
     let mut args: Vec<String> = Vec::new();
     let mut use_stdin = true;

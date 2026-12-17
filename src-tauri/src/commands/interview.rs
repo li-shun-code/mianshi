@@ -637,3 +637,253 @@ pub fn get_interview_report(
     .map_err(|e| e.to_string())
 }
 
+
+// ============================================================
+// 4b. 面试官语音播报（本地 edge-tts 合成 + 前端平滑回退）
+// ============================================================
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InterviewTtsResult {
+    pub audio_data_url: String,
+    pub engine: String,
+    pub voice: String,
+    pub rate: String,
+}
+
+pub(crate) fn sanitize_tts_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(1200));
+    let mut in_code_block = false;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") {
+            in_code_block = !in_code_block;
+            continue;
+        }
+        if in_code_block {
+            continue;
+        }
+        let cleaned_line = trimmed
+            .trim_start_matches(|c: char| matches!(c, '#' | '>' | '-' | '*' | '+'))
+            .trim();
+        if cleaned_line.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        // Strip markdown inline links [label](url) -> label, and formatting chars `*_~
+        let chars: Vec<char> = cleaned_line.chars().collect();
+        let mut i = 0;
+        while i < chars.len() {
+            if chars[i] == '[' {
+                if let Some(close_bracket) = chars[i + 1..].iter().position(|&c| c == ']') {
+                    let cb = i + 1 + close_bracket;
+                    if cb + 1 < chars.len() && chars[cb + 1] == '(' {
+                        if let Some(close_paren) = chars[cb + 2..].iter().position(|&c| c == ')') {
+                            for &c in &chars[i + 1..cb] {
+                                if !matches!(c, '`' | '*' | '_' | '~') {
+                                    out.push(c);
+                                }
+                            }
+                            i = cb + 2 + close_paren + 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+            let c = chars[i];
+            if !matches!(c, '`' | '*' | '_' | '~') {
+                out.push(c);
+            }
+            i += 1;
+        }
+        if out.chars().count() >= 1200 {
+            break;
+        }
+    }
+    out.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(1200)
+        .collect()
+}
+
+pub(crate) fn validate_tts_voice(raw: Option<&str>) -> Result<String, String> {
+    let voice = raw.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("zh-CN-XiaoxiaoNeural");
+    let valid = voice.len() >= 3
+        && voice.len() <= 64
+        && !voice.starts_with('-')
+        && voice
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'));
+    if !valid {
+        return Err("语音音色名称包含非法字符".to_string());
+    }
+    Ok(voice.to_string())
+}
+
+pub(crate) fn validate_tts_rate(raw: Option<&str>) -> Result<String, String> {
+    let rate = raw.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("+0%");
+    let body = rate.strip_suffix('%').ok_or_else(|| "语速格式需为 +0% / +10% / -10%".to_string())?;
+    let digits = body
+        .strip_prefix('+')
+        .or_else(|| body.strip_prefix('-'))
+        .unwrap_or(body);
+    if digits.is_empty() || digits.len() > 3 || !digits.chars().all(|c| c.is_ascii_digit()) {
+        return Err("语速数值非法（示例：+10% 或 -5%）".to_string());
+    }
+    let normalized = if rate.starts_with('+') || rate.starts_with('-') {
+        rate.to_string()
+    } else {
+        format!("+{rate}")
+    };
+    Ok(normalized)
+}
+
+fn cleanup_stale_tts_temp_files() {
+    let tmp_dir = std::env::temp_dir();
+    let Ok(entries) = std::fs::read_dir(&tmp_dir) else {
+        return;
+    };
+    let cutoff = std::time::Duration::from_secs(10 * 60);
+    let now = std::time::SystemTime::now();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str.starts_with("ls-agent-tts-") && name_str.ends_with(".mp3") {
+            if let Ok(meta) = entry.metadata() {
+                if let Ok(modified) = meta.modified() {
+                    if now.duration_since(modified).unwrap_or_default() > cutoff {
+                        let _ = std::fs::remove_file(entry.path());
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn synthesize_interview_tts(
+    text: String,
+    voice: Option<String>,
+    rate: Option<String>,
+) -> Result<InterviewTtsResult, String> {
+    let clean_text = sanitize_tts_text(&text);
+    if clean_text.is_empty() {
+        return Err("播报文本为空".to_string());
+    }
+    let valid_voice = validate_tts_voice(voice.as_deref())?;
+    let valid_rate = validate_tts_rate(rate.as_deref())?;
+
+    cleanup_stale_tts_temp_files();
+
+    let out_path = std::env::temp_dir().join(format!(
+        "ls-agent-tts-{:032x}.mp3",
+        rand::random::<u128>()
+    ));
+
+    let mut cmd = if let Some(bin) = ai_engine::resolve_executable("edge-tts") {
+        let mut c = tokio::process::Command::new(bin);
+        c.arg("--voice")
+            .arg(&valid_voice)
+            .arg(format!("--rate={valid_rate}"))
+            .arg("--text")
+            .arg(&clean_text)
+            .arg("--write-media")
+            .arg(&out_path);
+        c
+    } else if let Some(py) = ai_engine::resolve_executable("python3")
+        .or_else(|| ai_engine::resolve_executable("python"))
+    {
+        let mut c = tokio::process::Command::new(py);
+        c.arg("-m")
+            .arg("edge_tts")
+            .arg("--voice")
+            .arg(&valid_voice)
+            .arg(format!("--rate={valid_rate}"))
+            .arg("--text")
+            .arg(&clean_text)
+            .arg("--write-media")
+            .arg(&out_path);
+        c
+    } else {
+        return Err("未检测到本机 edge-tts（请运行 pip install edge-tts）".to_string());
+    };
+
+    configure_tokio_no_window(&mut cmd);
+    cmd.kill_on_drop(true);
+
+    let output = tokio::time::timeout(std::time::Duration::from_secs(15), cmd.output())
+        .await
+        .map_err(|_| {
+            let _ = std::fs::remove_file(&out_path);
+            "edge-tts 语音合成超时（15秒）".to_string()
+        })?
+        .map_err(|e| {
+            let _ = std::fs::remove_file(&out_path);
+            format!("启动 edge-tts 失败: {e}")
+        })?;
+
+    if !output.status.success() {
+        let _ = std::fs::remove_file(&out_path);
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(if stderr.is_empty() {
+            "edge-tts 语音合成失败".to_string()
+        } else {
+            format!("edge-tts 合成失败: {stderr}")
+        });
+    }
+
+    let bytes = std::fs::read(&out_path).map_err(|e| {
+        let _ = std::fs::remove_file(&out_path);
+        format!("读取合成音频失败: {e}")
+    })?;
+    let _ = std::fs::remove_file(&out_path);
+
+    if bytes.is_empty() {
+        return Err("edge-tts 返回空音频".to_string());
+    }
+
+    use base64::Engine;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    Ok(InterviewTtsResult {
+        audio_data_url: format!("data:audio/mpeg;base64,{encoded}"),
+        engine: "edge-tts".to_string(),
+        voice: valid_voice,
+        rate: valid_rate,
+    })
+}
+
+#[cfg(test)]
+mod tts_tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_tts_text_strips_markdown_and_code_blocks() {
+        let raw = "## 面试问题\n请解释 **Redis** [持久化机制](https://redis.io) 和 `AOF`。\n```rust\nfn main() {}\n```\n- 重点讲 RDB";
+        let cleaned = sanitize_tts_text(raw);
+        assert!(cleaned.contains("面试问题"));
+        assert!(cleaned.contains("Redis 持久化机制 和 AOF"));
+        assert!(cleaned.contains("重点讲 RDB"));
+        assert!(!cleaned.contains("fn main"));
+        assert!(!cleaned.contains("https://redis.io"));
+        assert!(!cleaned.contains("**"));
+    }
+
+    #[test]
+    fn validate_tts_voice_and_rate_reject_injection() {
+        assert_eq!(validate_tts_voice(None).unwrap(), "zh-CN-XiaoxiaoNeural");
+        assert_eq!(validate_tts_voice(Some("zh-CN-YunxiNeural")).unwrap(), "zh-CN-YunxiNeural");
+        assert!(validate_tts_voice(Some("zh-CN; rm -rf /")).is_err());
+        assert!(validate_tts_voice(Some("--evil-flag")).is_err());
+
+        assert_eq!(validate_tts_rate(None).unwrap(), "+0%");
+        assert_eq!(validate_tts_rate(Some("+15%")).unwrap(), "+15%");
+        assert_eq!(validate_tts_rate(Some("-10%")).unwrap(), "-10%");
+        assert_eq!(validate_tts_rate(Some("5%")).unwrap(), "+5%");
+        assert!(validate_tts_rate(Some("+10%; whoami")).is_err());
+        assert!(validate_tts_rate(Some("fast")).is_err());
+    }
+}

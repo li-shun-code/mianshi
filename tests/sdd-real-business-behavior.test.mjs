@@ -1,3 +1,4 @@
+import { fileURLToPath } from 'node:url';
 import { readSourceWithSubmodules as __readMod } from './_moduleReader.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -6,7 +7,7 @@ import http from 'node:http';
 import path from 'node:path';
 import ts from 'typescript';
 
-const ROOT = path.resolve(import.meta.dirname, '..');
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 function read(relPath) {
   return __readMod(ROOT, relPath);
@@ -660,7 +661,7 @@ test('T-006b / AC-6: 本地真实 Node HTTP 靶机覆盖 GET/POST/PUT/DELETE 与
     });
     tcpPort = server.address().port;
   } catch (err) {
-    if (err && err.code === 'EPERM') {
+    if (err && (err.code === 'EPERM' || err.code === 'EACCES')) {
       useInProcessStream = true;
     } else {
       throw err;

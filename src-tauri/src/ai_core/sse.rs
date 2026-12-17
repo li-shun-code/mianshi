@@ -20,16 +20,6 @@ pub struct ParsedSseDelta {
     pub done: bool,
 }
 
-/// Extracts `data:` payload lines from a raw SSE chunk.
-pub fn extract_sse_data_lines(raw_chunk: &str) -> Vec<String> {
-    raw_chunk
-        .lines()
-        .map(str::trim)
-        .filter_map(|line| line.strip_prefix("data:").map(|s| s.trim().to_string()))
-        .filter(|s| !s.is_empty())
-        .collect()
-}
-
 /// Parses a single SSE `data:` line from OpenAI Chat Completions or Anthropic Messages streaming.
 pub fn parse_sse_delta(data_payload: &str) -> Option<ParsedSseDelta> {
     let trimmed = data_payload.trim();

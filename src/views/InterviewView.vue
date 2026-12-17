@@ -23,6 +23,8 @@ const draft = ref('');
 const sending = ref(false);
 const finishing = ref(false);
 const voiceEnabled = ref(true);
+const ttsEngineLabel = ref<'Edge-TTS' | '系统语音' | ''>('');
+let currentTtsAudio: HTMLAudioElement | null = null;
 const chatScrollRef = ref<HTMLElement | null>(null);
 let unlisten: UnlistenFn | null = null;
 
@@ -43,12 +45,55 @@ function stageLabel(code: string): string {
   return stageOrder.find((s) => s.code === code)?.label || code;
 }
 
-function speakText(text: string) {
-  if (!voiceEnabled.value || !text || typeof window === 'undefined' || !('speechSynthesis' in window)) return;
-  window.speechSynthesis.cancel();
+function stopVoicePlayback() {
+  if (currentTtsAudio) {
+    try {
+      currentTtsAudio.pause();
+      currentTtsAudio.src = '';
+    } catch {
+      // ignore
+    }
+    currentTtsAudio = null;
+  }
+  if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+    window.speechSynthesis.cancel();
+  }
+}
+
+function parseBrowserSpeechRate(rawRate?: string | null): number {
+  if (!rawRate) return 1.05;
+  const m = rawRate.trim().match(/^([+-]?\d+)%$/);
+  if (!m) return 1.05;
+  const pct = Number(m[1]);
+  if (!Number.isFinite(pct)) return 1.05;
+  return Math.max(0.5, Math.min(2.0, 1 + pct / 100));
+}
+
+async function speakText(text: string) {
+  if (!voiceEnabled.value || !text) return;
+  stopVoicePlayback();
+  const voice = session.value?.interviewer?.ttsVoice || 'zh-CN-XiaoxiaoNeural';
+  const rate = session.value?.interviewer?.ttsRate || '+0%';
+
+  try {
+    const res = await tauriApi.synthesizeInterviewTts({ text, voice, rate });
+    if (!voiceEnabled.value) return;
+    if (res?.audioDataUrl) {
+      ttsEngineLabel.value = 'Edge-TTS';
+      const audio = new Audio(res.audioDataUrl);
+      currentTtsAudio = audio;
+      await audio.play();
+      return;
+    }
+  } catch {
+    // edge-tts 未安装或失败时自动平滑回退到浏览器 speechSynthesis
+  }
+
+  if (!voiceEnabled.value || typeof window === 'undefined' || !('speechSynthesis' in window)) return;
+  ttsEngineLabel.value = '系统语音';
   const utter = new SpeechSynthesisUtterance(text.replace(/[#*`]/g, ''));
   utter.lang = 'zh-CN';
-  utter.rate = 1.05;
+  utter.rate = parseBrowserSpeechRate(rate);
   window.speechSynthesis.speak(utter);
 }
 
@@ -275,7 +320,7 @@ async function finishInterview() {
   }
 
   finishing.value = true;
-  if ('speechSynthesis' in window) window.speechSynthesis.cancel();
+  stopVoicePlayback();
   try {
     await tauriApi.finishInterview(props.sessionId);
     ElMessage.success('复盘报告已生成');
@@ -315,7 +360,7 @@ onMounted(async () => {
 
 onUnmounted(() => {
   if (unlisten) unlisten();
-  if ('speechSynthesis' in window) window.speechSynthesis.cancel();
+  stopVoicePlayback();
 });
 </script>
 
@@ -367,7 +412,7 @@ onUnmounted(() => {
           :type="voiceEnabled ? 'primary' : 'default'"
           plain
           :icon="voiceEnabled ? Headset : Mute"
-          @click="voiceEnabled = !voiceEnabled"
+          @click="voiceEnabled = !voiceEnabled; if (!voiceEnabled) stopVoicePlayback()"
         >
           {{ voiceEnabled ? '朗读：开' : '朗读：关' }}
         </el-button>

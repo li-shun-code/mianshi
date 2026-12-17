@@ -7,6 +7,10 @@ const modelsByProvider = reactive<Record<number, string[]>>({});
 const loadingModelsByProvider = reactive<Record<number, boolean>>({});
 let initialized = false;
 
+export function supportsModelPicker(providerType?: string | null): boolean {
+  return providerType === 'openai_api' || providerType === 'claude_code' || providerType === 'codex';
+}
+
 export const activeProvider = computed<AiProviderView | null>(() => {
   return providers.value.find((p) => p.active) || providers.value[0] || null;
 });
@@ -42,7 +46,11 @@ export async function fetchModelsForProvider(providerId: number, force = false):
   }
   loadingModelsByProvider[providerId] = true;
   try {
-    const list = await tauriApi.fetchAiProviderModels({ id: providerId });
+    const target = providers.value.find((p) => p.id === providerId);
+    const list = await tauriApi.fetchAiProviderModels({
+      id: providerId,
+      providerType: target?.providerType,
+    });
     modelsByProvider[providerId] = list;
     return list;
   } finally {
@@ -67,5 +75,6 @@ export function useAiProviderStore() {
     ensureProvidersLoaded,
     fetchModelsForProvider,
     switchProviderOrModel,
+    supportsModelPicker,
   };
 }

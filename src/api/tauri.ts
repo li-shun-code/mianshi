@@ -5,11 +5,15 @@ import type { ReviewResult, ReviewPatch } from '../utils/gitReview';
 import type { TargetList, TestTarget } from '../utils/projectChecks';
 import { sanitizeForIpc } from '../utils/unicodeSanitizer';
 
+const TAURI_RUNTIME_AT_LOAD =
+  typeof window !== 'undefined' &&
+  Boolean((window as unknown as Record<string, unknown>).__TAURI_INTERNALS__);
+
 export function isTauriRuntime(): boolean {
-  return (
-    typeof window !== 'undefined' &&
-    Boolean((window as unknown as Record<string, unknown>).__TAURI_INTERNALS__)
-  );
+  if (typeof window !== 'undefined') {
+    return Boolean((window as unknown as Record<string, unknown>).__TAURI_INTERNALS__);
+  }
+  return TAURI_RUNTIME_AT_LOAD;
 }
 
 const WEB_ACCESS_TOKEN_STORAGE_KEY = 'devnote.web.accessToken';
@@ -463,7 +467,7 @@ const callWorkspaceChat = (params: {
     activePlanContext?: string | null;
     sddPhaseHint?: string | null;
   }) =>
-    invoke<string | { text: string; finishReason?: 'length' }>('project_chat_workspace', {
+    invoke<{ text: string; finishReason?: 'length' }>('project_chat_workspace', {
       projectId: params.projectId,
       projectName: params.projectName,
       projectRole: params.projectRole,
@@ -489,8 +493,7 @@ const callWorkspaceChat = (params: {
       postEditHook: params.postEditHook ?? null,
       activePlanContext: params.activePlanContext ?? null,
       sddPhaseHint: params.sddPhaseHint ?? null,
-    }).then((result): { text: string; finishReason?: 'length' } =>
-      typeof result === 'string' ? { text: result } : result);
+    });
 
 export const tauriApi = {
   // Stream Control
@@ -514,10 +517,24 @@ export const tauriApi = {
     invoke<AiProviderView>('switch_active_provider_model', { id, modelName: modelName ?? null }),
   fetchAiProviderModels: (req: {
     id?: number | null;
+    providerType?: string;
     baseUrl?: string;
     apiKey?: string;
     timeoutSeconds?: number;
   }) => invoke<string[]>('fetch_ai_provider_models', { req }),
+  resetCliSession: (sessionKey?: string | null) =>
+    invoke<number>('reset_cli_session', { sessionKey: sessionKey ?? null }),
+  listCliSessions: () =>
+    invoke<
+      Array<{
+        sessionKey: string;
+        providerType: string;
+        modelName: string;
+        pid?: number | null;
+        remoteSessionId?: string | null;
+        idleSeconds: number;
+      }>
+    >('list_cli_sessions'),
   deleteAiProvider: (id: number) => invoke<void>('delete_ai_provider', { id }),
   testAiProvider: (req: Record<string, unknown>) => invoke<ProviderTestResult>('test_ai_provider', { req }),
 
@@ -574,6 +591,7 @@ export const tauriApi = {
     port?: number;
     username: string;
     identityFile?: string | null;
+    password?: string | null;
   }) =>
     invoke<{
       success: boolean;
@@ -586,12 +604,14 @@ export const tauriApi = {
       port: params.port ?? 22,
       username: params.username,
       identityFile: params.identityFile ?? null,
+      password: params.password ?? null,
     }),
   runSshCommand: (params: {
     host: string;
     port?: number;
     username: string;
     identityFile?: string | null;
+    password?: string | null;
     remoteCommand: string;
     timeoutSeconds?: number;
   }) =>
@@ -606,6 +626,7 @@ export const tauriApi = {
       port: params.port ?? 22,
       username: params.username,
       identityFile: params.identityFile ?? null,
+      password: params.password ?? null,
       remoteCommand: params.remoteCommand,
       timeoutSeconds: params.timeoutSeconds ?? 60,
     }),
@@ -614,6 +635,7 @@ export const tauriApi = {
     port?: number;
     username: string;
     identityFile?: string | null;
+    password?: string | null;
     localDir: string;
     remoteDir: string;
     excludePatterns?: string[] | null;
@@ -631,6 +653,7 @@ export const tauriApi = {
       port: params.port ?? 22,
       username: params.username,
       identityFile: params.identityFile ?? null,
+      password: params.password ?? null,
       localDir: params.localDir,
       remoteDir: params.remoteDir,
       excludePatterns: params.excludePatterns ?? null,
@@ -669,6 +692,17 @@ export const tauriApi = {
       { sessionId },
     ),
   finishInterview: (sessionId: number) => invoke<InterviewReportView>('finish_interview', { sessionId }),
+  synthesizeInterviewTts: (params: { text: string; voice?: string | null; rate?: string | null }) =>
+    invoke<{
+      audioDataUrl: string;
+      engine: string;
+      voice: string;
+      rate: string;
+    }>('synthesize_interview_tts', {
+      text: params.text,
+      voice: params.voice ?? null,
+      rate: params.rate ?? null,
+    }),
   listInterviewHistory: () => invoke<HistoryItem[]>('list_interview_history'),
   getInterviewReport: (sessionId: number) => invoke<InterviewReportView | null>('get_interview_report', { sessionId }),
   deleteInterviewSession: (sessionId: number) => invoke<void>('delete_interview_session', { sessionId }),
@@ -1014,8 +1048,6 @@ export const tauriApi = {
       fileCount: number;
       createdAt: string;
     }>('git_create_checkpoint', { repoDir, label: label ?? null }),
-  gitRestoreCheckpoint: (repoDir: string, refName: string) =>
-    invoke<string>('git_restore_checkpoint', { repoDir, refName }),
   gitListWorktrees: (repoDir: string) =>
     invoke<Array<{ path: string; branch: string; head: string; isMain: boolean }>>(
       'git_list_worktrees',
@@ -1088,6 +1120,7 @@ export const tauriApi = {
     port?: number;
     username: string;
     identityFile?: string | null;
+    password?: string | null;
     remotePath?: string | null;
   }) =>
     invoke<
@@ -1103,6 +1136,7 @@ export const tauriApi = {
       port: params.port ?? 22,
       username: params.username,
       identityFile: params.identityFile ?? null,
+      password: params.password ?? null,
       remotePath: params.remotePath ?? '~',
     }),
   readSshFile: (params: {
@@ -1110,6 +1144,7 @@ export const tauriApi = {
     port?: number;
     username: string;
     identityFile?: string | null;
+    password?: string | null;
     remotePath: string;
   }) =>
     invoke<string>('read_ssh_file', {
@@ -1117,6 +1152,7 @@ export const tauriApi = {
       port: params.port ?? 22,
       username: params.username,
       identityFile: params.identityFile ?? null,
+      password: params.password ?? null,
       remotePath: params.remotePath,
     }),
   uploadFileViaSsh: (params: {
@@ -1124,6 +1160,7 @@ export const tauriApi = {
     port?: number;
     username: string;
     identityFile?: string | null;
+    password?: string | null;
     localFile: string;
     remoteDir: string;
   }) =>
@@ -1132,11 +1169,42 @@ export const tauriApi = {
       port: params.port ?? 22,
       username: params.username,
       identityFile: params.identityFile ?? null,
+      password: params.password ?? null,
       localFile: params.localFile,
       remoteDir: params.remoteDir,
     }),
+  sshPtyOpen: (params: {
+    host: string;
+    port?: number;
+    username: string;
+    identityFile?: string | null;
+    password?: string | null;
+    cols?: number;
+    rows?: number;
+  }) =>
+    invoke<{ sessionId: string; cols: number; rows: number }>('ssh_pty_open', {
+      host: params.host,
+      port: params.port ?? 22,
+      username: params.username,
+      identityFile: params.identityFile ?? null,
+      password: params.password ?? null,
+      cols: params.cols ?? 100,
+      rows: params.rows ?? 28,
+    }),
+  sshPtyWrite: (sessionId: string, data: string) =>
+    invoke<void>('ssh_pty_write', { sessionId, data }),
+  sshPtyResize: (sessionId: string, cols: number, rows: number) =>
+    invoke<void>('ssh_pty_resize', { sessionId, cols, rows }),
+  sshPtyClose: (sessionId: string) =>
+    invoke<void>('ssh_pty_close', { sessionId }),
 
   // Module D: Built-in Browser & Real Automated Test Runner
+  browserDetectChrome: () =>
+    invoke<{
+      detected: boolean;
+      executablePath?: string | null;
+      installHint: string;
+    }>('browser_detect_chrome'),
   browserFetchPage: (params: {
     url: string;
     method?: string;

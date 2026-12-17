@@ -63,14 +63,45 @@
         <!-- Tab 1: 实时交互预览 -->
         <el-tab-pane label="实时预览 (WebView)" name="preview">
           <div class="flex flex-col gap-2">
-            <div class="flex items-center justify-between text-[11px] text-slate-500">
-              <span>当前地址：<span class="font-mono text-slate-700">{{ activeUrl || '未加载' }}</span></span>
-              <span v-if="fetchResult">
-                HTTP {{ fetchResult.status }} · {{ fetchResult.elapsedMs }}ms
-                <template v-if="fetchResult.title"> · {{ fetchResult.title }}</template>
+            <div
+              v-if="chromeStatus"
+              class="flex flex-wrap items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-[11px]"
+              :class="chromeStatus.detected ? 'border-emerald-200 bg-emerald-50/60 text-emerald-800' : 'border-amber-200 bg-amber-50/70 text-amber-800'"
+            >
+              <span class="font-medium">
+                {{ chromeStatus.detected ? '本机 Chrome Headless 已就绪' : '未检测到本机 Chrome · 已自动降级为纯 HTTP 模式' }}
               </span>
+              <span class="truncate text-[10.5px] opacity-85">{{ chromeStatus.installHint }}</span>
             </div>
-            <div class="flex justify-center overflow-auto rounded-xl border border-slate-200 bg-slate-100 p-2">
+
+            <div class="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500">
+              <span class="truncate">当前地址：<span class="font-mono text-slate-700">{{ activeUrl || '未加载' }}</span></span>
+              <div class="flex items-center gap-2">
+                <span v-if="fetchResult">
+                  HTTP {{ fetchResult.status }} · {{ fetchResult.elapsedMs }}ms
+                </span>
+                <div class="flex items-center rounded-lg border border-slate-200 bg-white p-0.5">
+                  <button
+                    type="button"
+                    class="rounded px-2 py-0.5 text-[10.5px] transition cursor-pointer"
+                    :class="previewMode === 'iframe' ? 'bg-[#336699] text-white' : 'text-slate-600 hover:bg-slate-100'"
+                    @click="previewMode = 'iframe'"
+                  >
+                    实时 iframe
+                  </button>
+                  <button
+                    type="button"
+                    class="rounded px-2 py-0.5 text-[10.5px] transition cursor-pointer"
+                    :class="previewMode === 'readable' ? 'bg-[#336699] text-white' : 'text-slate-600 hover:bg-slate-100'"
+                    @click="previewMode = 'readable'"
+                  >
+                    可读快照预览
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div v-if="previewMode === 'iframe'" class="flex justify-center overflow-auto rounded-xl border border-slate-200 bg-slate-100 p-2">
               <iframe
                 v-if="activeUrl"
                 :key="iframeKey"
@@ -80,6 +111,36 @@
                 sandbox="allow-scripts allow-same-origin allow-forms allow-popups"
               />
               <div v-else class="py-16 text-xs text-slate-400">输入网址后点击「访问并探测」即可预览</div>
+            </div>
+
+            <div v-else class="rounded-xl border border-slate-200 bg-white p-3.5 space-y-2.5 max-h-[490px] overflow-auto">
+              <template v-if="fetchResult">
+                <div class="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-2">
+                  <div class="text-sm font-semibold text-slate-800">{{ fetchResult.title || fetchResult.finalUrl }}</div>
+                  <span class="rounded bg-slate-100 px-2 py-0.5 font-mono text-[10.5px] text-slate-600">HTTP {{ fetchResult.status }}</span>
+                </div>
+                <div v-if="fetchResult.error" class="rounded-lg border border-rose-200 bg-rose-50 p-2 text-xs text-rose-700">
+                  {{ fetchResult.error }}
+                </div>
+                <pre class="whitespace-pre-wrap font-sans text-xs leading-6 text-slate-700">{{ fetchResult.textSnippet || '（未提取到页面正文）' }}</pre>
+                <div v-if="fetchResult.links.length > 0" class="pt-2 border-t border-slate-100 space-y-1">
+                  <div class="text-[11px] font-medium text-slate-600">页面快捷链接（{{ fetchResult.links.length }}）</div>
+                  <div class="flex flex-wrap gap-1.5">
+                    <button
+                      v-for="(lk, idx) in fetchResult.links.slice(0, 12)"
+                      :key="idx"
+                      type="button"
+                      class="rounded border border-slate-200 bg-slate-50 px-2 py-0.5 text-[11px] text-[#336699] hover:border-[#336699] cursor-pointer truncate max-w-[240px]"
+                      @click="openBookmark(lk.href)"
+                    >
+                      {{ lk.text || lk.href }}
+                    </button>
+                  </div>
+                </div>
+              </template>
+              <div v-else class="py-16 text-center text-xs text-slate-400">
+                点击「访问并探测」后即可在此查看突破 iframe 限制的可读快照预览
+              </div>
             </div>
             <p class="text-[11px] text-slate-500">
               注：若目标站点设置了 X-Frame-Options / CSP 禁止嵌入，请直接切换至「真实探测结果」或「自动化测试」标签页，后端原生 HTTP 与 Headless Chromium 引擎不受 iframe 限制。
@@ -304,6 +365,8 @@ const activeUrl = ref('');
 const iframeKey = ref(0);
 const activeTab = ref<'preview' | 'automation' | 'inspect'>('preview');
 const activeViewport = ref<'desktop' | 'tablet' | 'mobile'>('desktop');
+const previewMode = ref<'iframe' | 'readable'>('iframe');
+const chromeStatus = ref<{ detected: boolean; executablePath?: string | null; installHint: string } | null>(null);
 
 const viewports = [
   { id: 'desktop' as const, label: '桌面' },
@@ -413,9 +476,20 @@ function sendReportToChat() {
   emit('update:modelValue', false);
 }
 
+async function refreshChromeStatus() {
+  try {
+    chromeStatus.value = await tauriApi.browserDetectChrome();
+  } catch {
+    chromeStatus.value = null;
+  }
+}
+
 watch(
   () => [props.modelValue, props.initialUrl],
   ([open, initUrl]) => {
+    if (open) {
+      void refreshChromeStatus();
+    }
     if (open && typeof initUrl === 'string' && initUrl.trim()) {
       urlInput.value = initUrl.trim();
       handleNavigateAndFetch();

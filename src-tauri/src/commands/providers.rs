@@ -360,9 +360,101 @@ pub async fn test_ai_provider(
 #[serde(rename_all = "camelCase")]
 pub struct FetchAiModelsReq {
     pub id: Option<i64>,
+    pub provider_type: Option<String>,
     pub base_url: Option<String>,
     pub api_key: Option<String>,
     pub timeout_seconds: Option<u64>,
+}
+
+fn parse_codex_config_model(toml_text: &str) -> Option<String> {
+    for line in toml_text.lines() {
+        let trimmed = line.split('#').next().unwrap_or("").trim();
+        if let Some(rest) = trimmed.strip_prefix("model") {
+            let rest = rest.trim_start();
+            if let Some(val_part) = rest.strip_prefix('=') {
+                let val = val_part.trim().trim_matches('"').trim_matches('\'').trim();
+                if !val.is_empty() {
+                    return Some(val.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn parse_claude_settings_model(json_text: &str) -> Option<String> {
+    let val: serde_json::Value = serde_json::from_str(json_text).ok()?;
+    for key in ["model", "defaultModel"] {
+        if let Some(m) = val.get(key).and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+            return Some(m.to_string());
+        }
+    }
+    None
+}
+
+pub(crate) fn collect_local_cli_models(
+    provider_type: &str,
+    saved_model: &str,
+    home_dir: Option<&std::path::Path>,
+) -> Vec<String> {
+    let mut models: Vec<String> = Vec::new();
+    let mut push_unique = |m: &str| {
+        let clean = m.trim();
+        if !clean.is_empty() && !models.iter().any(|x| x == clean) {
+            models.push(clean.to_string());
+        }
+    };
+
+    if !saved_model.trim().is_empty() {
+        push_unique(saved_model);
+    }
+
+    match provider_type {
+        "claude_code" => {
+            if let Some(home) = home_dir {
+                let settings_path = home.join(".claude").join("settings.json");
+                if let Ok(raw) = std::fs::read_to_string(&settings_path) {
+                    if let Some(local_m) = parse_claude_settings_model(&raw) {
+                        push_unique(&local_m);
+                    }
+                }
+            }
+            for preset in [
+                "claude-sonnet-4-6",
+                "claude-opus-4-6",
+                "claude-haiku-4-5",
+                "sonnet",
+                "opus",
+                "haiku",
+            ] {
+                push_unique(preset);
+            }
+        }
+        "codex" => {
+            if let Some(home) = home_dir {
+                let config_path = home.join(".codex").join("config.toml");
+                if let Ok(raw) = std::fs::read_to_string(&config_path) {
+                    if let Some(local_m) = parse_codex_config_model(&raw) {
+                        push_unique(&local_m);
+                    }
+                }
+            }
+            for preset in [
+                "gpt-5.3-codex",
+                "gpt-5.2-codex",
+                "gpt-5.1-codex",
+                "gpt-5",
+                "o3",
+                "o4-mini",
+                "codex-mini-latest",
+            ] {
+                push_unique(preset);
+            }
+        }
+        _ => {}
+    }
+
+    models
 }
 
 #[tauri::command]
@@ -371,79 +463,164 @@ pub async fn fetch_ai_provider_models(
     crypto: State<'_, CryptoState>,
     req: FetchAiModelsReq,
 ) -> Result<Vec<String>, String> {
-    let (base_url, api_key, timeout) = {
+    let (provider_type, base_url, api_key, saved_model, timeout) = {
         let conn = db.0.lock().map_err(|_| "数据库锁异常".to_string())?;
+        let mut ptype = req.provider_type.unwrap_or_default().trim().to_string();
         let mut base_url = req.base_url.unwrap_or_default().trim().to_string();
         let mut api_key = req.api_key.unwrap_or_default().trim().to_string();
+        let mut saved_model = String::new();
         let mut timeout = req.timeout_seconds.unwrap_or(20);
 
         if let Some(id) = req.id {
-            if let Ok((saved_base, saved_enc, saved_timeout)) = conn.query_row(
-                "SELECT base_url, api_key_encrypted, timeout_seconds FROM ai_provider WHERE id = ?1",
+            if let Ok((saved_type, saved_base, saved_enc, model_name, saved_timeout)) = conn.query_row(
+                "SELECT provider_type, base_url, api_key_encrypted, model_name, timeout_seconds FROM ai_provider WHERE id = ?1",
                 params![id],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?)),
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, i64>(4)?,
+                    ))
+                },
             ) {
+                if ptype.is_empty() {
+                    ptype = saved_type;
+                }
                 if base_url.is_empty() {
                     base_url = saved_base;
                 }
                 if api_key.is_empty() && !saved_enc.is_empty() {
                     api_key = crypto.0.decrypt(&saved_enc)?;
                 }
+                saved_model = model_name;
                 timeout = saved_timeout.clamp(10, 45) as u64;
             }
         }
-        (base_url, api_key, timeout)
+        (ptype, base_url, api_key, saved_model, timeout)
     };
+
+    if matches!(provider_type.as_str(), "claude_code" | "codex") {
+        let home = dirs::home_dir();
+        return Ok(collect_local_cli_models(
+            &provider_type,
+            &saved_model,
+            home.as_deref(),
+        ));
+    }
 
     ai_engine::fetch_openai_models(&base_url, &api_key, timeout).await
 }
 
 #[tauri::command]
-pub fn switch_active_provider_model(
-    db: State<DbState>,
+pub async fn switch_active_provider_model(
+    db: State<'_, DbState>,
     id: i64,
     model_name: Option<String>,
 ) -> Result<AiProviderView, String> {
-    let conn = db.0.lock().map_err(|_| "数据库锁异常".to_string())?;
-    let now = now_str();
-    conn.execute("UPDATE ai_provider SET is_active = 0", [])
-        .map_err(|e| e.to_string())?;
+    let view = {
+        let conn = db.0.lock().map_err(|_| "数据库锁异常".to_string())?;
+        let now = now_str();
+        conn.execute("UPDATE ai_provider SET is_active = 0", [])
+            .map_err(|e| e.to_string())?;
 
-    if let Some(m) = model_name.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
-        conn.execute(
-            "UPDATE ai_provider SET is_active = 1, model_name = ?1, updated_at = ?2 WHERE id = ?3",
-            params![m, now, id],
+        if let Some(m) = model_name.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+            conn.execute(
+                "UPDATE ai_provider SET is_active = 1, model_name = ?1, updated_at = ?2 WHERE id = ?3",
+                params![m, now, id],
+            )
+            .map_err(|e| e.to_string())?;
+        } else {
+            conn.execute(
+                "UPDATE ai_provider SET is_active = 1, updated_at = ?1 WHERE id = ?2",
+                params![now, id],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+
+        conn.query_row(
+            "SELECT id, name, provider_type, base_url, api_key_masked, model_name, cli_command, cli_args, working_dir, timeout_seconds, is_active, updated_at
+             FROM ai_provider WHERE id = ?1",
+            params![id],
+            |r| {
+                Ok(AiProviderView {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    provider_type: r.get(2)?,
+                    base_url: r.get(3)?,
+                    api_key_masked: r.get(4)?,
+                    model_name: r.get(5)?,
+                    cli_command: r.get(6)?,
+                    cli_args: r.get(7)?,
+                    working_dir: r.get(8)?,
+                    timeout_seconds: r.get::<_, i64>(9)?.max(15) as u64,
+                    active: r.get::<_, i64>(10)? == 1,
+                    updated_at: r.get(11)?,
+                })
+            },
         )
-        .map_err(|e| e.to_string())?;
-    } else {
-        conn.execute(
-            "UPDATE ai_provider SET is_active = 1, updated_at = ?1 WHERE id = ?2",
-            params![now, id],
-        )
-        .map_err(|e| e.to_string())?;
+        .map_err(|_| format!("未找到配置 #{id}"))?
+    };
+
+    // Reset persistent CLI sessions for this provider so the new model takes effect immediately
+    if matches!(view.provider_type.as_str(), "claude_code" | "codex") {
+        let _ = crate::ai_core::cli_session_pool::CliSessionPool::global()
+            .reset_for_provider(Some(id), Some(&view.provider_type))
+            .await;
     }
 
-    conn.query_row(
-        "SELECT id, name, provider_type, base_url, api_key_masked, model_name, cli_command, cli_args, working_dir, timeout_seconds, is_active, updated_at
-         FROM ai_provider WHERE id = ?1",
-        params![id],
-        |r| {
-            Ok(AiProviderView {
-                id: r.get(0)?,
-                name: r.get(1)?,
-                provider_type: r.get(2)?,
-                base_url: r.get(3)?,
-                api_key_masked: r.get(4)?,
-                model_name: r.get(5)?,
-                cli_command: r.get(6)?,
-                cli_args: r.get(7)?,
-                working_dir: r.get(8)?,
-                timeout_seconds: r.get::<_, i64>(9)?.max(15) as u64,
-                active: r.get::<_, i64>(10)? == 1,
-                updated_at: r.get(11)?,
-            })
-        },
-    )
-    .map_err(|_| format!("未找到配置 #{id}"))
+    Ok(view)
+}
+
+#[tauri::command]
+pub async fn reset_cli_session(session_key: Option<String>) -> Result<usize, String> {
+    Ok(crate::ai_core::cli_session_pool::CliSessionPool::global()
+        .reset_session(session_key.as_deref().unwrap_or(""))
+        .await)
+}
+
+#[tauri::command]
+pub async fn list_cli_sessions() -> Result<Vec<crate::ai_core::cli_session_pool::CliSessionSummary>, String> {
+    Ok(crate::ai_core::cli_session_pool::CliSessionPool::global()
+        .list_sessions()
+        .await)
+}
+
+#[cfg(test)]
+mod local_cli_models_tests {
+    use super::*;
+
+    #[test]
+    fn collects_claude_and_codex_models_from_local_config_and_presets() {
+        let tmp = std::env::temp_dir().join(format!("ls-agent-cli-models-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join(".claude")).unwrap();
+        std::fs::create_dir_all(tmp.join(".codex")).unwrap();
+        std::fs::write(
+            tmp.join(".claude").join("settings.json"),
+            r#"{"model": "claude-custom-local-1"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.join(".codex").join("config.toml"),
+            r#"model = "gpt-5.4-codex-preview"
+approval_policy = "on-request"
+"#,
+        )
+        .unwrap();
+
+        let claude_models = collect_local_cli_models("claude_code", "claude-saved-x", Some(&tmp));
+        assert!(claude_models.contains(&"claude-saved-x".to_string()));
+        assert!(claude_models.contains(&"claude-custom-local-1".to_string()));
+        assert!(claude_models.contains(&"claude-sonnet-4-6".to_string()));
+
+        let codex_models = collect_local_cli_models("codex", "", Some(&tmp));
+        assert!(codex_models.contains(&"gpt-5.4-codex-preview".to_string()));
+        assert!(codex_models.contains(&"gpt-5.3-codex".to_string()));
+        assert!(codex_models.contains(&"o3".to_string()));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }
 

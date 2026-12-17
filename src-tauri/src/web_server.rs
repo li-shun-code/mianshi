@@ -1062,6 +1062,40 @@ async fn dispatch_command(app: &AppHandle, cmd: &str, args: Value) -> Result<Val
             db,
             arg_i64(&args, "id"),
             arg_opt_str(&args, "modelName"),
+        ).await),
+        "reset_cli_session" => to_val(commands::reset_cli_session(arg_opt_str(&args, "sessionKey")).await),
+        "list_cli_sessions" => to_val(commands::list_cli_sessions().await),
+        "synthesize_interview_tts" => to_val(commands::synthesize_interview_tts(
+            arg_str(&args, "text"),
+            arg_opt_str(&args, "voice"),
+            arg_opt_str(&args, "rate"),
+        ).await),
+        "browser_detect_chrome" => to_val(commands::browser_detect_chrome()),
+        "ssh_pty_open" => to_val(commands::ssh_pty_open(
+            app.clone(),
+            app.state::<crate::ai_core::pty_ssh::SshPtyState>(),
+            arg_str(&args, "host"),
+            args.get("port").and_then(|v| v.as_u64()).map(|n| n as u16),
+            arg_str(&args, "username"),
+            arg_opt_str(&args, "identityFile"),
+            arg_opt_str(&args, "password"),
+            args.get("cols").and_then(|v| v.as_u64()).map(|n| n as u16),
+            args.get("rows").and_then(|v| v.as_u64()).map(|n| n as u16),
+        )),
+        "ssh_pty_write" => to_val(commands::ssh_pty_write(
+            app.state::<crate::ai_core::pty_ssh::SshPtyState>(),
+            arg_str(&args, "sessionId"),
+            arg_str(&args, "data"),
+        )),
+        "ssh_pty_resize" => to_val(commands::ssh_pty_resize(
+            app.state::<crate::ai_core::pty_ssh::SshPtyState>(),
+            arg_str(&args, "sessionId"),
+            args.get("cols").and_then(|v| v.as_u64()).unwrap_or(100) as u16,
+            args.get("rows").and_then(|v| v.as_u64()).unwrap_or(28) as u16,
+        )),
+        "ssh_pty_close" => to_val(commands::ssh_pty_close(
+            app.state::<crate::ai_core::pty_ssh::SshPtyState>(),
+            arg_str(&args, "sessionId"),
         )),
         "delete_ai_provider" => to_val(commands::delete_ai_provider(db, arg_i64(&args, "id"))),
         "fetch_ai_provider_models" => {
@@ -1106,6 +1140,7 @@ async fn dispatch_command(app: &AppHandle, cmd: &str, args: Value) -> Result<Val
                 args.get("port").and_then(|v| v.as_u64()).map(|n| n as u16),
                 arg_str(&args, "username"),
                 arg_opt_str(&args, "identityFile"),
+                arg_opt_str(&args, "password"),
             )
             .await,
         ),
@@ -1115,6 +1150,7 @@ async fn dispatch_command(app: &AppHandle, cmd: &str, args: Value) -> Result<Val
                 args.get("port").and_then(|v| v.as_u64()).map(|n| n as u16),
                 arg_str(&args, "username"),
                 arg_opt_str(&args, "identityFile"),
+                arg_opt_str(&args, "password"),
                 arg_str(&args, "remoteCommand"),
                 args.get("timeoutSeconds").and_then(|v| v.as_u64()),
             )
@@ -1128,6 +1164,7 @@ async fn dispatch_command(app: &AppHandle, cmd: &str, args: Value) -> Result<Val
                     args.get("port").and_then(|v| v.as_u64()).map(|n| n as u16),
                     arg_str(&args, "username"),
                     arg_opt_str(&args, "identityFile"),
+                    arg_opt_str(&args, "password"),
                     arg_str(&args, "localDir"),
                     arg_str(&args, "remoteDir"),
                     excludes,
@@ -1211,7 +1248,6 @@ async fn dispatch_command(app: &AppHandle, cmd: &str, args: Value) -> Result<Val
                 args.get("enabledRuleFiles").cloned().unwrap_or(Value::Null),
             )
             .ok();
-            let post_edit_hook = arg_opt_str(&args, "postEditHook");
             let active_plan_context = arg_opt_str(&args, "activePlanContext");
             let sdd_phase_hint = arg_opt_str(&args, "sddPhaseHint");
             to_val(
@@ -1242,7 +1278,6 @@ async fn dispatch_command(app: &AppHandle, cmd: &str, args: Value) -> Result<Val
                     arg_opt_str(&args, "responseVisualIntent"),
                     permission_mode,
                     enabled_rule_files,
-                    post_edit_hook,
                     active_plan_context,
                     sdd_phase_hint,
                     None,
@@ -1329,7 +1364,6 @@ async fn dispatch_command(app: &AppHandle, cmd: &str, args: Value) -> Result<Val
         "git_workspace_status" => to_val(commands::git_workspace_status(arg_str(&args, "repoDir")).await),
         "git_file_diff" => to_val(commands::git_file_diff(arg_str(&args, "repoDir"), arg_opt_str(&args, "filePath")).await),
         "git_create_checkpoint" => to_val(commands::git_create_checkpoint(arg_str(&args, "repoDir"), arg_opt_str(&args, "label")).await),
-        "git_restore_checkpoint" => to_val(commands::git_restore_checkpoint(arg_str(&args, "repoDir"), arg_str(&args, "refName")).await),
         "git_list_worktrees" => to_val(commands::git_list_worktrees(arg_str(&args, "repoDir")).await),
         "git_create_worktree" => to_val(commands::git_create_worktree(arg_str(&args, "repoDir"), arg_str(&args, "branchName")).await),
         "git_remove_worktree" => to_val(commands::git_remove_worktree(arg_str(&args, "repoDir"), arg_str(&args, "worktreePath"), args.get("force").and_then(|v| v.as_bool())).await),
@@ -1347,9 +1381,9 @@ async fn dispatch_command(app: &AppHandle, cmd: &str, args: Value) -> Result<Val
             let env_map = serde_json::from_value(args.get("env").cloned().unwrap_or(Value::Null)).ok();
             to_val(commands::call_mcp_tool(arg_str(&args, "transport"), arg_opt_str(&args, "command"), cmd_args, arg_opt_str(&args, "url"), env_map, arg_str(&args, "toolName"), arg_opt_str(&args, "argumentsJson")).await)
         }
-        "list_ssh_dir" => to_val(commands::list_ssh_dir(arg_str(&args, "host"), args.get("port").and_then(|v| v.as_u64()).map(|n| n as u16), arg_str(&args, "username"), arg_opt_str(&args, "identityFile"), arg_opt_str(&args, "remotePath")).await),
-        "read_ssh_file" => to_val(commands::read_ssh_file(arg_str(&args, "host"), args.get("port").and_then(|v| v.as_u64()).map(|n| n as u16), arg_str(&args, "username"), arg_opt_str(&args, "identityFile"), arg_str(&args, "remotePath")).await),
-        "upload_file_via_ssh" => to_val(commands::upload_file_via_ssh(arg_str(&args, "host"), args.get("port").and_then(|v| v.as_u64()).map(|n| n as u16), arg_str(&args, "username"), arg_opt_str(&args, "identityFile"), arg_str(&args, "localFile"), arg_str(&args, "remoteDir")).await),
+        "list_ssh_dir" => to_val(commands::list_ssh_dir(arg_str(&args, "host"), args.get("port").and_then(|v| v.as_u64()).map(|n| n as u16), arg_str(&args, "username"), arg_opt_str(&args, "identityFile"), arg_opt_str(&args, "password"), arg_opt_str(&args, "remotePath")).await),
+        "read_ssh_file" => to_val(commands::read_ssh_file(arg_str(&args, "host"), args.get("port").and_then(|v| v.as_u64()).map(|n| n as u16), arg_str(&args, "username"), arg_opt_str(&args, "identityFile"), arg_opt_str(&args, "password"), arg_str(&args, "remotePath")).await),
+        "upload_file_via_ssh" => to_val(commands::upload_file_via_ssh(arg_str(&args, "host"), args.get("port").and_then(|v| v.as_u64()).map(|n| n as u16), arg_str(&args, "username"), arg_opt_str(&args, "identityFile"), arg_opt_str(&args, "password"), arg_str(&args, "localFile"), arg_str(&args, "remoteDir")).await),
         "browser_fetch_page" => {
             let headers = serde_json::from_value(args.get("headers").cloned().unwrap_or(Value::Null)).ok();
             to_val(commands::browser_fetch_page(arg_str(&args, "url"), arg_opt_str(&args, "method"), headers, arg_opt_str(&args, "body"), args.get("timeoutSeconds").and_then(|v| v.as_u64())).await)

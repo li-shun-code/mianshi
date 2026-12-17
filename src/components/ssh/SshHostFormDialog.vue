@@ -11,6 +11,7 @@ defineProps<{
     username: string;
     authType: string;
     identityFile: string;
+    password?: string;
     defaultRemoteDir: string;
     postDeployCmd: string;
     excludeText: string;
@@ -84,12 +85,25 @@ defineEmits<{
             <el-option label="SSH 私钥文件" value="key" />
             <el-option label="ssh-agent 免密" value="agent" />
             <el-option label="~/.ssh/config 托管" value="config" />
+            <el-option label="密码登录（仅本次会话内存）" value="password" />
           </el-select>
         </div>
       </div>
       <div v-if="hostForm.authType === 'key'">
         <label class="block text-xs font-medium text-slate-600 mb-1">私钥路径（仅存路径，不上传私钥内容）</label>
         <el-input v-model="hostForm.identityFile" placeholder="~/.ssh/id_ed25519" />
+      </div>
+      <div>
+        <label class="block text-xs font-medium text-slate-600 mb-1">
+          SSH 密码（可选，仅暂存本次会话内存，绝不写入 localStorage 或命令行参数）
+        </label>
+        <el-input
+          v-model="hostForm.password"
+          type="password"
+          show-password
+          autocomplete="new-password"
+          placeholder="密钥免密时可留空；需密码认证时填写"
+        />
       </div>
       <div>
         <label class="block text-xs font-medium text-slate-600 mb-1">默认远程部署目录</label>

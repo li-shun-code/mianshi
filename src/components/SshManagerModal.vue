@@ -15,6 +15,7 @@ import {
   Refresh,
   Upload,
 } from '@element-plus/icons-vue';
+import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { tauriApi } from '../api/tauri';
 
 interface SshRemoteEntry {
@@ -29,6 +30,9 @@ import {
   appendDeployHistory,
   buildSshDeployCommandPreview,
   deleteSshHost,
+  setSessionSshPassword,
+  getSessionSshPassword,
+  clearSessionSshPassword,
   loadDeployHistory,
   loadSshHosts,
   markSshHostTestResult,
@@ -96,6 +100,7 @@ const hostForm = reactive<{
   username: string;
   authType: SshAuthType;
   identityFile: string;
+  password: string;
   defaultRemoteDir: string;
   postDeployCmd: string;
   excludeText: string;
@@ -107,6 +112,7 @@ const hostForm = reactive<{
   username: 'root',
   authType: 'key',
   identityFile: '~/.ssh/id_ed25519',
+  password: '',
   defaultRemoteDir: '/opt/apps',
   postDeployCmd: '',
   excludeText: DEFAULT_DEPLOY_EXCLUDES.join(', '),
@@ -126,6 +132,128 @@ const deploySteps = ref<string[]>([]);
 // ---- Interactive SSH Terminal Tab State ----
 const selectedExecHostId = ref('');
 const remoteCommand = ref('');
+
+// ---- True POSIX PTY Interactive Terminal State ----
+const terminalMode = ref<'command' | 'pty'>('command');
+const ptySessionId = ref<string | null>(null);
+const ptyOutput = ref('');
+const ptyInput = ref('');
+const ptyOpening = ref(false);
+const ptyCols = ref(100);
+const ptyRows = ref(28);
+const ptyScrollRef = ref<HTMLElement | null>(null);
+let unlistenPtyOutput: UnlistenFn | null = null;
+
+function stripAnsiForDisplay(raw: string): string {
+  return raw.replace(/\[[0-9;?]*[a-zA-Z]/g, '').replace(/\][^]*/g, '');
+}
+
+async function openPtySession() {
+  const host = selectedExecHost.value;
+  if (!host) {
+    ElMessage.warning('请先选择一个 SSH 主机');
+    return;
+  }
+  await closePtySession();
+  ptyOpening.value = true;
+  ptyOutput.value = `正在建立 ${host.username}@${host.host}:${host.port} 的真 PTY 交互会话…
+`;
+  try {
+    if (!unlistenPtyOutput) {
+      try {
+        unlistenPtyOutput = await listen<{
+          sessionId: string;
+          data: string;
+          closed: boolean;
+          exitCode?: number | null;
+        }>('ssh-pty-output', (ev) => {
+          const payload = ev.payload;
+          if (!payload || payload.sessionId !== ptySessionId.value) return;
+          if (payload.data) {
+            ptyOutput.value += stripAnsiForDisplay(payload.data);
+            if (ptyOutput.value.length > 120000) {
+              ptyOutput.value = ptyOutput.value.slice(-100000);
+            }
+            nextTick(() => {
+              if (ptyScrollRef.value) {
+                ptyScrollRef.value.scrollTop = ptyScrollRef.value.scrollHeight;
+              }
+            });
+          }
+          if (payload.closed) {
+            ptyOutput.value += `
+[PTY 会话已关闭${payload.exitCode != null ? `，退出码 ${payload.exitCode}` : ''}]
+`;
+            ptySessionId.value = null;
+          }
+        });
+      } catch {
+        // non-Tauri environment
+      }
+    }
+    const res = await tauriApi.sshPtyOpen({
+      host: host.host,
+      port: host.port,
+      username: host.username,
+      identityFile: host.identityFile || null,
+      password: getSessionSshPassword(host.id) || null,
+      cols: ptyCols.value,
+      rows: ptyRows.value,
+    });
+    ptySessionId.value = res.sessionId;
+    ElMessage.success(`已建立真 PTY 交互终端 (${res.cols}x${res.rows})`);
+  } catch (err) {
+    ptyOutput.value += `
+[启动 PTY 失败] ${String(err)}
+`;
+    ElMessage.error(`启动真 PTY 失败：${String(err)}`);
+  } finally {
+    ptyOpening.value = false;
+  }
+}
+
+async function sendPtyLine() {
+  if (!ptySessionId.value) return;
+  const line = ptyInput.value;
+  ptyInput.value = '';
+  try {
+    await tauriApi.sshPtyWrite(ptySessionId.value, `${line}
+`);
+  } catch (err) {
+    ElMessage.error(String(err));
+  }
+}
+
+async function sendPtyControl(seq: string) {
+  if (!ptySessionId.value) return;
+  try {
+    await tauriApi.sshPtyWrite(ptySessionId.value, seq);
+  } catch (err) {
+    ElMessage.error(String(err));
+  }
+}
+
+async function applyPtyResize() {
+  if (!ptySessionId.value) return;
+  try {
+    await tauriApi.sshPtyResize(ptySessionId.value, ptyCols.value, ptyRows.value);
+  } catch {
+    // ignore
+  }
+}
+
+async function closePtySession() {
+  if (ptySessionId.value) {
+    const sid = ptySessionId.value;
+    ptySessionId.value = null;
+    try {
+      await tauriApi.sshPtyClose(sid);
+    } catch {
+      // ignore
+    }
+  }
+}
+
 
 // ---- Remote File Browser Tab State ----
 const selectedFilesHostId = ref('');
@@ -285,6 +413,7 @@ function openCreateHost() {
   hostForm.username = 'root';
   hostForm.authType = 'key';
   hostForm.identityFile = '~/.ssh/id_ed25519';
+  hostForm.password = '';
   hostForm.defaultRemoteDir = props.activeProjectName
     ? `/opt/apps/${props.activeProjectName.toLowerCase().replace(/[^a-z0-9_-]+/g, '-')}`
     : '/opt/apps';
@@ -303,6 +432,7 @@ function openEditHost(h: SshHostRecord) {
   hostForm.username = h.username;
   hostForm.authType = h.authType;
   hostForm.identityFile = h.identityFile || '';
+  hostForm.password = getSessionSshPassword(h.id) || '';
   hostForm.defaultRemoteDir = h.defaultRemoteDir;
   hostForm.postDeployCmd = h.postDeployCmd || '';
   hostForm.excludeText = (h.excludePatterns || DEFAULT_DEPLOY_EXCLUDES).join(', ');
@@ -385,7 +515,8 @@ async function removeHost(h: SshHostRecord) {
       cancelButtonText: '取消',
       confirmButtonClass: 'el-button--danger',
     });
-    hosts.value = deleteSshHost(h.id);
+    clearSessionSshPassword(h.id);
+  hosts.value = deleteSshHost(h.id);
     if (connectedHostId.value === h.id) {
       connectedHostId.value = null;
       terminalCwd.value = '~';
@@ -431,6 +562,7 @@ async function handleTestHost(h: SshHostRecord) {
       port: h.port,
       username: h.username,
       identityFile: h.identityFile || null,
+      password: getSessionSshPassword(h.id) || null,
     });
     hosts.value = markSshHostTestResult(h.id, res.success);
     if (res.success) {
@@ -480,6 +612,7 @@ async function handleConnectTerminal() {
       port: host.port,
       username: host.username,
       identityFile: host.identityFile || null,
+      password: getSessionSshPassword(host.id) || null,
       remoteCommand: initCmd,
       timeoutSeconds: 15,
     });
@@ -639,6 +772,7 @@ async function handleRunRemoteCommand() {
       port: host.port,
       username: host.username,
       identityFile: host.identityFile || null,
+      password: getSessionSshPassword(host.id) || null,
       remoteCommand: wrapped,
       timeoutSeconds: 60,
     });
@@ -1030,6 +1164,9 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
+  void closePtySession();
+  unlistenPtyOutput?.();
+  unlistenPtyOutput = null;
   window.removeEventListener('devnote:approval-resolved', handleRemoteDeployApproval);
 });
 </script>
@@ -1242,10 +1379,28 @@ onBeforeUnmount(() => {
           </div>
 
           <div class="flex items-center gap-1.5">
+            <div class="inline-flex items-center rounded-lg border border-slate-200 bg-white p-0.5 text-[11px]">
+              <button
+                type="button"
+                class="rounded px-2 py-0.5 transition cursor-pointer"
+                :class="terminalMode === 'command' ? 'bg-[#336699] text-white' : 'text-slate-600 hover:bg-slate-100'"
+                @click="terminalMode = 'command'"
+              >
+                命令模式
+              </button>
+              <button
+                type="button"
+                class="rounded px-2 py-0.5 transition cursor-pointer"
+                :class="terminalMode === 'pty' ? 'bg-[#336699] text-white' : 'text-slate-600 hover:bg-slate-100'"
+                @click="terminalMode = 'pty'"
+              >
+                真 PTY 交互终端
+              </button>
+            </div>
             <el-button size="small" plain :icon="CopyDocument" @click="copyTerminalTranscript">
               复制输出
             </el-button>
-            <el-button size="small" plain @click="clearTerminalScreen">清屏</el-button>
+            <el-button size="small" plain @click="terminalMode === 'pty' ? (ptyOutput = '') : clearTerminalScreen()">清屏</el-button>
           </div>
         </div>
 
@@ -1264,8 +1419,73 @@ onBeforeUnmount(() => {
           </button>
         </div>
 
+        <!-- 真 PTY 交互式终端面板（支持 vim / top / 交互式 Shell） -->
+        <div
+          v-if="terminalMode === 'pty'"
+          class="rounded-xl border border-slate-800 bg-[#0F172A] text-slate-100 overflow-hidden shadow-inner flex flex-col"
+        >
+          <div class="px-3.5 py-2 bg-slate-900/90 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-300">
+            <div class="flex items-center gap-2">
+              <span class="w-2 h-2 rounded-full" :class="ptySessionId ? 'bg-emerald-400' : 'bg-slate-500'" />
+              <span>{{ ptySessionId ? `PTY 会话活跃 (${ptyCols}x${ptyRows})` : 'PTY 未连接' }}</span>
+            </div>
+            <div class="flex items-center gap-1.5">
+              <el-button
+                v-if="!ptySessionId"
+                size="small"
+                type="primary"
+                :loading="ptyOpening"
+                :disabled="!selectedExecHost"
+                @click="openPtySession"
+              >
+                启动真 PTY Shell
+              </el-button>
+              <template v-else>
+                <button
+                  type="button"
+                  class="rounded border border-slate-700 bg-slate-800 px-2 py-0.5 text-[10.5px] text-slate-200 hover:bg-slate-700 cursor-pointer"
+                  @click="sendPtyControl('\x03')"
+                >
+                  Ctrl+C
+                </button>
+                <button
+                  type="button"
+                  class="rounded border border-slate-700 bg-slate-800 px-2 py-0.5 text-[10.5px] text-slate-200 hover:bg-slate-700 cursor-pointer"
+                  @click="sendPtyControl('\x1b')"
+                >
+                  ESC
+                </button>
+                <button
+                  type="button"
+                  class="rounded border border-slate-700 bg-slate-800 px-2 py-0.5 text-[10.5px] text-slate-200 hover:bg-slate-700 cursor-pointer"
+                  @click="ptyCols = ptyCols === 100 ? 132 : 100; applyPtyResize()"
+                >
+                  调整列宽 ({{ ptyCols }})
+                </button>
+                <el-button size="small" type="danger" plain @click="closePtySession">关闭 PTY</el-button>
+              </template>
+            </div>
+          </div>
+          <pre
+            ref="ptyScrollRef"
+            class="h-[310px] overflow-y-auto px-4 py-3 font-mono text-[12px] leading-relaxed whitespace-pre-wrap text-slate-100 m-0"
+          >{{ ptyOutput || '点击右上角「启动真 PTY Shell」即可运行 vim / top / 交互式 bash。' }}</pre>
+          <div class="border-t border-slate-800 bg-slate-900/80 px-3 py-2 flex items-center gap-2">
+            <input
+              v-model="ptyInput"
+              type="text"
+              :disabled="!ptySessionId"
+              placeholder="输入命令或交互文本后按 Enter 发送至 PTY（支持上方 Ctrl+C / ESC 控制键）"
+              class="flex-1 bg-transparent font-mono text-xs text-slate-100 placeholder:text-slate-500 outline-none"
+              @keyup.enter="sendPtyLine"
+            />
+            <el-button size="small" type="primary" :disabled="!ptySessionId" @click="sendPtyLine">发送</el-button>
+          </div>
+        </div>
+
         <!-- 交互终端显示与输入区 -->
         <div
+          v-else
           class="rounded-xl border border-slate-800 bg-[#0F172A] text-slate-100 overflow-hidden shadow-inner flex flex-col"
           @click="focusTerminalInput"
         >

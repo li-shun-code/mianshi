@@ -37,6 +37,7 @@ pub fn run() {
             app.manage(CryptoState(crypto));
             app.manage(ActiveStreamsState::default());
             app.manage(ToolApprovalState::default());
+            app.manage(ai_core::pty_ssh::SshPtyState::default());
             app.manage(DbPathState(data_dir.join("zhimian.db")));
             app.manage(DbState(Mutex::new(conn)));
             app.manage(web_server::WebServerState::new(&data_dir));
@@ -76,7 +77,6 @@ pub fn run() {
             commands::git_workspace_status,
             commands::git_file_diff,
             commands::git_create_checkpoint,
-            commands::git_restore_checkpoint,
             commands::git_list_worktrees,
             commands::git_create_worktree,
             commands::git_remove_worktree,
@@ -161,6 +161,14 @@ pub fn run() {
             commands::bg_process_list,
             commands::bg_process_status,
             commands::bg_process_kill,
+            commands::reset_cli_session,
+            commands::list_cli_sessions,
+            commands::ssh_pty_open,
+            commands::ssh_pty_write,
+            commands::ssh_pty_resize,
+            commands::ssh_pty_close,
+            commands::synthesize_interview_tts,
+            commands::browser_detect_chrome,
         ])
         .run(tauri::generate_context!())
         .expect("error while running ls-agent");

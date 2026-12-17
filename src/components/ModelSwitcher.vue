@@ -43,7 +43,9 @@ const {
   refreshProviders,
   fetchModelsForProvider,
   switchProviderOrModel,
+  supportsModelPicker,
 } = useAiProviderStore();
+const customModelInput = ref('');
 
 const popoverVisible = ref(false);
 const switching = ref(false);
@@ -155,7 +157,7 @@ async function onPopoverShow() {
   try {
     await refreshProviders();
     const cur = activeProvider.value;
-    if (cur && cur.providerType === 'openai_api') {
+    if (cur && supportsModelPicker(cur.providerType)) {
       expandedApiProviderId.value = cur.id;
       void fetchModelsForProvider(cur.id, false).catch(() => {});
     }
@@ -200,6 +202,14 @@ async function handleSelectModel(p: AiProviderView, modelName: string) {
   } finally {
     switching.value = false;
   }
+}
+
+
+async function handleApplyCustomModel(p: AiProviderView) {
+  const custom = customModelInput.value.trim();
+  if (!custom) return;
+  customModelInput.value = '';
+  await handleSelectModel(p, custom);
 }
 
 async function toggleProviderModels(p: AiProviderView, force = false) {
@@ -445,7 +455,7 @@ onBeforeUnmount(() => {
               </button>
 
               <button
-                v-if="p.providerType === 'openai_api'"
+                v-if="supportsModelPicker(p.providerType)"
                 type="button"
                 class="px-2 py-1 rounded-lg text-[11px] font-medium transition cursor-pointer flex items-center gap-1"
                 :class="
@@ -466,7 +476,7 @@ onBeforeUnmount(() => {
 
           <!-- OpenAI 兼容 API 的在线模型列表子面板 -->
           <div
-            v-if="p.providerType === 'openai_api' && expandedApiProviderId === p.id"
+            v-if="supportsModelPicker(p.providerType) && expandedApiProviderId === p.id"
             class="px-2.5 pb-2.5 pt-1.5 border-t border-slate-100 bg-slate-50/70 space-y-2"
           >
             <div class="flex items-center gap-1.5">
@@ -487,6 +497,24 @@ onBeforeUnmount(() => {
                 @click.stop="toggleProviderModels(p, true)"
               >
                 <Refresh class="w-3.5 h-3.5" :class="{ 'animate-spin': loadingModelsByProvider[p.id] }" />
+              </button>
+            </div>
+
+            <div class="flex items-center gap-1.5">
+              <input
+                v-model="customModelInput"
+                type="text"
+                placeholder="手动输入任意模型 ID（如 claude-opus-4-6 / gpt-5.3-codex）"
+                class="flex-1 h-7 px-2 rounded-lg border border-slate-200 bg-white text-[11px] font-mono text-slate-700 outline-none focus:border-[#336699]"
+                @keyup.enter.stop="handleApplyCustomModel(p)"
+              />
+              <button
+                type="button"
+                class="h-7 px-2.5 rounded-lg bg-[#336699] text-white text-[11px] font-medium hover:bg-[#2a5580] disabled:opacity-40 cursor-pointer shrink-0"
+                :disabled="!customModelInput.trim() || switching"
+                @click.stop="handleApplyCustomModel(p)"
+              >
+                应用
               </button>
             </div>
 
