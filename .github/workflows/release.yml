@@ -38,8 +38,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 20
-          cache: 'npm'
+          node-version: 22
 
       - name: Install Rust stable & targets
         uses: dtolnay/rust-toolchain@stable
@@ -51,8 +50,24 @@ jobs:
         with:
           workspaces: './src-tauri -> target'
 
+      - name: Setup uv (for offline Hermes runtime bundle)
+        uses: astral-sh/setup-uv@v4
+
+      - name: Bundle offline Hermes Agent runtime (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: powershell -ExecutionPolicy Bypass -File scripts/bundle-hermes-runtime.ps1
+
+      - name: Bundle offline Hermes Agent runtime (macOS/Linux)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: bash scripts/bundle-hermes-runtime.sh
+
       - name: Install frontend dependencies
-        run: npm ci
+        run: npm install --no-audit --no-fund
+
+      - name: Run frontend unit tests
+        run: npm test
 
       - name: Build Tauri installers (tag release)
         if: startsWith(github.ref, 'refs/tags/v')
@@ -62,7 +77,7 @@ jobs:
         with:
           tagName: v__VERSION__
           releaseName: 'ls-agent v__VERSION__'
-          releaseBody: '纯客户端跨平台桌面版：包含 macOS Universal (.dmg，兼容 Apple Silicon & Intel) 与 Windows x64 (.exe / .msi)。'
+          releaseBody: 'ls-agent v__VERSION__：离线内嵌开源 Hermes Agent (ACP) + React 19 / Tailwind CSS / shadcn/ui 多会话并发工作台，包含 macOS Universal (.dmg) 与 Windows x64 (.exe / .msi)。'
           releaseDraft: false
           prerelease: false
           args: ${{ matrix.args }}

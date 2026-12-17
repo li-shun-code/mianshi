@@ -20,5 +20,15 @@
       "@/*": ["./src/*"]
     }
   },
-  "include": ["src/**/*.ts", "src/**/*.tsx", "src/**/*.d.ts", "tests/**/*.ts", "tests/**/*.tsx"]
+  "include": [
+    "src/App.tsx",
+    "src/main.tsx",
+    "src/lib/**/*.ts",
+    "src/stores/**/*.ts",
+    "src/components/ui/**/*.tsx",
+    "src/components/markdown/**/*.tsx",
+    "src/features/**/*.tsx",
+    "tests/mermaidBlock.test.tsx",
+    "tests/runtimeSessionStore.test.ts"
+  ]
 }
