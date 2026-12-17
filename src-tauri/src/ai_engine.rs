@@ -1076,6 +1076,7 @@ pub struct StreamOptions {
     pub approval_session_scope: Option<String>,
     pub(crate) workspace_test_runner: Option<WorkspaceTestCallback>,
     pub(crate) task_repo: Option<crate::commands::project_targets::TaskRepo>,
+    pub post_edit_hook: Option<String>,
     pub usage_reporter: Option<UsageReporterCallback>,
     pub prompt_cache_key: Option<String>,
     pub volatile_turn_context: Option<String>,
@@ -3155,7 +3156,7 @@ async fn execute_async_agent_tool_with_edit_proof(
                 if let Err(e) = scope.verify().await { return e; }
                 if let Err(e) = task_patch_ok(Path::new(scope.root()), path) { return e; }
             } else if let Some(proj) = writable_roots.first() {
-                let pre = run_lifecycle_hooks(proj, "PreToolUse", "patch_file", Some(path), opts).await;
+                let pre = run_lifecycle_hooks(proj, "PreToolUse", "patch_file", Some(path), None, opts).await;
                 if let Some(blk) = pre.iter().find(|o| o.blocked) {
                     return format!("PreToolUse Hook 拦截 patch_file: {}", blk.output);
                 }
@@ -3178,6 +3179,7 @@ async fn execute_async_agent_tool_with_edit_proof(
                         "PostToolUse",
                         "patch_file",
                         Some(path),
+                        opts.and_then(|o| o.post_edit_hook.as_deref()),
                         opts,
                     )
                     .await;
@@ -3211,7 +3213,7 @@ async fn execute_async_agent_tool_with_edit_proof(
                 return err;
             }
             if let Some(proj) = writable_roots.first() {
-                let pre = run_lifecycle_hooks(proj, "PreToolUse", "write_file", Some(path), opts).await;
+                let pre = run_lifecycle_hooks(proj, "PreToolUse", "write_file", Some(path), None, opts).await;
                 if let Some(blk) = pre.iter().find(|o| o.blocked) {
                     return format!("PreToolUse Hook 拦截 write_file: {}", blk.output);
                 }
@@ -3226,6 +3228,7 @@ async fn execute_async_agent_tool_with_edit_proof(
                         "PostToolUse",
                         "write_file",
                         Some(path),
+                        opts.and_then(|o| o.post_edit_hook.as_deref()),
                         opts,
                     )
                     .await;
@@ -3885,7 +3888,7 @@ where
                     let stop_outcomes = tokio::select! {
                         biased;
                         _ = wait_cancelled(&mut cancel_rx) => return Err(STREAM_CANCELLED_ERR.to_string()),
-                        results = run_lifecycle_hooks(proj, "Stop", "stop", None, Some(opts)) => results,
+                        results = run_lifecycle_hooks(proj, "Stop", "stop", None, None, Some(opts)) => results,
                     };
                     let failed: Vec<String> = stop_outcomes
                         .iter()
@@ -4010,10 +4013,11 @@ where
                     continue;
                 }
                 let has_test_conflict = workspace_tests.first.is_some() &&
-                    writable_roots.first().is_some_and(|root| {
-                        let hooks = load_project_hooks(root);
-                        !hooks.pre_tool_use.is_empty() || !hooks.post_tool_use.is_empty() || !hooks.stop.is_empty()
-                    });
+                    (opts.post_edit_hook.as_deref().is_some_and(|v| !v.trim().is_empty()) ||
+                        writable_roots.first().is_some_and(|root| {
+                            let hooks = load_project_hooks(root);
+                            !hooks.pre_tool_use.is_empty() || !hooks.post_tool_use.is_empty() || !hooks.stop.is_empty()
+                        }));
                 let output = run_workspace_test(
                     test_runner, cancel_rx.clone(), tc, &mut workspace_tests, has_test_conflict,
                     &visible_intent, on_activity,

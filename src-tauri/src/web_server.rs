@@ -1278,6 +1278,7 @@ async fn dispatch_command(app: &AppHandle, cmd: &str, args: Value) -> Result<Val
                     arg_opt_str(&args, "responseVisualIntent"),
                     permission_mode,
                     enabled_rule_files,
+                    arg_opt_str(&args, "postEditHook"),
                     active_plan_context,
                     sdd_phase_hint,
                     None,
