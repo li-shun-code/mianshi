@@ -25,3 +25,12 @@ Four-tier workspace execution control (**Plan** read-only, **Ask** interactive a
 
 **IM Bridge**:
 Lightweight local integration panel for forwarding or receiving assistant messages via WeCom (single-step webhook) or QQ (QQ Official Bot `AppID:AppSecret` / NapCat OneBot local preset).
+
+**Git Review (`git_review`)**:
+Read-only, HEAD-pinned diff review flow (`git_review.rs` / `GitReview.vue`) using bounded server-side snapshot tickets (`ReviewRegistry`) that never mutate `.git/index` or execute repository hooks/filters.
+
+**Task Repo (`TaskRepo`)**:
+Desktop-only single-repository binding (`project_targets.rs` / `TaskRepoPicker.vue`) that pins a Work-mode turn or test preset to one verified Git root and re-checks HEAD/metadata fingerprints before dispatch and after approval.
+
+**Execution Receipts (`AgentRunEvidence`)**:
+Sequence-checked native desktop verification records (`task_core.rs` / `agentRunEvidence.ts` / `AgentRunEvidence.vue`) scoped to `(threadId, turnId, toolCallId)` that surface real baseline and post-edit test outputs independently of model prose.

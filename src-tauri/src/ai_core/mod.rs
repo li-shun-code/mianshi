@@ -5,9 +5,12 @@
 //! - `workspace_tools`: Hermes-style workspace exec/patch/write tools with strict directory sandbox and loop breaker.
 
 pub mod approval;
+pub mod bg_process;
 pub mod codex_app_server;
 pub mod hooks;
+pub mod mcp_pool;
 pub mod memory_fs;
+pub mod output_offload;
 pub mod project_rules;
 pub mod prompts;
 pub mod runner;

@@ -128,7 +128,7 @@ const headerText = computed(() => {
     class="rounded-xl border transition-colors overflow-hidden"
     :class="
       running
-        ? 'border-blue-200/80 bg-blue-50/35'
+        ? 'border-[#336699]/35 bg-[#336699]/[0.04]'
         : 'border-slate-200/80 bg-white/90'
     "
   >
@@ -141,18 +141,18 @@ const headerText = computed(() => {
       <div class="min-w-0 flex items-center gap-2">
         <span
           class="w-4 h-4 rounded-full flex items-center justify-center shrink-0"
-          :class="running ? 'text-blue-600' : 'bg-emerald-50 text-emerald-600'"
+          :class="running ? 'text-[#336699]' : 'bg-emerald-50 text-emerald-600'"
         >
           <Loading v-if="running" class="w-3.5 h-3.5 animate-spin" />
           <Check v-else class="w-3 h-3" />
         </span>
-        <span class="text-[11px] font-medium truncate" :class="running ? 'text-blue-800' : 'text-slate-600'">
+        <span class="text-[11px] font-medium truncate" :class="running ? 'text-[#336699]' : 'text-slate-600'">
           {{ headerText }}
         </span>
       </div>
 
       <div class="flex items-center gap-1.5 shrink-0 text-[10px] text-slate-400">
-        <span v-if="running && steps.length > 1" class="font-mono text-blue-600/80">{{ steps.length }} 步</span>
+        <span v-if="running && steps.length > 1" class="font-mono text-[#336699]/80">{{ steps.length }} 步</span>
         <ArrowRight class="w-3 h-3 transition-transform" :class="{ 'rotate-90': expanded }" />
       </div>
     </button>
@@ -172,7 +172,7 @@ const headerText = computed(() => {
               st.kind === 'error'
                 ? 'border-amber-500'
                 : running && idx === steps.length - 1
-                  ? 'border-blue-500 ring-2 ring-blue-100'
+                  ? 'border-[#336699] ring-2 ring-[#336699]/15'
                   : st.kind === 'subagent' || st.kind === 'continue'
                     ? 'border-sky-500'
                     : 'border-emerald-400'
@@ -184,7 +184,7 @@ const headerText = computed(() => {
                 st.kind === 'error'
                   ? 'bg-amber-500'
                   : running && idx === steps.length - 1
-                    ? 'bg-blue-500 animate-pulse'
+                    ? 'bg-[#336699] animate-pulse'
                     : st.kind === 'subagent' || st.kind === 'continue'
                       ? 'bg-sky-500'
                       : 'bg-emerald-500'
@@ -215,7 +215,7 @@ const headerText = computed(() => {
                 : st.kind === 'subagent' || st.kind === 'continue'
                   ? 'text-sky-600'
                   : running && idx === steps.length - 1
-                    ? 'text-blue-600'
+                    ? 'text-[#336699]'
                     : 'text-slate-400'
             "
           />

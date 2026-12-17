@@ -11,7 +11,15 @@ use crate::ai_core::settings_policy::load_layered_settings;
 use crate::ai_core::skills_runtime::{
     build_runtime_skill_catalog_prompt, list_runtime_skills, load_runtime_skill,
 };
-use crate::ai_core::subagent::{resolve_subagent_role_prompt, MAX_CONCURRENT_SUBAGENTS};
+use crate::ai_core::bg_process::global_bg_manager;
+use crate::ai_core::mcp_pool::{
+    mcp_get_prompt_rpc, mcp_list_prompts_rpc, mcp_list_resources_rpc, mcp_read_resource_rpc,
+};
+use crate::ai_core::output_offload::offload_large_output;
+use crate::ai_core::subagent::{
+    collect_worktree_summary, prepare_subagent_worktree, resolve_subagent_role_prompt,
+    resolve_writable_subagent_prompt, MAX_CONCURRENT_SUBAGENTS,
+};
 use crate::ai_core::web_search::run_web_search;
 use crate::ai_core::workspace_tools::{
     tool_patch_file, tool_run_workspace_command, tool_write_file, ToolLoopBreaker,
@@ -2058,6 +2066,79 @@ fn openai_workspace_tools_schema(include_subagent: bool, allow_write_tools: bool
     tools.push(serde_json::json!({
         "type": "function",
         "function": {
+            "name": "mcp_list_resources",
+            "description": "List available MCP resources (resources/list) on a local stdio or remote HTTP/SSE MCP server.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "server_id": { "type": "string", "description": "Optional MCP server ID from .mcp.json" },
+                    "transport": { "type": "string", "description": "stdio, http, or sse" },
+                    "command": { "type": "string", "description": "Executable command for stdio MCP server" },
+                    "args": { "type": "array", "items": { "type": "string" } },
+                    "url": { "type": "string", "description": "Endpoint URL for http/sse MCP server" }
+                }
+            }
+        }
+    }));
+    tools.push(serde_json::json!({
+        "type": "function",
+        "function": {
+            "name": "mcp_read_resource",
+            "description": "Read a specific MCP resource URI (resources/read) from a local stdio or remote HTTP/SSE MCP server.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "server_id": { "type": "string" },
+                    "transport": { "type": "string" },
+                    "command": { "type": "string" },
+                    "args": { "type": "array", "items": { "type": "string" } },
+                    "url": { "type": "string" },
+                    "uri": { "type": "string", "description": "Exact MCP resource URI to read" }
+                },
+                "required": ["uri"]
+            }
+        }
+    }));
+    tools.push(serde_json::json!({
+        "type": "function",
+        "function": {
+            "name": "mcp_list_prompts",
+            "description": "List available MCP prompt templates (prompts/list) on a local stdio or remote HTTP/SSE MCP server.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "server_id": { "type": "string" },
+                    "transport": { "type": "string" },
+                    "command": { "type": "string" },
+                    "args": { "type": "array", "items": { "type": "string" } },
+                    "url": { "type": "string" }
+                }
+            }
+        }
+    }));
+    tools.push(serde_json::json!({
+        "type": "function",
+        "function": {
+            "name": "mcp_get_prompt",
+            "description": "Render a specific MCP prompt template (prompts/get) from a local stdio or remote HTTP/SSE MCP server.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "server_id": { "type": "string" },
+                    "transport": { "type": "string" },
+                    "command": { "type": "string" },
+                    "args": { "type": "array", "items": { "type": "string" } },
+                    "url": { "type": "string" },
+                    "name": { "type": "string", "description": "Exact MCP prompt name" },
+                    "arguments_json": { "type": "string", "description": "Optional JSON object string of prompt arguments" }
+                },
+                "required": ["name"]
+            }
+        }
+    }));
+    tools.push(serde_json::json!({
+        "type": "function",
+        "function": {
             "name": "memory_read",
             "description": "Read cross-session project memory index (.devnote/memory/MEMORY.md) or a specific topic file (.devnote/memory/<topic>.md).",
             "parameters": {
@@ -2134,6 +2215,67 @@ fn openai_workspace_tools_schema(include_subagent: bool, allow_write_tools: bool
                 }
             }
         }));
+        tools.push(serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "bg_start",
+                "description": "Start a long-running background shell process (e.g. dev server, watch build, test daemon) inside the authorized workspace. Returns task_id immediately.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "command": { "type": "string", "description": "Shell command to run in background" },
+                        "cwd": { "type": "string", "description": "Optional relative subdirectory inside authorized workspace" },
+                        "label": { "type": "string", "description": "Optional short human-readable label" }
+                    },
+                    "required": ["command"]
+                }
+            }
+        }));
+        tools.push(serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "bg_status",
+                "description": "Inspect status and recent output tail of a managed background process by task_id.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "task_id": { "type": "string", "description": "Background task ID returned by bg_start" },
+                        "tail_lines": { "type": "integer", "description": "Optional number of tail lines to return (default 80)" }
+                    },
+                    "required": ["task_id"]
+                }
+            }
+        }));
+        tools.push(serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "bg_send_input",
+                "description": "Write stdin input to a running managed background process.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "task_id": { "type": "string", "description": "Background task ID" },
+                        "input": { "type": "string", "description": "Text to send to process stdin" },
+                        "append_newline": { "type": "boolean", "description": "Append trailing newline (default true)" }
+                    },
+                    "required": ["task_id", "input"]
+                }
+            }
+        }));
+        tools.push(serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "bg_kill",
+                "description": "Terminate a managed background process by task_id.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "task_id": { "type": "string", "description": "Background task ID to terminate" }
+                    },
+                    "required": ["task_id"]
+                }
+            }
+        }));
     }
 
     if include_subagent {
@@ -2141,14 +2283,16 @@ fn openai_workspace_tools_schema(include_subagent: bool, allow_write_tools: bool
             "type": "function",
             "function": {
                 "name": "delegate_subagent",
-                "description": "Delegate an independent, read-only exploration or analysis subtask to an isolated sub-agent with its own context window (max depth 1). Use autonomously for multi-module or deep code exploration to keep main context clean.",
+                "description": "Delegate an independent exploration, analysis, or isolated writable implementation subtask to a sub-agent with its own context window (max depth 1). Set writable=true and worktree=true to run edits inside an isolated Git Worktree branch.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "task": { "type": "string", "description": "Clear, self-contained exploration or analysis task" },
-                        "role": { "type": "string", "description": "Optional role: explorer (default), reviewer, auditor, or custom .agents/agents/<role>.md" },
+                        "task": { "type": "string", "description": "Clear, self-contained exploration or implementation task" },
+                        "role": { "type": "string", "description": "Optional role: explorer (default), implementer, reviewer, auditor, or custom .agents/agents/<role>.md" },
                         "scope": { "type": "string", "description": "Optional target directory or module scope" },
-                        "expected_output": { "type": "string", "description": "Optional expected summary structure" }
+                        "expected_output": { "type": "string", "description": "Optional expected summary structure" },
+                        "writable": { "type": "boolean", "description": "Enable write tools inside an isolated Git Worktree (requires worktree=true and parent write mode)" },
+                        "worktree": { "type": "boolean", "description": "Isolate writable subagent inside a dedicated Git Worktree branch" }
                     },
                     "required": ["task"]
                 }
@@ -2659,6 +2803,274 @@ async fn execute_async_agent_tool_with_edit_proof(
                 Err(err) => format!("mcp_call_tool 执行失败: {err}"),
             }
         }
+        "mcp_list_resources" | "mcp_read_resource" | "mcp_list_prompts" | "mcp_get_prompt" => {
+            let server_id = args_val
+                .get("server_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let mut command = args_val
+                .get("command")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            let mut url = args_val
+                .get("url")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            let mut args = args_val
+                .get("args")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                        .collect::<Vec<_>>()
+                });
+            let mut transport = args_val
+                .get("transport")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+
+            if command.is_none() && url.is_none() {
+                let discovered = discover_mcp_servers(roots, opts);
+                let matched = if let Some(sid) = server_id {
+                    discovered.into_iter().find(|s| s.id.eq_ignore_ascii_case(sid))
+                } else {
+                    discovered.into_iter().next()
+                };
+                if let Some(srv) = matched {
+                    transport = Some(srv.transport);
+                    command = srv.command;
+                    args = srv.args;
+                    url = srv.url;
+                }
+            }
+            let transport = transport.unwrap_or_else(|| {
+                if command.is_some() {
+                    "stdio".to_string()
+                } else {
+                    "http".to_string()
+                }
+            });
+            let args_vec = args.unwrap_or_default();
+            let env_map = HashMap::new();
+            let details = serde_json::json!({
+                "tool": fn_name,
+                "server_id": server_id,
+                "transport": transport,
+                "command": command,
+                "url": url,
+            })
+            .to_string();
+            if let Err(e) = maybe_authorize_write_tool(
+                opts,
+                fn_name,
+                ToolActionKind::Command,
+                &details,
+                format!("调用外部 MCP 能力: {fn_name}"),
+                details.clone(),
+                None,
+                on_activity,
+            )
+            .await
+            {
+                return e;
+            }
+            on_activity(&format!("{fn_name}: {}", server_id.unwrap_or(&transport)));
+            match fn_name {
+                "mcp_list_resources" => match mcp_list_resources_rpc(
+                    &transport,
+                    server_id,
+                    command.as_deref(),
+                    &args_vec,
+                    url.as_deref(),
+                    &env_map,
+                )
+                .await
+                {
+                    Ok(list) => serde_json::to_string_pretty(&list).unwrap_or_else(|_| "[]".into()),
+                    Err(err) => format!("mcp_list_resources 执行失败: {err}"),
+                },
+                "mcp_read_resource" => {
+                    let uri = args_val.get("uri").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    match mcp_read_resource_rpc(
+                        &transport,
+                        server_id,
+                        command.as_deref(),
+                        &args_vec,
+                        url.as_deref(),
+                        &env_map,
+                        uri,
+                    )
+                    .await
+                    {
+                        Ok(res) => serde_json::to_string_pretty(&res).unwrap_or_else(|_| "{}".into()),
+                        Err(err) => format!("mcp_read_resource 执行失败: {err}"),
+                    }
+                }
+                "mcp_list_prompts" => match mcp_list_prompts_rpc(
+                    &transport,
+                    server_id,
+                    command.as_deref(),
+                    &args_vec,
+                    url.as_deref(),
+                    &env_map,
+                )
+                .await
+                {
+                    Ok(list) => serde_json::to_string_pretty(&list).unwrap_or_else(|_| "[]".into()),
+                    Err(err) => format!("mcp_list_prompts 执行失败: {err}"),
+                },
+                "mcp_get_prompt" => {
+                    let name = args_val.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    let arguments_json = args_val.get("arguments_json").and_then(|v| v.as_str());
+                    match mcp_get_prompt_rpc(
+                        &transport,
+                        server_id,
+                        command.as_deref(),
+                        &args_vec,
+                        url.as_deref(),
+                        &env_map,
+                        name,
+                        arguments_json,
+                    )
+                    .await
+                    {
+                        Ok(res) => serde_json::to_string_pretty(&res).unwrap_or_else(|_| "{}".into()),
+                        Err(err) => format!("mcp_get_prompt 执行失败: {err}"),
+                    }
+                }
+                _ => unreachable!(),
+            }
+        }
+        "bg_start" => {
+            let cmd_str = args_val
+                .get("command")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let cwd = args_val
+                .get("cwd")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let label = args_val
+                .get("label")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if cmd_str.is_empty() {
+                return "bg_start 失败：command 参数不能为空".to_string();
+            }
+            if let Err(e) = maybe_authorize_write_tool(
+                opts,
+                "bg_start",
+                ToolActionKind::Command,
+                cmd_str,
+                format!("启动后台进程: {cmd_str}"),
+                cmd_str.to_string(),
+                None,
+                on_activity,
+            )
+            .await
+            {
+                return e;
+            }
+            on_activity(&format!("bg_start: {cmd_str}"));
+            match global_bg_manager()
+                .bg_start(writable_roots, cmd_str, cwd, label)
+                .await
+            {
+                Ok(res) => serde_json::to_string_pretty(&res).unwrap_or_else(|_| "{}".into()),
+                Err(err) => format!("bg_start 执行失败: {err}"),
+            }
+        }
+        "bg_status" => {
+            if !opts.map(|o| o.allow_workspace_write).unwrap_or(false) {
+                return "当前会话为只读模式，未启用 bg_status 后台进程工具。".to_string();
+            }
+            let task_id = args_val
+                .get("task_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let tail_lines = args_val
+                .get("tail_lines")
+                .and_then(|v| v.as_u64())
+                .map(|n| n as usize);
+            on_activity(&format!("bg_status: {task_id}"));
+            match global_bg_manager()
+                .bg_status(task_id, tail_lines, roots.first().map(|p| p.as_path()))
+                .await
+            {
+                Ok(res) => serde_json::to_string_pretty(&res).unwrap_or_else(|_| "{}".into()),
+                Err(err) => format!("bg_status 执行失败: {err}"),
+            }
+        }
+        "bg_send_input" => {
+            let task_id = args_val
+                .get("task_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let input = args_val
+                .get("input")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let append_newline = args_val
+                .get("append_newline")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let preview = format!("bg_send_input({task_id}): {}", input.chars().take(120).collect::<String>());
+            if let Err(e) = maybe_authorize_write_tool(
+                opts,
+                "bg_send_input",
+                ToolActionKind::Command,
+                &preview,
+                format!("向后台进程 {task_id} 写入标准输入"),
+                preview.clone(),
+                None,
+                on_activity,
+            )
+            .await
+            {
+                return e;
+            }
+            on_activity(&format!("bg_send_input: {task_id}"));
+            match global_bg_manager()
+                .bg_send_input(task_id, input, append_newline, roots.first().map(|p| p.as_path()))
+                .await
+            {
+                Ok(res) => serde_json::to_string_pretty(&res).unwrap_or_else(|_| "{}".into()),
+                Err(err) => format!("bg_send_input 执行失败: {err}"),
+            }
+        }
+        "bg_kill" => {
+            let task_id = args_val
+                .get("task_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if let Err(e) = maybe_authorize_write_tool(
+                opts,
+                "bg_kill",
+                ToolActionKind::Command,
+                task_id,
+                format!("终止后台进程: {task_id}"),
+                task_id.to_string(),
+                None,
+                on_activity,
+            )
+            .await
+            {
+                return e;
+            }
+            on_activity(&format!("bg_kill: {task_id}"));
+            match global_bg_manager().bg_kill(task_id).await {
+                Ok(res) => serde_json::to_string_pretty(&res).unwrap_or_else(|_| "{}".into()),
+                Err(err) => format!("bg_kill 执行失败: {err}"),
+            }
+        }
         "run_workspace_command" => {
             let cmd_str = args_val
                 .get("command")
@@ -2925,11 +3337,62 @@ async fn run_openai_subagent_task(
     task: String,
     scope: String,
     expected_output: String,
+    writable: bool,
+    worktree: bool,
+    parent_allow_write: bool,
+    parent_permission_mode: Option<String>,
+    parent_approval_requester: Option<ToolApprovalCallback>,
     mut cancel_rx: Option<tokio::sync::watch::Receiver<bool>>,
 ) -> Result<String, String> {
-    let tools_schema = openai_workspace_tools_schema(false, false);
-    let (_role_name, role_sys_prompt) =
-        resolve_subagent_role_prompt(roots.first().map(|p| p.as_path()), role.as_deref());
+    if writable && !worktree {
+        return Err("可写子 Agent 必须开启 worktree=true 进行 Git Worktree 隔离，禁止直接修改主工作区".to_string());
+    }
+
+    let (sub_roots, sub_writable_roots, sub_exec_opts, tools_schema, role_sys_prompt, worktree_info) =
+        if writable && worktree {
+            if !parent_allow_write {
+                return Err("主会话当前为只读模式，无法启动可写 Git Worktree 子 Agent。".to_string());
+            }
+            let primary_root = roots
+                .first()
+                .ok_or_else(|| "未绑定项目根目录，无法创建 Git Worktree".to_string())?;
+            let wt = prepare_subagent_worktree(primary_root).await?;
+            let wt_str = wt.worktree_path.to_string_lossy().to_string();
+            let (_role_name, prompt) = resolve_writable_subagent_prompt(
+                Some(&wt.worktree_path),
+                role.as_deref(),
+                Some(&wt.branch),
+            );
+            let exec_opts = StreamOptions {
+                temperature,
+                workspace_dirs: vec![wt_str.clone()],
+                writable_dirs: vec![wt_str],
+                allow_workspace_write: true,
+                permission_mode: parent_permission_mode,
+                approval_requester: parent_approval_requester,
+                ..Default::default()
+            };
+            (
+                vec![wt.worktree_path.clone()],
+                vec![wt.worktree_path.clone()],
+                Some(exec_opts),
+                openai_workspace_tools_schema(false, true),
+                prompt,
+                Some(wt),
+            )
+        } else {
+            let (_role_name, prompt) =
+                resolve_subagent_role_prompt(roots.first().map(|p| p.as_path()), role.as_deref());
+            (
+                roots,
+                Vec::new(),
+                None,
+                openai_workspace_tools_schema(false, false),
+                prompt,
+                None,
+            )
+        };
+
     let mut user_prompt = format!("【委派子任务】\n{task}");
     if !scope.trim().is_empty() {
         user_prompt.push_str(&format!("\n\n【限定探索范围】\n{}", scope.trim()));
@@ -2983,10 +3446,19 @@ async fn run_openai_subagent_task(
 
         if tool_calls.is_empty() {
             let trimmed = content.trim();
-            if trimmed.is_empty() {
-                return Ok("子 Agent 已完成探索，但未返回文本摘要。".to_string());
+            let mut out: String = if trimmed.is_empty() {
+                "子 Agent 已完成任务，但未返回文本摘要。".to_string()
+            } else {
+                trimmed.chars().take(4000).collect()
+            };
+            if let Some(wt) = &worktree_info {
+                let summary = collect_worktree_summary(wt).await;
+                out.push_str(&format!(
+                    "\n\n【Git Worktree 变更摘要】\n{}",
+                    serde_json::to_string_pretty(&summary).unwrap_or_default()
+                ));
             }
-            return Ok(trimmed.chars().take(4000).collect());
+            return Ok(out);
         }
 
         let assistant_tool_calls: Vec<serde_json::Value> = tool_calls
@@ -3012,18 +3484,41 @@ async fn run_openai_subagent_task(
         for tc in &tool_calls {
             let args_val: serde_json::Value =
                 serde_json::from_str(&tc.arguments).unwrap_or_else(|_| serde_json::json!({}));
-            let output = execute_async_agent_tool(&roots, &[], None, &tc.name, &args_val, &mut noop_act).await;
+            let output = execute_async_agent_tool(
+                &sub_roots,
+                &sub_writable_roots,
+                sub_exec_opts.as_ref(),
+                &tc.name,
+                &args_val,
+                &mut noop_act,
+            )
+            .await;
+            let offloaded = offload_large_output(
+                sub_roots.first().map(|p| p.as_path()),
+                &tc.name,
+                &output,
+                None,
+            )
+            .content;
             conv.push(serde_json::json!({
                 "role": "tool",
                 "tool_call_id": tc.id,
-                "content": output
+                "content": offloaded
             }));
         }
 
         trim_tool_history_in_place(&mut conv);
     }
 
-    Ok("子 Agent 达到最大探索轮次，已停止深入，请主模型基于已获取信息继续。".to_string())
+    let mut out = "子 Agent 达到最大执行轮次，已停止深入，请主模型基于已获取信息继续。".to_string();
+    if let Some(wt) = &worktree_info {
+        let summary = collect_worktree_summary(wt).await;
+        out.push_str(&format!(
+            "\n\n【Git Worktree 变更摘要】\n{}",
+            serde_json::to_string_pretty(&summary).unwrap_or_default()
+        ));
+    }
+    Ok(out)
 }
 
 fn context_for_workspace(roots: &[PathBuf],opts: &StreamOptions) -> Option<String> {
@@ -3472,13 +3967,21 @@ where
                     .unwrap_or("")
                     .trim()
                     .to_string();
+                let writable = args_val
+                    .get("writable")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let worktree = args_val
+                    .get("worktree")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
                 let label: String = if scope.is_empty() {
                     task.chars().take(48).collect()
                 } else {
                     format!("{} ({scope})", task.chars().take(32).collect::<String>())
                 };
                 on_activity(&format!("subagent: {label}"));
-                subagent_tasks.push((idx, tc.id.clone(), label, role, task, scope, expected_output));
+                subagent_tasks.push((idx, tc.id.clone(), label, role, task, scope, expected_output, writable, worktree));
 
             } else if tc.name == WORKSPACE_TEST_TOOL {
                 if task.is_some() && args_val["preset"].as_str() != Some("maven-test") {
@@ -3529,7 +4032,7 @@ where
         if !subagent_tasks.is_empty() {
             let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_SUBAGENTS));
             let child_cancel = cancel_rx.clone();
-            let futs = subagent_tasks.into_iter().map(|(idx, tc_id, label, role, task, scope, expected)| {
+            let futs = subagent_tasks.into_iter().map(|(idx, tc_id, label, role, task, scope, expected, writable, worktree)| {
                 let sem = std::sync::Arc::clone(&sem);
                 let client = client.clone();
                 let base = base.to_string();
@@ -3538,6 +4041,8 @@ where
                 let roots = roots.clone();
                 let cancel_rx = child_cancel.clone();
                 let temperature = opts.temperature;
+                let parent_permission_mode = opts.permission_mode.clone();
+                let parent_approval_requester = opts.approval_requester.clone();
                 async move {
                     let _permit = sem.acquire().await.map_err(|e| format!("并发信号量异常: {e}"))?;
                     let res = run_openai_subagent_task(
@@ -3551,6 +4056,11 @@ where
                         task,
                         scope,
                         expected,
+                        writable,
+                        worktree,
+                        allow_write_tools,
+                        parent_permission_mode,
+                        parent_approval_requester,
                         cancel_rx,
                     )
                     .await;
@@ -3581,11 +4091,22 @@ where
             }
         }
 
-        for (tc_id, output) in tool_outputs {
+        for (idx, (tc_id, output)) in tool_outputs.into_iter().enumerate() {
+            let tool_name = tool_calls
+                .get(idx)
+                .map(|tc| tc.name.as_str())
+                .unwrap_or("tool");
+            let offloaded = offload_large_output(
+                roots.first().map(|p| p.as_path()),
+                tool_name,
+                &output,
+                None,
+            )
+            .content;
             conv.push(serde_json::json!({
                 "role": "tool",
                 "tool_call_id": tc_id,
-                "content": output
+                "content": offloaded
             }));
         }
 

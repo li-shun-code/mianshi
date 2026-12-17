@@ -20,6 +20,21 @@
   --devnote-text-primary: #1e293b;
   --devnote-border-color: #e5e7eb;
   --devnote-font-scale: 100%;
+  /* Codex Workbench Unified Design Tokens (Light Slate) */
+  --cx-bg: var(--devnote-page-bg, #f7f8fa);
+  --cx-surface: var(--devnote-surface-bg, #ffffff);
+  --cx-sidebar: var(--devnote-sidebar-bg, #f6f7f9);
+  --cx-elevated: #f1f5f9;
+  --cx-border: var(--devnote-border-color, #e2e8f0);
+  --cx-text: var(--devnote-text-primary, #0f172a);
+  --cx-text-muted: #64748b;
+  --cx-accent: var(--devnote-accent, #336699);
+  --cx-diff-add-bg: #ecfdf5;
+  --cx-diff-add-text: #065f46;
+  --cx-diff-del-bg: #fef2f2;
+  --cx-diff-del-text: #991b1b;
+  --cx-diff-hunk-bg: #f1f5f9;
+  --cx-diff-hunk-text: #336699;
 }
 
 html {
@@ -68,15 +83,58 @@ aside.bg-\[\#F7F8FA\] {
 /* 深色主题统一适配（石墨夜读及用户自定义深色主题） */
 html.devnote-dark {
   color-scheme: dark;
-  --el-bg-color: var(--devnote-surface-bg, #1b2432);
-  --el-bg-color-overlay: var(--devnote-surface-bg, #1b2432);
-  --el-fill-color-blank: var(--devnote-surface-bg, #1b2432);
-  --el-text-color-primary: var(--devnote-text-primary, #e5ecf4);
+  --cx-bg: var(--devnote-page-bg, #0f141c);
+  --cx-surface: var(--devnote-surface-bg, #161d27);
+  --cx-sidebar: var(--devnote-sidebar-bg, #111720);
+  --cx-elevated: #1e2736;
+  --cx-border: var(--devnote-border-color, #263244);
+  --cx-text: var(--devnote-text-primary, #e6edf5);
+  --cx-text-muted: #94a3b8;
+  --cx-accent: var(--devnote-accent, #5e92c6);
+  --cx-diff-add-bg: rgba(16, 185, 129, 0.14);
+  --cx-diff-add-text: #6ee7b7;
+  --cx-diff-del-bg: rgba(244, 63, 94, 0.14);
+  --cx-diff-del-text: #fda4af;
+  --cx-diff-hunk-bg: #1e293b;
+  --cx-diff-hunk-text: #93c5fd;
+  --el-bg-color: var(--cx-surface);
+  --el-bg-color-overlay: var(--cx-surface);
+  --el-fill-color-blank: var(--cx-surface);
+  --el-fill-color-light: #1e2736;
+  --el-text-color-primary: var(--cx-text);
   --el-text-color-regular: #cbd5e1;
   --el-text-color-secondary: #94a3b8;
-  --el-border-color: var(--devnote-border-color, #2b374b);
-  --el-border-color-light: var(--devnote-border-color, #2b374b);
-  --el-border-color-lighter: var(--devnote-border-color, #2b374b);
+  --el-border-color: var(--cx-border);
+  --el-border-color-light: var(--cx-border);
+  --el-border-color-lighter: var(--cx-border);
+  --el-table-bg-color: var(--cx-surface);
+  --el-table-tr-bg-color: var(--cx-surface);
+  --el-table-header-bg-color: #111720;
+  --el-table-header-text-color: #94a3b8;
+  --el-table-row-hover-bg-color: #1e2736;
+  --el-table-border-color: var(--cx-border);
+}
+
+html.devnote-dark aside,
+html.devnote-dark .bg-\[\#f8f9fb\] {
+  background-color: var(--cx-sidebar) !important;
+}
+
+html.devnote-dark .el-dialog,
+html.devnote-dark .el-drawer {
+  background-color: var(--cx-surface) !important;
+  border-color: var(--cx-border) !important;
+}
+
+html.devnote-dark .el-dialog__header,
+html.devnote-dark .el-drawer__header,
+html.devnote-dark .el-dialog__footer {
+  border-color: var(--cx-border) !important;
+  color: var(--cx-text) !important;
+}
+
+html.devnote-dark .el-dialog__title {
+  color: var(--cx-text) !important;
 }
 
 html.devnote-dark .bg-white,

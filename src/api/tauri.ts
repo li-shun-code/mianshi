@@ -1322,4 +1322,169 @@ export const tauriApi = {
       settingsJson: params.settingsJson,
       hooksJson: params.hooksJson,
     }),
+
+  // Agent Harness v3: Persistent MCP Pool, Resources/Prompts & Background Processes
+  mcpPoolStatus: () =>
+    invoke<
+      Array<{
+        sessionKey: string;
+        serverId: string;
+        command: string;
+        args: string[];
+        pid?: number | null;
+        requestCount: number;
+        idleSeconds: number;
+        alive: boolean;
+      }>
+    >('mcp_pool_status'),
+  mcpPoolReset: (sessionKey?: string | null) =>
+    invoke<number>('mcp_pool_reset', { sessionKey: sessionKey ?? null }),
+  mcpListResources: (params: {
+    transport: string;
+    serverId?: string | null;
+    command?: string | null;
+    args?: string[] | null;
+    url?: string | null;
+    env?: Record<string, string> | null;
+  }) =>
+    invoke<
+      Array<{
+        uri: string;
+        name: string;
+        description: string;
+        mimeType?: string | null;
+      }>
+    >('mcp_list_resources', {
+      transport: params.transport,
+      serverId: params.serverId ?? null,
+      command: params.command ?? null,
+      args: params.args ?? null,
+      url: params.url ?? null,
+      env: params.env ?? null,
+    }),
+  mcpReadResource: (params: {
+    transport: string;
+    serverId?: string | null;
+    command?: string | null;
+    args?: string[] | null;
+    url?: string | null;
+    env?: Record<string, string> | null;
+    uri: string;
+  }) =>
+    invoke<{
+      success: boolean;
+      uri: string;
+      mimeType?: string | null;
+      content: string;
+      elapsedMs: number;
+    }>('mcp_read_resource', {
+      transport: params.transport,
+      serverId: params.serverId ?? null,
+      command: params.command ?? null,
+      args: params.args ?? null,
+      url: params.url ?? null,
+      env: params.env ?? null,
+      uri: params.uri,
+    }),
+  mcpListPrompts: (params: {
+    transport: string;
+    serverId?: string | null;
+    command?: string | null;
+    args?: string[] | null;
+    url?: string | null;
+    env?: Record<string, string> | null;
+  }) =>
+    invoke<
+      Array<{
+        name: string;
+        description: string;
+        arguments: Array<{ name: string; description: string; required: boolean }>;
+      }>
+    >('mcp_list_prompts', {
+      transport: params.transport,
+      serverId: params.serverId ?? null,
+      command: params.command ?? null,
+      args: params.args ?? null,
+      url: params.url ?? null,
+      env: params.env ?? null,
+    }),
+  mcpGetPrompt: (params: {
+    transport: string;
+    serverId?: string | null;
+    command?: string | null;
+    args?: string[] | null;
+    url?: string | null;
+    env?: Record<string, string> | null;
+    name: string;
+    argumentsJson?: string | null;
+  }) =>
+    invoke<{
+      success: boolean;
+      name: string;
+      description: string;
+      content: string;
+      elapsedMs: number;
+    }>('mcp_get_prompt', {
+      transport: params.transport,
+      serverId: params.serverId ?? null,
+      command: params.command ?? null,
+      args: params.args ?? null,
+      url: params.url ?? null,
+      env: params.env ?? null,
+      name: params.name,
+      argumentsJson: params.argumentsJson ?? null,
+    }),
+  bgProcessList: () =>
+    invoke<
+      Array<{
+        taskId: string;
+        label: string;
+        command: string;
+        cwd: string;
+        status: 'running' | 'exited' | 'killed' | string;
+        exitCode?: number | null;
+        pid?: number | null;
+        startedAt: string;
+        elapsedMs: number;
+        outputBytes: number;
+      }>
+    >('bg_process_list'),
+  bgProcessStatus: (params: {
+    taskId: string;
+    tailLines?: number | null;
+    projectDir?: string | null;
+  }) =>
+    invoke<{
+      summary: {
+        taskId: string;
+        label: string;
+        command: string;
+        cwd: string;
+        status: string;
+        exitCode?: number | null;
+        pid?: number | null;
+        startedAt: string;
+        elapsedMs: number;
+        outputBytes: number;
+      };
+      outputTail: string;
+      offloadedPath?: string | null;
+    }>('bg_process_status', {
+      taskId: params.taskId,
+      tailLines: params.tailLines ?? 80,
+      projectDir: params.projectDir ?? null,
+    }),
+  bgProcessKill: (taskId: string) =>
+    invoke<{
+      taskId: string;
+      label: string;
+      command: string;
+      cwd: string;
+      status: string;
+      exitCode?: number | null;
+      pid?: number | null;
+      startedAt: string;
+      elapsedMs: number;
+      outputBytes: number;
+    }>('bg_process_kill', { taskId }),
 };

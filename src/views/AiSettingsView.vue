@@ -390,7 +390,7 @@ onMounted(() => {
     <div class="app-card p-5">
       <div class="flex items-center justify-between mb-4">
         <div class="flex items-center gap-2">
-          <span class="w-1 h-4 rounded-full bg-blue-600" />
+          <span class="w-1 h-4 rounded-full bg-[#336699]" />
           <h2 class="font-bold text-slate-900 text-sm">已配置的 AI 引擎（支持随时热切换）</h2>
         </div>
         <span class="text-xs text-slate-400">共 {{ providers.length }} 个配置</span>
@@ -406,9 +406,9 @@ onMounted(() => {
           v-for="item in providers"
           :key="item.id"
           class="rounded-xl border overflow-hidden transition flex flex-col justify-between bg-white"
-          :class="item.active ? 'border-blue-400 ring-2 ring-blue-500/15 shadow-sm' : 'border-slate-200/80'"
+          :class="item.active ? 'border-[#336699]/60 ring-2 ring-[#336699]/10 shadow-sm' : 'border-slate-200/80'"
         >
-          <div class="h-1" :class="item.active ? 'bg-gradient-to-r from-blue-600 to-sky-400' : 'bg-slate-100'" />
+          <div class="h-1" :class="item.active ? 'bg-[#336699]' : 'bg-slate-100'" />
           <div class="p-4 space-y-3">
             <div class="flex items-start justify-between gap-2">
               <div class="min-w-0">
@@ -429,11 +429,11 @@ onMounted(() => {
             <div class="rounded-lg bg-slate-50 border border-slate-100 px-3 py-2 space-y-1.5 text-xs">
               <div class="flex items-center justify-between">
                 <span v-if="item.providerType === 'openai_api'" class="inline-flex items-center gap-1.5 font-mono text-slate-700 truncate">
-                  <el-icon class="text-blue-600"><Lock /></el-icon>
+                  <el-icon class="text-[#336699]"><Lock /></el-icon>
                   {{ item.apiKeyMasked }} · ID: {{ item.modelName }}
                 </span>
                 <span v-else class="inline-flex items-center gap-1.5 font-mono text-slate-700 truncate">
-                  <el-icon class="text-blue-600"><Monitor /></el-icon>
+                  <el-icon class="text-[#336699]"><Monitor /></el-icon>
                   {{ item.modelName ? `模型 ID: ${item.modelName}` : '使用本地 CLI 默认模型' }}
                 </span>
                 <span class="text-[11px] text-slate-400 shrink-0 ml-2">{{ item.timeoutSeconds }}s</span>
@@ -499,7 +499,7 @@ onMounted(() => {
           v-for="cli in localClis"
           :key="cli.id"
           class="rounded-xl border p-4 flex flex-col justify-between transition"
-          :class="cli.installed ? 'border-blue-200/80 bg-blue-50/25' : 'border-slate-200/70 bg-slate-50/50'"
+          :class="cli.installed ? 'border-slate-300 bg-white shadow-2xs' : 'border-slate-200/70 bg-slate-50/50'"
         >
           <div>
             <div class="flex items-center justify-between gap-2">
@@ -509,7 +509,7 @@ onMounted(() => {
               </el-tag>
             </div>
             <div v-if="cli.installed" class="mt-2 space-y-1 text-[11px] text-slate-600">
-              <div class="font-mono text-blue-700 truncate" :title="cli.resolvedPath">{{ cli.resolvedPath }}</div>
+              <div class="font-mono text-[#336699] truncate" :title="cli.resolvedPath">{{ cli.resolvedPath }}</div>
               <div class="text-slate-500 truncate">{{ cli.version }}</div>
             </div>
             <div v-else class="mt-2 text-[11px] text-slate-500">
@@ -584,7 +584,7 @@ onMounted(() => {
               </el-button>
             </div>
             <div class="flex items-center justify-between gap-2 mt-1 w-full">
-              <span v-if="form.modelName.trim()" class="text-[11px] font-mono text-blue-600 truncate">
+              <span v-if="form.modelName.trim()" class="text-[11px] font-mono text-[#336699] truncate">
                 实际请求参数：model = "{{ form.modelName.trim() }}"
               </span>
               <span v-else class="text-[11px] text-slate-400">

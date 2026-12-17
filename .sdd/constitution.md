@@ -1,10 +1,12 @@
-# Project Constitution — 智面 AI 桌面版 (mianshi)
+# Project Constitution — ls-agent (mianshi)
 
 ## 1. Tech Stack & Architecture Boundaries
 - **Desktop Shell & Backend (`src-tauri/`)**: Rust 2021 + Tauri v2 + `tokio` + `reqwest` (`rustls-tls`, streaming) + `rusqlite` (bundled WAL + FTS5) + `aes-gcm`. Pure-client architecture — zero external Java/Docker server dependency on `main` branch.
 - **Frontend (`src/`)**: Vue 3 (`<script setup lang="ts">`) + TypeScript 5.7 + Vite 6 + Element Plus 2.9 + Tailwind CSS 3 + `marked` + `mermaid`.
-- **AI Engine (`src-tauri/src/ai_engine.rs`)**: Unified streaming engine supporting `openai_api` (with read-only workspace tool calling & sub-agents) and local CLIs (`claude_code`, `codex`, `pi`, `custom_cli`).
-- **Workspace Sandbox Boundary**: All AI workspace tools (`list_dir`, `find_files`, `read_file`, `search_code`, `git_log`, sub-agents) MUST remain strictly read-only and canonicalized inside authorized workspace roots.
+- **AI Engine (`src-tauri/src/ai_engine.rs` & `src-tauri/src/ai_core/`)**: Unified self-developed Hermes-Agent + Codex-superset streaming runtime supporting `openai_api` (native function calling, sub-agents, persistent MCP, background processes/PTY) and local CLIs (`claude_code`, `codex`, `pi`, `custom_cli`).
+- **Mode-Scoped Workspace Sandbox Boundary**:
+  - **Chat / Study / Plan modes** and read-only sub-agents MUST remain strictly read-only (`list_dir`, `find_files`, `read_file`, `search_code`, `git_log`) and canonicalized inside authorized workspace roots.
+  - **Work mode (`ask` / `accept_edits` / `bypass`)** permits gated local edits (`patch_file`, `write_file`), sandboxed command/test execution (`run_workspace_command`, `project_check.rs`), and explicit Worktree-isolated writable sub-agents, guarded by per-turn Git checkpoints, `TaskRepo` single-repo fingerprint verification, `GitReview` read-only snapshot tickets, and sequence-checked `AgentRunEvidence` desktop execution receipts.
 
 ## 2. Coding & UI Standards
 - **Visual Theme**: Eye-friendly slate typography (`#0F172A` / `#1E293B` / `#475569`) on soft neutral surfaces (`#F7F8FA` / `#FFFFFF`) with muted steel-blue accent (`#336699`) reserved strictly for primary actions and focus indicators; zero harsh blue body/heading text, zero purple accents, zero native browser `alert`/`confirm`/`prompt` popups (always use Element Plus components).
@@ -17,11 +19,11 @@
 
 ## 3. Security & Data Red Lines
 - API keys MUST remain AES-256-GCM encrypted at rest and never logged or sent to unauthorized endpoints.
-- Sensitive workspace files (`.env*`, `*.key`, `*.pem`, `*.p12`, `*secret*`, `*credential*`) MUST be blocked from all AI file/search/listing tools, including sub-agents.
-- Sub-agent recursion depth and concurrency MUST be strictly bounded to prevent runaway loops or resource exhaustion.
+- Sensitive workspace files (`.env*`, `*.key`, `*.pem`, `*.p12`, `*secret*`, `*credential*`) MUST be blocked from all AI file/search/listing/diff tools, including sub-agents and `GitReview`.
+- Sub-agent recursion depth, worktree count, background process count, and MCP pool size MUST be strictly bounded to prevent runaway loops or resource exhaustion.
 
 ## 4. Verification Commands
 - **Frontend Typecheck & Build**: `npm run build` (`vue-tsc --noEmit && vite build`)
-- **Frontend/Contract Tests**: `node --test tests/sdd-*.test.mjs`
+- **Frontend/Contract Tests**: `node --test $(ls tests/*.test.mjs | grep -v sdd-real-homepage-smoke)` (covers all `tests/sdd-*.test.mjs`, `tests/git-review.test.mjs`, `tests/native-agent-receipts.test.mjs`, and `tests/project-manual-roots.test.mjs`)
 - **Rust Unit Tests**: `cargo test --manifest-path src-tauri/Cargo.toml`
-- **Rust Check**: `cargo check --manifest-path src-tauri/Cargo.toml`
+- **Rust Check**: `cargo check --tests --manifest-path src-tauri/Cargo.toml`

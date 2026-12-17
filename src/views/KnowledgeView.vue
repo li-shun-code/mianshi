@@ -575,8 +575,8 @@ onBeforeUnmount(() => {
                   class="flex items-center gap-2 min-w-0 max-w-full text-left group cursor-pointer"
                   @click="openDocPreview(row, 'render')"
                 >
-                  <el-icon class="text-blue-500 shrink-0"><Document /></el-icon>
-                  <span class="font-medium text-slate-800 group-hover:text-blue-600 truncate transition">
+                  <el-icon class="text-[#336699] shrink-0"><Document /></el-icon>
+                  <span class="font-medium text-slate-800 group-hover:text-[#336699] truncate transition">
                     {{ row.fileName }}
                   </span>
                 </button>
@@ -753,7 +753,7 @@ onBeforeUnmount(() => {
         </template>
 
         <template v-else-if="previewMode === 'mindmap'">
-          <div class="rounded-2xl border border-blue-100 bg-white px-6 py-5 space-y-4">
+          <div class="rounded-2xl border border-slate-200 bg-white px-6 py-5 space-y-4">
             <div class="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-100">
               <div class="text-xs text-slate-500">
                 自动将技术资料提炼为 Markmap 交互式思维导图、核心要点与自测卡，可一键沉淀到项目文档库

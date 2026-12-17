@@ -242,6 +242,30 @@ export function deleteCustomTheme(themeId: string, storage?: StorageLike): Theme
   return nextState;
 }
 
+const LAST_LIGHT_THEME_KEY = 'devnote.theme.lastLightId';
+
+export function toggleLightDarkTheme(storage?: StorageLike): ThemePalette {
+  const s = getStorage(storage);
+  const current = getActiveTheme(storage);
+  if (!current.isDark) {
+    if (s) {
+      try {
+        s.setItem(LAST_LIGHT_THEME_KEY, current.id);
+      } catch {
+        // ignore
+      }
+    }
+    const darkTheme = listAllThemes(storage).find((t) => t.isDark) || BUILTIN_THEMES[3];
+    return setActiveTheme(darkTheme.id, storage);
+  }
+  const preferredLightId = s?.getItem(LAST_LIGHT_THEME_KEY) || BUILTIN_THEMES[0].id;
+  const lightTheme =
+    listAllThemes(storage).find((t) => !t.isDark && t.id === preferredLightId) ||
+    listAllThemes(storage).find((t) => !t.isDark) ||
+    BUILTIN_THEMES[0];
+  return setActiveTheme(lightTheme.id, storage);
+}
+
 export function resetToDefaultTheme(storage?: StorageLike): ThemePalette {
   return setActiveTheme(BUILTIN_THEMES[0].id, storage);
 }
@@ -266,6 +290,12 @@ export function computeThemeCssVars(theme: ThemePalette): Record<string, string>
     '--devnote-text-primary': theme.textPrimary,
     '--devnote-border-color': theme.borderColor,
     '--devnote-font-scale': `${theme.fontScale}%`,
+    '--cx-bg': theme.pageBg,
+    '--cx-surface': theme.surfaceBg,
+    '--cx-sidebar': theme.sidebarBg,
+    '--cx-border': theme.borderColor,
+    '--cx-text': theme.textPrimary,
+    '--cx-accent': theme.primary,
   };
 }
 

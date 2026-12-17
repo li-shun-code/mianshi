@@ -1366,6 +1366,31 @@ async fn dispatch_command(app: &AppHandle, cmd: &str, args: Value) -> Result<Val
         "write_project_memory" => to_val(commands::write_project_memory(arg_str(&args, "projectDir"), arg_str(&args, "topic"), arg_str(&args, "content"), arg_opt_str(&args, "summary"))),
         "read_project_settings_and_hooks" => to_val(commands::read_project_settings_and_hooks(arg_str(&args, "projectDir"))),
         "save_project_settings_and_hooks" => to_val(commands::save_project_settings_and_hooks(arg_str(&args, "projectDir"), arg_str(&args, "settingsJson"), arg_str(&args, "hooksJson"))),
+        "mcp_pool_status" => to_val(commands::mcp_pool_status().await),
+        "mcp_pool_reset" => to_val(commands::mcp_pool_reset(arg_opt_str(&args, "sessionKey")).await),
+        "mcp_list_resources" => {
+            let cmd_args = serde_json::from_value(args.get("args").cloned().unwrap_or(Value::Null)).ok();
+            let env_map = serde_json::from_value(args.get("env").cloned().unwrap_or(Value::Null)).ok();
+            to_val(commands::mcp_list_resources(arg_str(&args, "transport"), arg_opt_str(&args, "serverId"), arg_opt_str(&args, "command"), cmd_args, arg_opt_str(&args, "url"), env_map).await)
+        }
+        "mcp_read_resource" => {
+            let cmd_args = serde_json::from_value(args.get("args").cloned().unwrap_or(Value::Null)).ok();
+            let env_map = serde_json::from_value(args.get("env").cloned().unwrap_or(Value::Null)).ok();
+            to_val(commands::mcp_read_resource(arg_str(&args, "transport"), arg_opt_str(&args, "serverId"), arg_opt_str(&args, "command"), cmd_args, arg_opt_str(&args, "url"), env_map, arg_str(&args, "uri")).await)
+        }
+        "mcp_list_prompts" => {
+            let cmd_args = serde_json::from_value(args.get("args").cloned().unwrap_or(Value::Null)).ok();
+            let env_map = serde_json::from_value(args.get("env").cloned().unwrap_or(Value::Null)).ok();
+            to_val(commands::mcp_list_prompts(arg_str(&args, "transport"), arg_opt_str(&args, "serverId"), arg_opt_str(&args, "command"), cmd_args, arg_opt_str(&args, "url"), env_map).await)
+        }
+        "mcp_get_prompt" => {
+            let cmd_args = serde_json::from_value(args.get("args").cloned().unwrap_or(Value::Null)).ok();
+            let env_map = serde_json::from_value(args.get("env").cloned().unwrap_or(Value::Null)).ok();
+            to_val(commands::mcp_get_prompt(arg_str(&args, "transport"), arg_opt_str(&args, "serverId"), arg_opt_str(&args, "command"), cmd_args, arg_opt_str(&args, "url"), env_map, arg_str(&args, "name"), arg_opt_str(&args, "argumentsJson")).await)
+        }
+        "bg_process_list" => to_val(commands::bg_process_list()),
+        "bg_process_status" => to_val(commands::bg_process_status(arg_str(&args, "taskId"), args.get("tailLines").and_then(|v| v.as_u64()).map(|n| n as usize), arg_opt_str(&args, "projectDir")).await),
+        "bg_process_kill" => to_val(commands::bg_process_kill(arg_str(&args, "taskId")).await),
         "parse_office_document" => to_val(commands::parse_office_document(arg_str(&args, "path")).await),
         "save_binary_file" => to_val(commands::save_binary_file(arg_str(&args, "path"), arg_str(&args, "base64Data")).await),
         "import_knowledge_files" => {

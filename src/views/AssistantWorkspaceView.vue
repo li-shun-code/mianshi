@@ -41,6 +41,8 @@ import WorkspaceHeaderBar from '../components/workspace/WorkspaceHeaderBar.vue';
 import WorkspaceMessageList from '../components/workspace/WorkspaceMessageList.vue';
 import WorkspaceComposer from '../components/workspace/WorkspaceComposer.vue';
 import WorkspaceRightCanvas from '../components/workspace/WorkspaceRightCanvas.vue';
+import CodexWorkbenchPane, { type CodexWorkbenchTab } from '../components/workspace/CodexWorkbenchPane.vue';
+import CodexTerminalDock from '../components/workspace/CodexTerminalDock.vue';
 import { useWorkspaceAgentFeatures } from '../composables/useWorkspaceAgentFeatures';
 import { useAiProviderStore } from '../utils/aiProviderStore';
 import {
@@ -129,6 +131,7 @@ import {
   loadChatSessions,
   lockSessionMode,
   saveChatSessions,
+  setSessionExecutionTarget,
   updateSessionCompaction,
   upsertSessionMessages,
   type ChatMessageRecord,
@@ -215,6 +218,7 @@ const emit = defineEmits<{
   (e: 'switch-project', projectId: string | null): void;
   (e: 'switch-session', sessionId: string): void;
   (e: 'new-session', title?: string): void;
+  (e: 'fork-session', messageIndex: number): void;
   (e: 'browser-request-handled', nonce: number): void;
 }>();
 
@@ -222,6 +226,10 @@ const { activeProvider, switchProviderOrModel } = useAiProviderStore();
 
 // 核心面板与内置浏览器状态统一在所有 immediate watch 之前声明，彻底杜绝 TDZ 初始化崩溃
 const rightPanelOpen = ref(false);
+const codexPaneVisible = ref(false);
+const codexPaneTab = ref<CodexWorkbenchTab>('review');
+const terminalDockVisible = ref(false);
+const worktreeChoices = ref<Array<{ path: string; branch: string; isMain: boolean }>>([]);
 const composerToolsVisible = ref(false);
 const composerToolsTrigger = ref<HTMLButtonElement | null>(null);
 const composerToolsBody = ref<HTMLElement | null>(null);
@@ -1117,7 +1125,7 @@ async function executeSlashCommand(item: SlashCommandItem) {
     return;
   }
   if (item.actionType === 'show_canvas') {
-    if (activeProject.value) rightPanelOpen.value = !rightPanelOpen.value;
+    if (activeProject.value) openCodexPane('docs');
     else ElMessage.info('请先打开一个项目');
     return;
   }
@@ -1127,7 +1135,7 @@ async function executeSlashCommand(item: SlashCommandItem) {
       return;
     }
     if (item.actionType === 'show_harness') {
-      await openHarnessDrawer();
+      openCodexPane('harness');
     } else {
       rulesDialogVisible.value = true;
       void refreshProjectRuleFiles();
@@ -1629,6 +1637,7 @@ watch(
     enabledRuleFileNames.value = [];
     void refreshProjectRuleFiles();
     void refreshProjectSddState();
+    void refreshWorktreeChoices();
   },
   { immediate: true },
 );
@@ -2437,8 +2446,97 @@ function handleOpenBrowserEvent(e: Event) {
   browserDrawerVisible.value = true;
 }
 
+function handleWorkspaceShortcut(e: KeyboardEvent) {
+  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'j') {
+    e.preventDefault();
+    terminalDockVisible.value = !terminalDockVisible.value;
+  }
+}
+
+async function refreshWorktreeChoices() {
+  const dir = activeRepoDir.value;
+  if (!dir) {
+    worktreeChoices.value = [];
+    return;
+  }
+  try {
+    const list = await tauriApi.gitListWorktrees(dir);
+    worktreeChoices.value = list.map((w) => ({
+      path: w.path,
+      branch: w.branch || 'detached',
+      isMain: w.isMain,
+    }));
+  } catch {
+    worktreeChoices.value = [];
+  }
+}
+
+function openCodexPane(tab: CodexWorkbenchTab) {
+  if (codexPaneVisible.value && codexPaneTab.value === tab) {
+    codexPaneVisible.value = false;
+    rightPanelOpen.value = false;
+    return;
+  }
+  codexPaneTab.value = tab;
+  codexPaneVisible.value = true;
+  if (tab === 'docs') {
+    rightPanelOpen.value = true;
+  }
+  if (tab === 'harness') {
+    void openHarnessDataRefresh();
+  }
+  if (tab === 'worktree') {
+    void refreshWorktreeChoices();
+  }
+}
+
+function handleSwitchCodexWorktree(payload: { path: string; branch: string; isMain: boolean }) {
+  if (!payload.path) return;
+  if (activeProject.value) {
+    updateProject(activeProject.value.id, { projectDir: payload.path });
+    refreshProjectData();
+    emit('projects-updated');
+  } else {
+    extraProjectDirs.value = [payload.path, ...extraProjectDirs.value.filter((d) => d !== payload.path)];
+  }
+  const sid = currentSession.value?.id || props.sessionId;
+  if (sid) {
+    setSessionExecutionTarget(
+      currentNamespace.value,
+      sid,
+      payload.isMain
+        ? { mode: 'local', branch: payload.branch, worktreePath: payload.path }
+        : { mode: 'worktree', branch: payload.branch, worktreePath: payload.path },
+      DEFAULT_ASSISTANT_GREETING,
+    );
+    loadActiveSession();
+    emit('sessions-updated');
+  }
+  ElMessage.success(
+    payload.isMain
+      ? `已切回本地主目录（${payload.branch || 'main'}）`
+      : `已切换线程执行目标至 Worktree（${payload.branch}）`,
+  );
+}
+
+function handleResetLocalTarget() {
+  const mainWt = worktreeChoices.value.find((w) => w.isMain);
+  if (mainWt) {
+    handleSwitchCodexWorktree(mainWt);
+    return;
+  }
+  const sid = currentSession.value?.id || props.sessionId;
+  if (sid) {
+    setSessionExecutionTarget(currentNamespace.value, sid, { mode: 'local' }, DEFAULT_ASSISTANT_GREETING);
+    loadActiveSession();
+    emit('sessions-updated');
+  }
+  ElMessage.success('已切回 Local 本地执行模式');
+}
+
 onMounted(() => {
   void scrollToBottom();
+  window.addEventListener('keydown', handleWorkspaceShortcut);
   window.addEventListener('devnote:catalogs-updated', refreshM2RuntimeCatalogs);
   window.addEventListener('devnote:open-browser', handleOpenBrowserEvent);
   window.addEventListener('devnote:model-capabilities-updated', refreshModelCapTick);
@@ -2449,20 +2547,27 @@ onBeforeUnmount(() => {
   workspaceEpoch++;
   void stopStreaming();
   emit('thread-status', null);
+  window.removeEventListener('keydown', handleWorkspaceShortcut);
   window.removeEventListener('devnote:catalogs-updated', refreshM2RuntimeCatalogs);
   window.removeEventListener('devnote:open-browser', handleOpenBrowserEvent);
   window.removeEventListener('devnote:model-capabilities-updated', refreshModelCapTick);
   window.removeEventListener('devnote:approval-resolved', handleRemoteApprovalResolved);
 });
-const harnessFeatures = useWorkspaceAgentFeatures(() => activeProject.value?.projectDir || '');
+const harnessFeatures = useWorkspaceAgentFeatures(() => activeRepoDir.value);
 
-async function openHarnessDrawer() {
-  harnessFeatures.harnessPanelVisible.value = true;
+async function openHarnessDataRefresh() {
   await Promise.all([
     harnessFeatures.refreshRuntimeSkills(),
     harnessFeatures.refreshProjectMemory(),
     harnessFeatures.refreshSettingsAndHooks(),
+    harnessFeatures.refreshMcpPool(),
+    harnessFeatures.refreshBgProcesses(),
   ]);
+}
+
+async function openHarnessDrawer() {
+  harnessFeatures.harnessPanelVisible.value = true;
+  await openHarnessDataRefresh();
 }
 
 async function handleSaveHarnessMemory(payload: { topic: string; content: string; summary: string }) {
@@ -2485,11 +2590,11 @@ async function handleSaveHarnessPolicy(payload: { settingsJson: string; hooksJso
 </script>
 
 <template>
-  <div class="relative h-full flex bg-white overflow-hidden">
+  <div class="relative h-full flex bg-[var(--cx-surface,#ffffff)] overflow-hidden">
     <!-- 中央主对话舞台 -->
     <div class="flex-1 min-w-0 flex flex-col h-full" :class="{ 'workspace-starting': messages.length === 0 && !isCurrentSessionStreaming && activeMode !== 'study' }">
-      <!-- 极简 48px 顶栏（无毛玻璃、高信噪比收纳） -->
-      <WorkspaceHeaderBar class="h-12 shrink-0 px-3 sm:px-5 border-b border-slate-200/70 bg-white flex items-center justify-between gap-2">
+      <!-- 极简 48px 顶栏（Codex 风格高信噪比顶栏） -->
+      <WorkspaceHeaderBar class="h-12 shrink-0 px-3 sm:px-5 border-b border-[var(--cx-border,#e2e8f0)] bg-[var(--cx-surface,#ffffff)] flex items-center justify-between gap-2">
         <div class="min-w-0 flex items-center gap-2 text-sm">
           <!-- 移动端竖屏抽屉呼出按钮 -->
           <button
@@ -2546,11 +2651,63 @@ async function handleSaveHarnessPolicy(payload: { settingsJson: string; hooksJso
           <span class="font-semibold text-slate-800 truncate">
             {{ currentSession?.title || '新对话' }}
           </span>
+          <span
+            v-if="currentSession?.executionTarget?.mode === 'worktree'"
+            data-testid="header-worktree-badge"
+            class="hidden sm:inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-[#336699]/10 text-[#336699] font-mono text-[11px] shrink-0"
+            :title="currentSession.executionTarget.worktreePath || ''"
+          >
+            WT · {{ currentSession.executionTarget.branch || 'worktree' }}
+          </span>
+          <span
+            v-if="currentSession?.forkedFrom"
+            class="hidden sm:inline-flex items-center px-1.5 py-0.5 rounded-md bg-slate-100 text-slate-500 text-[10.5px] shrink-0"
+            :title="'分叉自：' + (currentSession.forkedFrom.title || '原线程')"
+          >
+            分叉
+          </span>
         </div>
 
-        <div class="flex items-center gap-1 sm:gap-2 shrink-0">
-          <button v-if="activeMode === 'work'" type="button" class="workspace-action" @click="projectPanel?.open()">本地检查</button>
-          <button v-if="activeRepoDir" type="button" class="workspace-action" aria-label="查看工作区改动" @click="gitDrawerVisible = true">改动</button>
+        <div class="flex items-center gap-1 shrink-0">
+          <button
+            v-if="activeMode === 'work'"
+            type="button"
+            class="workspace-action"
+            @click="projectPanel?.open()"
+          >本地检查</button>
+          <button
+            type="button"
+            data-testid="header-terminal-toggle"
+            class="workspace-action"
+            :class="terminalDockVisible ? 'bg-[#336699]/12 text-[#336699] font-medium' : ''"
+            title="底部集成终端 (⌘J / Ctrl+J)"
+            @click="terminalDockVisible = !terminalDockVisible"
+          >终端</button>
+          <button
+            v-if="activeRepoDir"
+            type="button"
+            data-testid="header-review-toggle"
+            class="workspace-action"
+            :class="codexPaneVisible && codexPaneTab === 'review' ? 'bg-[#336699]/12 text-[#336699] font-medium' : ''"
+            aria-label="查看工作区改动"
+            @click="openCodexPane('review')"
+          >审查</button>
+          <button
+            v-if="activeRepoDir"
+            type="button"
+            data-testid="header-harness-toggle"
+            class="workspace-action hidden sm:inline-flex"
+            :class="codexPaneVisible && codexPaneTab === 'harness' ? 'bg-[#336699]/12 text-[#336699] font-medium' : ''"
+            @click="openCodexPane('harness')"
+          >运行时</button>
+          <button
+            v-if="activeProject"
+            type="button"
+            data-testid="header-docs-toggle"
+            class="workspace-action hidden sm:inline-flex"
+            :class="codexPaneVisible && codexPaneTab === 'docs' ? 'bg-[#336699]/12 text-[#336699] font-medium' : ''"
+            @click="openCodexPane('docs')"
+          >文档</button>
         </div>
       </WorkspaceHeaderBar>
 
@@ -2826,6 +2983,14 @@ async function handleSaveHarnessPolicy(payload: { settingsJson: string; hooksJso
                     沉淀为 Skill
                   </button>
                   <button
+                    type="button"
+                    data-testid="turn-fork-btn"
+                    class="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] text-slate-500 hover:text-[#336699] hover:bg-slate-200/60 transition cursor-pointer"
+                    @click="emit('fork-session', idx)"
+                  >
+                    从此分叉
+                  </button>
+                  <button
                     v-if="idx === messages.length - 1"
                     type="button"
                     class="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] text-slate-500 hover:text-slate-800 hover:bg-slate-200/60 transition cursor-pointer"
@@ -2911,8 +3076,21 @@ async function handleSaveHarnessPolicy(payload: { settingsJson: string; hooksJso
 
       </WorkspaceMessageList>
 
+      <!-- Codex 底部集成终端与快捷命令 Dock (⌘J / Ctrl+J) -->
+      <CodexTerminalDock
+        v-model:visible="terminalDockVisible"
+        :directory="activeRepoDir"
+        :disabled="permissionMode === 'plan'"
+        :bg-processes="harnessFeatures.bgProcesses.value"
+        :bg-process-detail="harnessFeatures.bgProcessDetail.value"
+        @send-to-ai="(p) => sendMessage(p)"
+        @refresh-bg-processes="harnessFeatures.refreshBgProcesses"
+        @inspect-bg-process="harnessFeatures.inspectBgProcess"
+        @kill-bg-process="harnessFeatures.killBgProcess"
+      />
+
       <!-- 底部超级输入框 -->
-      <WorkspaceComposer container-class="workspace-composer-shell shrink-0 px-3 sm:px-6 pb-4 pt-1 bg-white">
+      <WorkspaceComposer container-class="workspace-composer-shell shrink-0 px-3 sm:px-6 pb-4 pt-1 bg-[var(--cx-surface,#ffffff)]">
         <div class="max-w-3xl mx-auto relative">
           <!-- `/` 键盘导航命令与技能浮层 -->
           <div
@@ -3123,6 +3301,42 @@ async function handleSaveHarnessPolicy(payload: { settingsJson: string; hooksJso
                   </template>
                 </el-dropdown>
 
+                <!-- 线程级 Local / Worktree 执行环境切换器（Codex 风格） -->
+                <el-dropdown v-if="activeMode === 'work' && activeRepoDir" trigger="click" @visible-change="(v: boolean) => v && refreshWorktreeChoices()">
+                  <button
+                    type="button"
+                    data-testid="composer-execution-target"
+                    class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border text-xs transition cursor-pointer"
+                    :class="
+                      currentSession?.executionTarget?.mode === 'worktree'
+                        ? 'border-[#336699]/40 bg-[#336699]/8 text-[#336699] font-medium'
+                        : 'border-slate-200 bg-white hover:bg-slate-50 text-slate-600'
+                    "
+                  >
+                    <span class="font-mono text-[11px] max-w-[120px] truncate">
+                      {{ currentSession?.executionTarget?.mode === 'worktree' ? 'Worktree · ' + (currentSession.executionTarget.branch || 'wt') : 'Local' }}
+                    </span>
+                    <el-icon :size="11"><ArrowDown /></el-icon>
+                  </button>
+                  <template #dropdown>
+                    <el-dropdown-menu>
+                      <el-dropdown-item @click="handleResetLocalTarget">
+                        Local（主目录）
+                      </el-dropdown-item>
+                      <el-dropdown-item
+                        v-for="wt in worktreeChoices.filter((w) => !w.isMain)"
+                        :key="wt.path"
+                        @click="handleSwitchCodexWorktree(wt)"
+                      >
+                        Worktree · {{ wt.branch }}
+                      </el-dropdown-item>
+                      <el-dropdown-item divided @click="openCodexPane('worktree')">
+                        管理 / 新建 Worktree…
+                      </el-dropdown-item>
+                    </el-dropdown-menu>
+                  </template>
+                </el-dropdown>
+
                 <!-- 未完成已批准计划续跑按钮 -->
                 <button
                   v-if="hasUnfinishedActivePlan && activeSessionPlan"
@@ -3178,44 +3392,71 @@ async function handleSaveHarnessPolicy(payload: { settingsJson: string; hooksJso
       :loaded-skill-preview="harnessFeatures.loadedSkillPreview.value"
       :project-memory="harnessFeatures.projectMemory.value"
       :settings-and-hooks="harnessFeatures.settingsAndHooks.value"
+      :mcp-pool-sessions="harnessFeatures.mcpPoolSessions.value"
+      :bg-processes="harnessFeatures.bgProcesses.value"
+      :bg-process-detail="harnessFeatures.bgProcessDetail.value"
       :loading="harnessFeatures.settingsHooksLoading.value"
       @refresh-all="openHarnessDrawer"
       @inspect-skill="harnessFeatures.inspectRuntimeSkill"
       @select-memory-topic="harnessFeatures.refreshProjectMemory"
       @save-memory="handleSaveHarnessMemory"
       @save-settings-hooks="handleSaveHarnessPolicy"
+      @refresh-mcp-pool="harnessFeatures.refreshMcpPool"
+      @reset-mcp-pool="harnessFeatures.resetMcpPool"
+      @refresh-bg-processes="harnessFeatures.refreshBgProcesses"
+      @inspect-bg-process="harnessFeatures.inspectBgProcess"
+      @kill-bg-process="harnessFeatures.killBgProcess"
     >
-    <aside
-      v-if="rightPanelOpen && activeProject"
-      class="absolute inset-y-0 right-0 z-20 w-full max-w-[380px] lg:static lg:w-[380px] xl:w-[440px] xl:max-w-[440px] shrink-0 border-l border-slate-200/80 bg-white flex flex-col h-full"
+    <CodexWorkbenchPane
+      v-model:visible="codexPaneVisible"
+      v-model:active-tab="codexPaneTab"
+      :repo-dir="activeRepoDir"
+      :session-key="currentSessionKey"
+      :has-project="Boolean(activeProject)"
+      :runtime-skills="harnessFeatures.runtimeSkills.value"
+      :loaded-skill-preview="harnessFeatures.loadedSkillPreview.value"
+      :project-memory="harnessFeatures.projectMemory.value"
+      :settings-and-hooks="harnessFeatures.settingsAndHooks.value"
+      :mcp-pool-sessions="harnessFeatures.mcpPoolSessions.value"
+      :bg-processes="harnessFeatures.bgProcesses.value"
+      :bg-process-detail="harnessFeatures.bgProcessDetail.value"
+      :harness-loading="harnessFeatures.settingsHooksLoading.value"
+      @send-review-comments="(p) => sendMessage(p)"
+      @open-full-git-review="gitDrawerVisible = true"
+      @switch-worktree="handleSwitchCodexWorktree"
+      @refresh-harness="openHarnessDataRefresh"
+      @inspect-skill="harnessFeatures.inspectRuntimeSkill"
+      @select-memory-topic="harnessFeatures.refreshProjectMemory"
+      @save-memory="handleSaveHarnessMemory"
+      @save-settings-hooks="handleSaveHarnessPolicy"
+      @refresh-mcp-pool="harnessFeatures.refreshMcpPool"
+      @reset-mcp-pool="harnessFeatures.resetMcpPool"
+      @refresh-bg-processes="harnessFeatures.refreshBgProcesses"
+      @inspect-bg-process="harnessFeatures.inspectBgProcess"
+      @kill-bg-process="harnessFeatures.killBgProcess"
     >
-      <div class="h-12 shrink-0 px-4 border-b border-slate-200/70 flex items-center justify-between gap-2">
-        <div class="flex items-center gap-1 bg-slate-100 p-0.5 rounded-lg">
-          <button
-            type="button"
-            class="px-2.5 py-1 rounded-md text-xs font-medium transition cursor-pointer"
-            :class="rightTab === 'docs' ? 'bg-white text-slate-900 shadow-2xs font-semibold' : 'text-slate-500 hover:text-slate-800'"
-            @click="rightTab = 'docs'"
-          >
-            项目文档 ({{ activeProject.docs.length }})
-          </button>
-          <button
-            type="button"
-            class="px-2.5 py-1 rounded-md text-xs font-medium transition cursor-pointer"
-            :class="rightTab === 'outline' ? 'bg-white text-slate-900 shadow-2xs font-semibold' : 'text-slate-500 hover:text-slate-800'"
-            @click="rightTab = 'outline'"
-          >
-            学习大纲 ({{ activeProject.learningState?.outline?.length || 0 }})
-          </button>
-        </div>
-        <button
-          type="button"
-          class="w-7 h-7 rounded-lg flex items-center justify-center text-slate-400 hover:text-slate-700 hover:bg-slate-100 cursor-pointer"
-          @click="rightPanelOpen = false"
-        >
-          <el-icon :size="14"><Close /></el-icon>
-        </button>
-      </div>
+      <template #docs>
+        <div v-if="activeProject" class="flex-1 min-h-0 flex flex-col h-full">
+          <div class="px-3 py-2 border-b border-slate-200/70 flex items-center justify-between gap-2">
+            <div class="flex items-center gap-1 bg-slate-100 p-0.5 rounded-lg">
+              <button
+                type="button"
+                class="px-2.5 py-1 rounded-md text-xs font-medium transition cursor-pointer"
+                :class="rightTab === 'docs' ? 'bg-white text-slate-900 shadow-2xs font-semibold' : 'text-slate-500 hover:text-slate-800'"
+                @click="rightTab = 'docs'"
+              >
+                项目文档 ({{ activeProject.docs.length }})
+              </button>
+              <button
+                type="button"
+                class="px-2.5 py-1 rounded-md text-xs font-medium transition cursor-pointer"
+                :class="rightTab === 'outline' ? 'bg-white text-slate-900 shadow-2xs font-semibold' : 'text-slate-500 hover:text-slate-800'"
+                @click="rightTab = 'outline'"
+              >
+                学习大纲 ({{ activeProject.learningState?.outline?.length || 0 }})
+              </button>
+            </div>
+          </div>
 
       <!-- Tab 1: 项目文档 -->
       <div v-if="rightTab === 'docs'" class="flex-1 min-h-0 flex flex-col overflow-hidden">
@@ -3361,7 +3602,9 @@ async function handleSaveHarnessPolicy(payload: { settingsJson: string; hooksJso
           </div>
         </div>
       </div>
-    </aside>
+        </div>
+      </template>
+    </CodexWorkbenchPane>
     </WorkspaceRightCanvas>
 
     <!-- Hermes 记忆 · 技能 · MCP · Agent 控制中心弹窗 -->

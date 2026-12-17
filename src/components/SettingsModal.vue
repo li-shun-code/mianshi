@@ -233,7 +233,7 @@ const navTabs: Array<{ key: SettingsTabKey; label: string; desc: string }> = [
   >
     <template #header>
       <div class="flex items-center gap-2.5">
-        <div class="w-8 h-8 rounded-xl bg-blue-50 text-blue-600 flex items-center justify-center">
+        <div class="w-8 h-8 rounded-xl bg-slate-100 text-[#336699] flex items-center justify-center">
           <el-icon :size="16"><Setting /></el-icon>
         </div>
         <div>
@@ -253,7 +253,7 @@ const navTabs: Array<{ key: SettingsTabKey; label: string; desc: string }> = [
           class="flex-1 md:flex-none text-left px-3 py-2.5 rounded-xl transition cursor-pointer flex items-start gap-2.5"
           :class="
             activeTab === tab.key
-              ? 'bg-blue-50 text-blue-700 font-semibold shadow-2xs'
+              ? 'bg-slate-100 text-slate-900 font-semibold shadow-2xs'
               : 'text-slate-600 hover:bg-slate-50 hover:text-slate-900'
           "
           @click="activeTab = tab.key"
@@ -284,7 +284,7 @@ const navTabs: Array<{ key: SettingsTabKey; label: string; desc: string }> = [
           <div class="rounded-2xl border border-slate-200/80 bg-slate-50/60 p-5 flex items-center justify-between gap-4">
             <div class="space-y-1">
               <div class="flex items-center gap-2">
-                <el-icon :size="18" class="text-blue-600"><Monitor /></el-icon>
+                <el-icon :size="18" class="text-[#336699]"><Monitor /></el-icon>
                 <span class="text-sm font-bold text-slate-900">开启本地 Web 访问服务</span>
                 <el-tag
                   size="small"
@@ -310,7 +310,7 @@ const navTabs: Array<{ key: SettingsTabKey; label: string; desc: string }> = [
 
           <div
             v-if="!inDesktop"
-            class="rounded-xl border border-blue-200 bg-blue-50/60 px-4 py-3 text-xs text-blue-800"
+            class="rounded-xl border border-slate-200 bg-slate-50 px-4 py-3 text-xs text-slate-700"
           >
             当前正通过浏览器访问本地桌面服务，启停与端口修改请在桌面端「设置 → Web 访问」中操作。
           </div>

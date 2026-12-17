@@ -5,18 +5,21 @@ import {
   ArrowDown,
   ArrowRight,
   ChatDotRound,
+  Collection,
   Document,
   Expand,
   Fold,
   Folder,
   FolderOpened,
   Microphone,
+  Moon,
   MoreFilled,
   Plus,
   Reading,
   Search,
   Setting,
   Suitcase,
+  Sunny,
 } from '@element-plus/icons-vue';
 import type { UnlistenFn } from '@tauri-apps/api/event';
 import {
@@ -45,10 +48,17 @@ import {
 } from './utils/assistantStore';
 import {
   deleteChatSession,
+  forkChatSession,
   renameChatSession,
   setActiveChatSession,
+  togglePinChatSession,
   type ChatSessionRecord,
 } from './utils/resumeChatHistory';
+import {
+  applyThemeToDocument,
+  getActiveTheme,
+  toggleLightDarkTheme,
+} from './utils/themeStore';
 import { usePluginStore, type PluginId } from './utils/pluginStore';
 import SettingsModal, { type SettingsTabKey } from './components/SettingsModal.vue';
 import PluginCenterModal from './components/PluginCenterModal.vue';
@@ -107,7 +117,15 @@ const memoryHubInitialTab = ref<'memory' | 'skills' | 'mcp' | 'agents'>('memory'
 const sshModalVisible = ref(false);
 const sshModalInitialTab = ref<'hosts' | 'deploy' | 'exec' | 'files'>('hosts');
 const themeModalVisible = ref(false);
+const isDarkTheme = ref(getActiveTheme().isDark);
 const imModalVisible = ref(false);
+
+function handleToggleLightDark() {
+  const next = toggleLightDarkTheme();
+  applyThemeToDocument(next);
+  isDarkTheme.value = next.isDark;
+  ElMessage.success(next.isDark ? '已切换至 Codex 深色模式' : '已切换至 Codex 浅色模式');
+}
 const petVisible = ref(loadPetConfig().enabled);
 const pendingBrowserRequest = ref<{ nonce: number; url?: string } | null>(null);
 
@@ -447,6 +465,37 @@ async function handleRenameSession(namespace: string, session: ChatSessionRecord
   }
 }
 
+function handleTogglePinSession(namespace: string, session: ChatSessionRecord) {
+  togglePinChatSession(namespace, session.id, DEFAULT_ASSISTANT_GREETING);
+  refreshSidebarData();
+  ElMessage.success(session.pinned ? '已取消置顶' : '已置顶对话');
+}
+
+function handleForkSession(
+  namespace: string,
+  session: ChatSessionRecord,
+  projectId: string | null,
+  uptoMessageIndex?: number,
+) {
+  const { forkedSessionId } = forkChatSession(namespace, session.id, uptoMessageIndex, DEFAULT_ASSISTANT_GREETING);
+  refreshSidebarData();
+  if (forkedSessionId) {
+    if (projectId) {
+      selectProjectSession(projectId, forkedSessionId);
+    } else {
+      selectGeneralSession(forkedSessionId);
+    }
+    ElMessage.success('已分叉创建新线程');
+  }
+}
+
+function handleForkFromWorkspace(messageIndex: number) {
+  const ns = activeProjectId.value ? projectChatNamespace(activeProjectId.value) : GENERAL_CHAT_NAMESPACE;
+  const target = currentScopeSessions.value.find((s) => s.id === activeChatSessionId.value);
+  if (!target) return;
+  handleForkSession(ns, target, activeProjectId.value, messageIndex);
+}
+
 async function handleDeleteSession(namespace: string, session: ChatSessionRecord) {
   try {
     await ElMessageBox.confirm(`确定删除对话「${session.title}」吗？此操作不可撤销。`, '删除对话', {
@@ -760,6 +809,9 @@ function handleStorageSync() {
 }
 
 onMounted(async () => {
+  const initialTheme = getActiveTheme();
+  applyThemeToDocument(initialTheme);
+  isDarkTheme.value = initialTheme.isDark;
   refreshSidebarData();
   window.addEventListener('storage', handleStorageSync);
   window.addEventListener('keydown', handleGlobalKeydown);
@@ -825,7 +877,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="h-dvh w-full flex overflow-hidden bg-[#F7F8FA] text-[#1F2937] select-none relative">
+  <div class="h-dvh w-full flex overflow-hidden bg-[var(--cx-bg,#F7F8FA)] text-[var(--cx-text,#1F2937)] select-none relative">
     <!-- 移动端抽屉遮罩 -->
     <div
       v-if="mobileSidebarOpen"
@@ -839,7 +891,7 @@ onBeforeUnmount(() => {
       id="workspace-sidebar"
       aria-label="项目与对话"
       v-show="!focused || activeView !== 'library' || questionSubTab !== 'practice'"
-      class="shrink-0 bg-[#f8f9fb] border-r border-slate-200/80 flex flex-col h-full transition-[width,transform] duration-200 fixed md:static inset-y-0 left-0 z-40 md:z-auto"
+      class="shrink-0 bg-[var(--cx-sidebar,#f8f9fb)] border-r border-[var(--cx-border,#e2e8f0)] flex flex-col h-full transition-[width,transform] duration-200 fixed md:static inset-y-0 left-0 z-40 md:z-auto"
       :class="[
         sidebarCollapsed ? 'w-[64px]' : 'w-[228px]',
         mobileSidebarOpen ? 'translate-x-0 shadow-xl md:shadow-none' : 'invisible md:visible -translate-x-full md:translate-x-0',
@@ -1007,10 +1059,18 @@ onBeforeUnmount(() => {
                       : 'text-slate-600 hover:bg-slate-200/50 hover:text-[#1F2937]'
                   "
                 >
-                  <button type="button" class="flex-1 min-w-0 truncate text-left py-0.5" :title="sess.title"
+                  <button type="button" class="flex-1 min-w-0 truncate text-left py-0.5 flex items-center gap-1" :title="sess.title"
                     :aria-current="activeView === 'assistant' && activeProjectId === proj.id && activeChatSessionId === sess.id ? 'page' : undefined"
                     @click="selectProjectSession(proj.id, sess.id)"
-                  >{{ sess.title }}</button>
+                  >
+                    <span v-if="sess.pinned" class="shrink-0 text-[10px] px-1 rounded bg-[#336699]/12 text-[#336699] font-semibold">顶</span>
+                    <span class="truncate">{{ sess.title }}</span>
+                  </button>
+                  <span
+                    v-if="sess.executionTarget?.mode === 'worktree'"
+                    class="shrink-0 max-w-[64px] truncate text-[10px] font-mono px-1 py-0.5 rounded bg-[#336699]/10 text-[#336699]"
+                    :title="'Worktree: ' + (sess.executionTarget.branch || sess.executionTarget.worktreePath || '')"
+                  >{{ sess.executionTarget.branch || 'wt' }}</span>
                   <span v-if="threadStatusLabel(projectChatNamespace(proj.id) + ':' + sess.id)" role="status" class="thread-state"
                     :data-state="activeThreadStatus?.state">{{ threadStatusLabel(projectChatNamespace(proj.id) + ':' + sess.id) }}</span>
 
@@ -1025,6 +1085,12 @@ onBeforeUnmount(() => {
                       </button>
                       <template #dropdown>
                         <el-dropdown-menu>
+                          <el-dropdown-item @click="handleTogglePinSession(projectChatNamespace(proj.id), sess)">
+                            {{ sess.pinned ? '取消置顶' : '置顶对话' }}
+                          </el-dropdown-item>
+                          <el-dropdown-item @click="handleForkSession(projectChatNamespace(proj.id), sess, proj.id)">
+                            分叉新线程
+                          </el-dropdown-item>
                           <el-dropdown-item @click="handleRenameSession(projectChatNamespace(proj.id), sess)">
                             重命名
                           </el-dropdown-item>
@@ -1061,10 +1127,18 @@ onBeforeUnmount(() => {
                   : 'text-slate-600 hover:bg-slate-200/50 hover:text-[#1F2937]'
               "
             >
-              <button type="button" class="flex-1 min-w-0 truncate text-left py-0.5" :title="sess.title"
+              <button type="button" class="flex-1 min-w-0 truncate text-left py-0.5 flex items-center gap-1" :title="sess.title"
                 :aria-current="activeView === 'assistant' && activeProjectId === null && activeChatSessionId === sess.id ? 'page' : undefined"
                 @click="selectGeneralSession(sess.id)"
-              >{{ sess.title }}</button>
+              >
+                <span v-if="sess.pinned" class="shrink-0 text-[10px] px-1 rounded bg-[#336699]/12 text-[#336699] font-semibold">顶</span>
+                <span class="truncate">{{ sess.title }}</span>
+              </button>
+              <span
+                v-if="sess.executionTarget?.mode === 'worktree'"
+                class="shrink-0 max-w-[64px] truncate text-[10px] font-mono px-1 py-0.5 rounded bg-[#336699]/10 text-[#336699]"
+                :title="'Worktree: ' + (sess.executionTarget.branch || sess.executionTarget.worktreePath || '')"
+              >{{ sess.executionTarget.branch || 'wt' }}</span>
               <span v-if="threadStatusLabel(GENERAL_CHAT_NAMESPACE + ':' + sess.id)" role="status" class="thread-state"
                 :data-state="activeThreadStatus?.state">{{ threadStatusLabel(GENERAL_CHAT_NAMESPACE + ':' + sess.id) }}</span>
 
@@ -1079,6 +1153,12 @@ onBeforeUnmount(() => {
                   </button>
                   <template #dropdown>
                     <el-dropdown-menu>
+                      <el-dropdown-item @click="handleTogglePinSession(GENERAL_CHAT_NAMESPACE, sess)">
+                        {{ sess.pinned ? '取消置顶' : '置顶对话' }}
+                      </el-dropdown-item>
+                      <el-dropdown-item @click="handleForkSession(GENERAL_CHAT_NAMESPACE, sess, null)">
+                        分叉新线程
+                      </el-dropdown-item>
                       <el-dropdown-item @click="handleRenameSession(GENERAL_CHAT_NAMESPACE, sess)">
                         重命名
                       </el-dropdown-item>
@@ -1097,9 +1177,9 @@ onBeforeUnmount(() => {
       <!-- 折叠态占位撑开 -->
       <div v-else class="flex-1" />
 
-      <div class="p-2 border-t border-slate-200/70 shrink-0 flex gap-1" :class="sidebarCollapsed ? 'flex-col' : 'items-center'">
+      <div class="p-2 border-t border-[var(--cx-border,#e2e8f0)] shrink-0 flex gap-1" :class="sidebarCollapsed ? 'flex-col' : 'items-center'">
         <el-dropdown trigger="click" placement="top-start" class="flex-1 min-w-0" @visible-change="sidebarMenuVisible = $event">
-          <button type="button" aria-label="更多" title="更多" class="w-full flex gap-2.5 items-center h-9 px-2.5 rounded-lg text-slate-600 text-[13px] hover:bg-slate-200/60"
+          <button type="button" aria-label="更多" title="更多" class="w-full flex gap-2 items-center h-9 px-2 rounded-lg text-slate-600 text-[13px] hover:bg-slate-200/60"
             :class="sidebarCollapsed ? 'justify-center' : ''">
             <el-icon :size="15"><MoreFilled /></el-icon>
             <span v-if="!sidebarCollapsed">更多</span>
@@ -1116,7 +1196,30 @@ onBeforeUnmount(() => {
             </el-dropdown-menu>
           </template>
         </el-dropdown>
-        <button type="button" class="h-9 w-10 rounded-lg flex items-center justify-center text-slate-600 hover:bg-slate-200/60"
+        <button
+          type="button"
+          class="h-9 w-9 rounded-lg flex items-center justify-center text-slate-600 hover:bg-slate-200/60 cursor-pointer"
+          :class="activeView === 'knowledge' ? 'bg-[#336699]/12 text-[#336699]' : ''"
+          title="资料库"
+          aria-label="资料库"
+          @click="activeView = 'knowledge'; closeMobileSidebar()"
+        >
+          <el-icon :size="15"><Collection /></el-icon>
+        </button>
+        <button
+          type="button"
+          data-testid="codex-theme-toggle"
+          class="h-9 w-9 rounded-lg flex items-center justify-center text-slate-600 hover:bg-slate-200/60 cursor-pointer"
+          :title="isDarkTheme ? '切换至 Codex 浅色模式' : '切换至 Codex 深色模式'"
+          :aria-label="isDarkTheme ? '切换至浅色模式' : '切换至深色模式'"
+          @click="handleToggleLightDark"
+        >
+          <el-icon :size="15">
+            <Sunny v-if="isDarkTheme" />
+            <Moon v-else />
+          </el-icon>
+        </button>
+        <button type="button" class="h-9 w-9 rounded-lg flex items-center justify-center text-slate-600 hover:bg-slate-200/60 cursor-pointer"
           :title="updateInfo?.hasUpdate ? '设置（有可用更新）' : '设置'" aria-label="设置"
           @click="closeMobileSidebar(); openSettings('model')">
           <el-icon :size="15"><Setting /></el-icon>
@@ -1125,7 +1228,7 @@ onBeforeUnmount(() => {
     </aside>
 
     <!-- 主内容舞台 -->
-    <main class="flex-1 min-w-0 h-full overflow-hidden flex flex-col bg-white select-text">
+    <main class="flex-1 min-w-0 h-full overflow-hidden flex flex-col bg-[var(--cx-surface,#ffffff)] select-text">
       <div v-if="activeView !== 'assistant'" class="shrink-0 border-b border-slate-200/70 px-3 h-11 flex items-center">
         <button type="button" class="flex min-w-0 items-center gap-1.5 min-h-9 rounded-lg px-2 text-sm text-slate-700 hover:bg-slate-100"
           :title="activeConversationTitle" @click="goToConversation">
@@ -1190,6 +1293,7 @@ onBeforeUnmount(() => {
           @switch-project="handleSwitchProjectByCommand"
           @switch-session="handleSwitchSessionByCommand"
           @new-session="handleNewSessionByCommand"
+          @fork-session="handleForkFromWorkspace"
         />
 
         <KeepAlive>

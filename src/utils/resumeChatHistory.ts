@@ -24,6 +24,18 @@ export interface ChatMessageRecord {
 
 export type LockedAssistantMode = 'chat' | 'work' | 'study' | 'code';
 
+export interface SessionForkOrigin {
+  sessionId: string;
+  messageIndex: number;
+  title?: string;
+}
+
+export interface SessionExecutionTarget {
+  mode: 'local' | 'worktree';
+  worktreePath?: string;
+  branch?: string;
+}
+
 export interface ChatSessionRecord {
   id: string;
   title: string;
@@ -36,6 +48,9 @@ export interface ChatSessionRecord {
   draftMode?: Exclude<LockedAssistantMode, 'code'>;
   activePlan?: SessionPlanState;
   tokenUsage?: SessionTokenUsage;
+  pinned?: boolean;
+  forkedFrom?: SessionForkOrigin;
+  executionTarget?: SessionExecutionTarget;
 }
 
 export interface ChatHistoryState {
@@ -104,7 +119,11 @@ function makeFreshSession(greeting: ChatMessageRecord): ChatSessionRecord {
 }
 
 function sortSessionsDesc(sessions: ChatSessionRecord[]): ChatSessionRecord[] {
-  return [...sessions].sort((a, b) => (b.updatedAt || '').localeCompare(a.updatedAt || ''));
+  return [...sessions].sort((a, b) => {
+    const pinDiff = (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0);
+    if (pinDiff !== 0) return pinDiff;
+    return (b.updatedAt || '').localeCompare(a.updatedAt || '');
+  });
 }
 
 export function deriveSessionTitle(messages: ChatMessageRecord[], currentTitle: string): string {
@@ -165,6 +184,29 @@ export function loadChatSessions(
                 : {}),
               ...(s.tokenUsage && typeof s.tokenUsage === 'object' && typeof s.tokenUsage.totalTokens === 'number'
                 ? { tokenUsage: s.tokenUsage }
+                : {}),
+              ...(s.pinned ? { pinned: true } : {}),
+              ...(s.forkedFrom && typeof s.forkedFrom === 'object' && typeof s.forkedFrom.sessionId === 'string'
+                ? {
+                    forkedFrom: {
+                      sessionId: s.forkedFrom.sessionId,
+                      messageIndex: Number(s.forkedFrom.messageIndex) || 0,
+                      ...(typeof s.forkedFrom.title === 'string' ? { title: s.forkedFrom.title } : {}),
+                    },
+                  }
+                : {}),
+              ...(s.executionTarget && (s.executionTarget.mode === 'local' || s.executionTarget.mode === 'worktree')
+                ? {
+                    executionTarget: {
+                      mode: s.executionTarget.mode,
+                      ...(typeof s.executionTarget.worktreePath === 'string' && s.executionTarget.worktreePath
+                        ? { worktreePath: s.executionTarget.worktreePath }
+                        : {}),
+                      ...(typeof s.executionTarget.branch === 'string' && s.executionTarget.branch
+                        ? { branch: s.executionTarget.branch }
+                        : {}),
+                    },
+                  }
                 : {}),
             }));
           if (sanitized.length > 0) {
@@ -368,6 +410,102 @@ export function deleteChatSession(
   const next: ChatHistoryState = {
     activeSessionId: activeId,
     sessions: sorted,
+  };
+  saveChatSessions(namespaceKey, next, storage);
+  return next;
+}
+
+export function togglePinChatSession(
+  namespaceKey: string,
+  sessionId: string,
+  greeting: ChatMessageRecord,
+  storage?: StorageLike,
+): ChatHistoryState {
+  const current = loadChatSessions(namespaceKey, greeting, storage);
+  const updated = current.sessions.map((s) => {
+    if (s.id !== sessionId) return s;
+    const nextPinned = !s.pinned;
+    if (nextPinned) return { ...s, pinned: true };
+    const copy = { ...s };
+    delete copy.pinned;
+    return copy;
+  });
+  const next: ChatHistoryState = {
+    activeSessionId: current.activeSessionId,
+    sessions: sortSessionsDesc(updated),
+  };
+  saveChatSessions(namespaceKey, next, storage);
+  return next;
+}
+
+export function forkChatSession(
+  namespaceKey: string,
+  sessionId: string,
+  upToMessageIndex: number | undefined,
+  greeting: ChatMessageRecord,
+  storage?: StorageLike,
+): { state: ChatHistoryState; forkedSessionId: string | null } {
+  const current = loadChatSessions(namespaceKey, greeting, storage);
+  const source = current.sessions.find((s) => s.id === sessionId);
+  if (!source) return { state: current, forkedSessionId: null };
+
+  const maxIdx = Math.max(0, source.messages.length - 1);
+  const endIdx = typeof upToMessageIndex === 'number' && Number.isFinite(upToMessageIndex)
+    ? Math.max(0, Math.min(maxIdx, Math.floor(upToMessageIndex)))
+    : maxIdx;
+  const clonedMsgs = source.messages.slice(0, endIdx + 1).map(cloneMessage);
+  const ts = nowIso();
+  const forkedId = makeSessionId();
+  const baseTitle = source.title && source.title !== DEFAULT_TITLE ? source.title : DEFAULT_TITLE;
+  const forkedSession: ChatSessionRecord = {
+    id: forkedId,
+    title: `${baseTitle} · 分叉`,
+    createdAt: ts,
+    updatedAt: ts,
+    messages: clonedMsgs.length ? clonedMsgs : [cloneMessage(greeting)],
+    ...(source.lockedMode ? { lockedMode: source.lockedMode } : {}),
+    ...(source.executionTarget ? { executionTarget: { ...source.executionTarget } } : {}),
+    forkedFrom: {
+      sessionId: source.id,
+      messageIndex: endIdx,
+      title: source.title,
+    },
+  };
+  const next: ChatHistoryState = {
+    activeSessionId: forkedId,
+    sessions: sortSessionsDesc([forkedSession, ...current.sessions]),
+  };
+  saveChatSessions(namespaceKey, next, storage);
+  return { state: next, forkedSessionId: forkedId };
+}
+
+export function setSessionExecutionTarget(
+  namespaceKey: string,
+  sessionId: string,
+  target: SessionExecutionTarget | undefined,
+  greeting: ChatMessageRecord,
+  storage?: StorageLike,
+): ChatHistoryState {
+  const current = loadChatSessions(namespaceKey, greeting, storage);
+  const updated = current.sessions.map((s) => {
+    if (s.id !== sessionId) return s;
+    if (!target) {
+      const copy = { ...s };
+      delete copy.executionTarget;
+      return copy;
+    }
+    return {
+      ...s,
+      executionTarget: {
+        mode: target.mode,
+        ...(target.worktreePath ? { worktreePath: target.worktreePath } : {}),
+        ...(target.branch ? { branch: target.branch } : {}),
+      },
+    };
+  });
+  const next: ChatHistoryState = {
+    activeSessionId: current.activeSessionId,
+    sessions: updated,
   };
   saveChatSessions(namespaceKey, next, storage);
   return next;

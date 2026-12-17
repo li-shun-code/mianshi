@@ -390,69 +390,6 @@ fn parse_mcp_tools_from_response(val: &serde_json::Value) -> Vec<McpToolDef> {
         .collect()
 }
 
-async fn run_mcp_stdio_session(
-    command: &str,
-    args: &[String],
-    env_map: &std::collections::HashMap<String, String>,
-    requests: Vec<serde_json::Value>,
-    target_id: i64,
-) -> Result<serde_json::Value, String> {
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    let clean_cmd = command.trim();
-    if clean_cmd.is_empty() {
-        return Err("MCP stdio 启动命令不能为空".to_string());
-    }
-    let mut cmd = build_platform_command(clean_cmd);
-    for a in args {
-        cmd.arg(a);
-    }
-    for (k, v) in env_map {
-        cmd.env(k, v);
-    }
-    cmd.stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("启动 MCP 服务进程 `{clean_cmd}` 失败: {e}"))?;
-    let mut stdin = child.stdin.take().ok_or_else(|| "无法打开 MCP stdin".to_string())?;
-    let stdout = child.stdout.take().ok_or_else(|| "无法打开 MCP stdout".to_string())?;
-
-    let mut payload = String::new();
-    for req in requests {
-        payload.push_str(&req.to_string());
-        payload.push('\n');
-    }
-    let write_task = tokio::spawn(async move {
-        let _ = stdin.write_all(payload.as_bytes()).await;
-        let _ = stdin.flush().await;
-        tokio::time::sleep(std::time::Duration::from_secs(12)).await;
-    });
-
-    let mut reader = BufReader::new(stdout).lines();
-    let res = tokio::time::timeout(std::time::Duration::from_secs(15), async {
-        while let Ok(Some(line)) = reader.next_line().await {
-            let trimmed = line.trim();
-            if !trimmed.starts_with('{') {
-                continue;
-            }
-            if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
-                if val.get("id").and_then(|v| v.as_i64()) == Some(target_id) {
-                    return Ok(val);
-                }
-            }
-        }
-        Err("MCP 进程已退出，未收到目标 JSON-RPC 响应".to_string())
-    })
-    .await
-    .map_err(|_| "MCP 握手或调用超时（15秒）".to_string())?;
-
-    write_task.abort();
-    let _ = child.kill().await;
-    res
-}
-
 #[tauri::command]
 pub async fn probe_mcp_server(
     transport: String,
@@ -462,42 +399,39 @@ pub async fn probe_mcp_server(
     env: Option<std::collections::HashMap<String, String>>,
 ) -> Result<McpProbeResult, String> {
     let started = std::time::Instant::now();
-    let init_req = serde_json::json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "initialize",
-        "params": {
-            "protocolVersion": "2024-11-05",
-            "capabilities": {},
-            "clientInfo": { "name": "DevNote Studio", "version": "1.5.1" }
-        }
-    });
-    let notify_req = serde_json::json!({
-        "jsonrpc": "2.0",
-        "method": "notifications/initialized"
-    });
-    let list_req = serde_json::json!({
-        "jsonrpc": "2.0",
-        "id": 2,
-        "method": "tools/list",
-        "params": {}
-    });
-
     let response = if transport.eq_ignore_ascii_case("stdio") {
         let cmd_str = command.unwrap_or_default();
-        run_mcp_stdio_session(
-            &cmd_str,
-            &args.unwrap_or_default(),
-            &env.unwrap_or_default(),
-            vec![init_req, notify_req, list_req],
-            2,
-        )
-        .await?
+        crate::ai_core::mcp_pool::global_mcp_pool()
+            .request_stdio(
+                None,
+                &cmd_str,
+                &args.unwrap_or_default(),
+                &env.unwrap_or_default(),
+                "tools/list",
+                serde_json::json!({}),
+            )
+            .await?
     } else {
         let endpoint = url.unwrap_or_default().trim().to_string();
         if endpoint.is_empty() {
             return Err("HTTP/SSE MCP 服务地址不能为空".to_string());
         }
+        let init_req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": { "name": "ls-agent", "version": "1.6.0" }
+            }
+        });
+        let list_req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/list",
+            "params": {}
+        });
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(15))
             .build()
@@ -554,44 +488,33 @@ pub async fn call_mcp_tool(
         None => serde_json::json!({}),
     };
 
-    let init_req = serde_json::json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "initialize",
-        "params": {
-            "protocolVersion": "2024-11-05",
-            "capabilities": {},
-            "clientInfo": { "name": "DevNote Studio", "version": "1.5.1" }
-        }
-    });
-    let notify_req = serde_json::json!({
-        "jsonrpc": "2.0",
-        "method": "notifications/initialized"
-    });
-    let call_req = serde_json::json!({
-        "jsonrpc": "2.0",
-        "id": 3,
-        "method": "tools/call",
-        "params": {
-            "name": clean_tool,
-            "arguments": parsed_args
-        }
+    let call_params = serde_json::json!({
+        "name": clean_tool,
+        "arguments": parsed_args
     });
 
     let response = if transport.eq_ignore_ascii_case("stdio") {
-        run_mcp_stdio_session(
-            &command.unwrap_or_default(),
-            &args.unwrap_or_default(),
-            &env.unwrap_or_default(),
-            vec![init_req, notify_req, call_req],
-            3,
-        )
-        .await?
+        crate::ai_core::mcp_pool::global_mcp_pool()
+            .request_stdio(
+                None,
+                &command.unwrap_or_default(),
+                &args.unwrap_or_default(),
+                &env.unwrap_or_default(),
+                "tools/call",
+                call_params,
+            )
+            .await?
     } else {
         let endpoint = url.unwrap_or_default().trim().to_string();
         if endpoint.is_empty() {
             return Err("HTTP/SSE MCP 服务地址不能为空".to_string());
         }
+        let call_req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": call_params
+        });
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(20))
             .build()

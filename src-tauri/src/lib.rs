@@ -152,6 +152,15 @@ pub fn run() {
             commands::write_project_memory,
             commands::read_project_settings_and_hooks,
             commands::save_project_settings_and_hooks,
+            commands::mcp_pool_status,
+            commands::mcp_pool_reset,
+            commands::mcp_list_resources,
+            commands::mcp_read_resource,
+            commands::mcp_list_prompts,
+            commands::mcp_get_prompt,
+            commands::bg_process_list,
+            commands::bg_process_status,
+            commands::bg_process_kill,
         ])
         .run(tauri::generate_context!())
         .expect("error while running ls-agent");

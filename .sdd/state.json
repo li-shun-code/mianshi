@@ -1,13 +1,22 @@
 {
-  "active_feature": "agent-harness-v3",
-  "phase": "SPEC_REVIEW",
+  "active_feature": null,
+  "phase": "DONE",
   "current_task": null,
   "current_tasks": [],
-  "spec_approved": false,
-  "plan_approved": false,
-  "red_verified": false,
-  "green_verified": false,
-  "completed_tasks": [],
+  "spec_approved": true,
+  "plan_approved": true,
+  "red_verified": true,
+  "green_verified": true,
+  "completed_tasks": [
+    "T-001",
+    "T-002",
+    "T-003",
+    "T-004",
+    "T-005",
+    "T-006",
+    "T-007",
+    "T-008"
+  ],
   "queued_features": [
     "daily-weekly-report"
   ],
@@ -16,7 +25,17 @@
       "feature": "agent-harness-v2-refactor",
       "phase": "DONE",
       "completed_at": "2026-12-16T11:20:00Z"
+    },
+    {
+      "feature": "agent-harness-v3",
+      "phase": "DONE",
+      "completed_at": "2026-12-17T00:45:00Z"
+    },
+    {
+      "feature": "codex-workbench-ui",
+      "phase": "DONE",
+      "completed_at": "2026-12-17T02:08:00Z"
     }
   ],
-  "updated_at": "2026-12-16T11:45:00Z"
+  "updated_at": "2026-12-17T02:08:00Z"
 }
