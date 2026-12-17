@@ -5289,7 +5289,7 @@ dependencies = [
 
 [[package]]
 name = "zhimian-ai-desktop"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",
