@@ -2609,6 +2609,9 @@ async fn execute_async_agent_tool_with_edit_proof(
     on_activity: &mut impl FnMut(&str),
     edit_proof: Option<&mut SourceEditProof>,
 ) -> String {
+    if fn_name == "web_search" && opts.is_none() {
+        return "当前为只读上下文，未授权执行外部网络搜索 (web_search)。".to_string();
+    }
     if matches!(fn_name, "browser_fetch" | "memory_write") {
         let kind = if fn_name == "memory_write" { ToolActionKind::FileEdit } else { ToolActionKind::Command };
         let details = args_val.to_string();

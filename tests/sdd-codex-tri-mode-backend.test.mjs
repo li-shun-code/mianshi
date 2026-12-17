@@ -12,7 +12,7 @@ test('T-001 / AC-3: commands.rs enforces allow_workspace_write ONLY in work/code
 
   assert.match(
     commands,
-    /let\s+is_work_mode\s*=\s*matches!\(mode_norm\.as_str\(\),\s*"work"\s*\|\s*"code"\)/,
+    /let\s+is_work_(?:mode|intent)\s*=\s*matches!\(mode_norm\.as_str\(\),\s*"work"\s*\|\s*"code"\)/,
     'commands.rs must normalize both work and legacy code into is_work_mode'
   );
   assert.match(
