@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use tokio::sync::oneshot;
@@ -8,6 +8,7 @@ use tokio::sync::oneshot;
 #[serde(rename_all = "snake_case")]
 pub enum ToolApprovalDecision {
     AllowOnce,
+    AllowSession,
     Deny,
 }
 
@@ -15,6 +16,7 @@ impl ToolApprovalDecision {
     pub fn parse(raw: &str) -> Result<Self, String> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "allow_once" => Ok(Self::AllowOnce),
+            "allow_session" => Ok(Self::AllowSession),
             "deny" => Ok(Self::Deny),
             other => Err(format!("无效的审批决定: {other}")),
         }
@@ -25,6 +27,14 @@ impl ToolApprovalDecision {
 pub enum ToolActionKind {
     Command,
     FileEdit,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandRisk {
+    HardBlocked(&'static str),
+    SafeReadOnlyOrTest,
+    MediumRisk,
+    HighRisk,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -51,9 +61,13 @@ pub enum ApprovalPolicyResult {
 }
 
 type Pending = HashMap<String, (String, oneshot::Sender<ToolApprovalDecision>)>;
+type SessionAllowMap = HashMap<String, HashSet<String>>;
 
 #[derive(Clone, Default)]
-pub struct ToolApprovalState(Arc<Mutex<Pending>>);
+pub struct ToolApprovalState {
+    pending: Arc<Mutex<Pending>>,
+    session_allowlist: Arc<Mutex<SessionAllowMap>>,
+}
 
 /// Dropping a tool future (Stop, timeout, or delivery error) revokes its approval.
 pub struct PendingApproval(Arc<Mutex<Pending>>, String);
@@ -72,12 +86,12 @@ impl ToolApprovalState {
         session: &str,
     ) -> Result<(PendingApproval, oneshot::Receiver<ToolApprovalDecision>), String> {
         let (tx, rx) = oneshot::channel();
-        let mut entries = self.0.lock().map_err(|_| "审批状态异常")?;
+        let mut entries = self.pending.lock().map_err(|_| "审批状态异常")?;
         if session.is_empty() || entries.contains_key(id) {
             return Err("审批请求缺少会话或编号重复".into());
         }
         entries.insert(id.to_owned(), (session.to_owned(), tx));
-        Ok((PendingApproval(self.0.clone(), id.to_owned()), rx))
+        Ok((PendingApproval(self.pending.clone(), id.to_owned()), rx))
     }
 
     pub fn respond(
@@ -86,7 +100,7 @@ impl ToolApprovalState {
         session: &str,
         decision: ToolApprovalDecision,
     ) -> Result<bool, String> {
-        let mut entries = self.0.lock().map_err(|_| "审批状态异常")?;
+        let mut entries = self.pending.lock().map_err(|_| "审批状态异常")?;
         if !entries.get(id).is_some_and(|(s, _)| s == session) {
             return Ok(false);
         }
@@ -94,10 +108,66 @@ impl ToolApprovalState {
             .remove(id)
             .is_some_and(|(_, tx)| tx.send(decision).is_ok()))
     }
+
+    pub fn is_session_allowed(&self, session_scope: &str, allow_key: &str) -> bool {
+        if session_scope.trim().is_empty() || allow_key.trim().is_empty() {
+            return false;
+        }
+        self.session_allowlist
+            .lock()
+            .ok()
+            .is_some_and(|map| {
+                map.get(session_scope)
+                    .is_some_and(|set| set.contains(allow_key))
+            })
+    }
+
+    pub fn grant_session_allow(&self, session_scope: &str, allow_key: &str) {
+        if session_scope.trim().is_empty() || allow_key.trim().is_empty() {
+            return;
+        }
+        if let Ok(mut map) = self.session_allowlist.lock() {
+            map.entry(session_scope.to_owned())
+                .or_default()
+                .insert(allow_key.to_owned());
+        }
+    }
+
+    pub fn clear_session_allows(&self, session_scope: &str) {
+        if let Ok(mut map) = self.session_allowlist.lock() {
+            map.remove(session_scope);
+        }
+    }
+}
+
+/// Builds a normalized session-scoped allowlist key so clicking "Allow in Session"
+/// remembers the same tool/command family without blindly allowing unrelated commands.
+pub fn build_session_allow_key(tool_name: &str, kind: ToolActionKind, target: &str) -> String {
+    let tool = tool_name.trim().to_ascii_lowercase();
+    match kind {
+        ToolActionKind::FileEdit => format!("edit::{tool}"),
+        ToolActionKind::Command => {
+            if tool == "run_workspace_command" || tool == "bg_start" || tool == "hook" {
+                let tokens: Vec<String> = target
+                    .split_whitespace()
+                    .take(2)
+                    .map(|t| t.to_ascii_lowercase())
+                    .collect();
+                let prefix = if tokens.is_empty() {
+                    "*".to_string()
+                } else {
+                    tokens.join(" ")
+                };
+                format!("cmd::{tool}::{prefix}")
+            } else {
+                format!("cmd::{tool}")
+            }
+        }
+    }
 }
 
 /// Hardline destructive / catastrophic command patterns that are NEVER allowed,
-/// even under `bypass` permission mode.
+/// even under `bypass` permission mode or `permissions.allow`.
 pub fn is_hardline_blocked_command(command: &str) -> Option<&'static str> {
     let lower = command.trim().to_ascii_lowercase();
     let normalized = lower.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -144,6 +214,131 @@ pub fn is_hardline_blocked_command(command: &str) -> Option<&'static str> {
     None
 }
 
+fn has_shell_chaining_or_redirection(cmd: &str) -> bool {
+    cmd.contains(';')
+        || cmd.contains('|')
+        || cmd.contains("&&")
+        || cmd.contains("||")
+        || cmd.contains('>')
+        || cmd.contains('<')
+        || cmd.contains('`')
+        || cmd.contains("$(")
+}
+
+/// Hermes-style command risk classifier used by Smart (`accept_edits`) and Ask (`ask`) modes.
+pub fn classify_command_risk(command: &str) -> CommandRisk {
+    if let Some(reason) = is_hardline_blocked_command(command) {
+        return CommandRisk::HardBlocked(reason);
+    }
+    let normalized = command
+        .trim()
+        .to_ascii_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if normalized.is_empty() {
+        return CommandRisk::MediumRisk;
+    }
+
+    let high_risk_markers = [
+        "rm ",
+        "del ",
+        "rmdir ",
+        "erase ",
+        "git push",
+        "git reset",
+        "git clean",
+        "git checkout --",
+        "chmod ",
+        "chown ",
+        "kill ",
+        "killall ",
+        "taskkill ",
+        "drop table",
+        "drop database",
+        "truncate table",
+        "npm publish",
+        "cargo publish",
+        "docker rm",
+        "docker system prune",
+        "kubectl delete",
+        "reg delete",
+    ];
+    if high_risk_markers
+        .iter()
+        .any(|m| normalized == m.trim() || normalized.starts_with(m) || normalized.contains(&format!(" {m}")))
+    {
+        return CommandRisk::HighRisk;
+    }
+
+    if !has_shell_chaining_or_redirection(&normalized) {
+        let safe_prefixes = [
+            "git status",
+            "git diff",
+            "git log",
+            "git branch",
+            "git show",
+            "git rev-parse",
+            "git remote -v",
+            "ls",
+            "dir",
+            "pwd",
+            "cat ",
+            "head ",
+            "tail ",
+            "find ",
+            "rg ",
+            "grep ",
+            "tree",
+            "which ",
+            "where ",
+            "whoami",
+            "echo ",
+            "node -v",
+            "node --version",
+            "node --test",
+            "npm -v",
+            "npm test",
+            "npm run test",
+            "npm run build",
+            "npm run lint",
+            "npm run check",
+            "npm run typecheck",
+            "npx tsc",
+            "npx vue-tsc",
+            "pnpm test",
+            "pnpm build",
+            "pnpm lint",
+            "yarn test",
+            "yarn build",
+            "cargo check",
+            "cargo test",
+            "cargo clippy",
+            "cargo build",
+            "cargo --version",
+            "rustc --version",
+            "mvn test",
+            "mvn -o test",
+            "mvn compile",
+            "mvn -v",
+            "pytest",
+            "go test",
+            "go vet",
+            "python --version",
+            "python3 --version",
+            "java -version",
+        ];
+        if safe_prefixes.iter().any(|p| {
+            let trimmed = p.trim();
+            normalized == trimmed || normalized.starts_with(&format!("{trimmed} "))
+        }) {
+            return CommandRisk::SafeReadOnlyOrTest;
+        }
+    }
+
+    CommandRisk::MediumRisk
+}
+
 /// Sensitive files that must never be read, patched, or written by AI tools.
 pub fn is_sensitive_file(path: &Path) -> bool {
     let lower_name = path
@@ -184,13 +379,19 @@ pub fn evaluate_tool_policy(
     )
 }
 
-/// A repository can narrow permissions, never grant command execution.
+/// Layered Hermes-Agent policy precedence:
+///   1. Unconditional hardline blocklist (never bypassable)
+///   2. Explicit `permissions.deny` rules (never bypassable)
+///   3. `plan` read-only mode (blocks all writes/commands)
+///   4. Explicit `permissions.allow` rules
+///   5. Session-scoped allowlist (`AllowSession` granted in current session)
+///   6. Active permission mode (`bypass` > `accept_edits` / Smart > `ask` / Manual)
 pub fn evaluate_tool_policy_with_rules(
     permission_mode: &str,
     kind: ToolActionKind,
     tool_name: &str,
     target: &str,
-    _session_allowed: bool,
+    session_allowed: bool,
     rules: Option<&crate::ai_core::settings_policy::LayeredPermissionRules>,
 ) -> ApprovalPolicyResult {
     if kind == ToolActionKind::Command {
@@ -199,6 +400,7 @@ pub fn evaluate_tool_policy_with_rules(
         }
     }
 
+    let mut explicitly_allowed = false;
     if let Some(layered) = rules {
         match crate::ai_core::settings_policy::evaluate_glob_permission(layered, tool_name, target)
         {
@@ -207,28 +409,64 @@ pub fn evaluate_tool_policy_with_rules(
                     "被项目分层权限规则 (permissions.deny) 拦截: {tool_name}({target})"
                 ));
             }
-            _ => {}
+            Some(true) => {
+                explicitly_allowed = true;
+            }
+            None => {}
         }
     }
+
     let perm = permission_mode.trim().to_ascii_lowercase();
     if perm == "plan" {
         return ApprovalPolicyResult::HardBlock("只读规划不允许修改或执行命令".into());
     }
-    if kind == ToolActionKind::Command {
-        return ApprovalPolicyResult::RequireApproval {
-            risk_level: "high",
-            reason: "命令、外部工具与网络访问均需逐次确认".into(),
-        };
+
+    if explicitly_allowed {
+        return ApprovalPolicyResult::AutoApprove;
     }
-    if matches!(perm.as_str(), "accept_edits" | "bypass")
-        && matches!(tool_name, "patch_file" | "write_file")
-    {
-        ApprovalPolicyResult::AutoApprove
-    } else {
-        ApprovalPolicyResult::RequireApproval {
-            risk_level: "medium",
-            reason: "请确认本次写入".into(),
-        }
+
+    if session_allowed {
+        return ApprovalPolicyResult::AutoApprove;
+    }
+
+    match perm.as_str() {
+        "bypass" => ApprovalPolicyResult::AutoApprove,
+        "accept_edits" => match kind {
+            ToolActionKind::FileEdit => ApprovalPolicyResult::AutoApprove,
+            ToolActionKind::Command => match classify_command_risk(target) {
+                CommandRisk::HardBlocked(reason) => ApprovalPolicyResult::HardBlock(reason.into()),
+                CommandRisk::SafeReadOnlyOrTest => ApprovalPolicyResult::AutoApprove,
+                CommandRisk::HighRisk => ApprovalPolicyResult::RequireApproval {
+                    risk_level: "high",
+                    reason: "高风险命令需要确认后执行".into(),
+                },
+                CommandRisk::MediumRisk => ApprovalPolicyResult::RequireApproval {
+                    risk_level: "medium",
+                    reason: "非常规只读/测试命令，请确认执行".into(),
+                },
+            },
+        },
+        _ => match kind {
+            ToolActionKind::FileEdit => ApprovalPolicyResult::RequireApproval {
+                risk_level: "medium",
+                reason: "请确认本次写入".into(),
+            },
+            ToolActionKind::Command => match classify_command_risk(target) {
+                CommandRisk::HardBlocked(reason) => ApprovalPolicyResult::HardBlock(reason.into()),
+                CommandRisk::SafeReadOnlyOrTest => ApprovalPolicyResult::RequireApproval {
+                    risk_level: "low",
+                    reason: "逐项审批模式：请确认执行只读/测试命令".into(),
+                },
+                CommandRisk::MediumRisk => ApprovalPolicyResult::RequireApproval {
+                    risk_level: "medium",
+                    reason: "逐项审批模式：请确认执行命令".into(),
+                },
+                CommandRisk::HighRisk => ApprovalPolicyResult::RequireApproval {
+                    risk_level: "high",
+                    reason: "高风险命令需要逐次确认".into(),
+                },
+            },
+        },
     }
 }
 
@@ -255,6 +493,7 @@ pub fn sanitized_child_env() -> Vec<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ai_core::settings_policy::LayeredPermissionRules;
 
     #[test]
     fn hardline_blocklist_blocks_catastrophic_commands_even_in_bypass() {
@@ -268,39 +507,114 @@ mod tests {
     }
 
     #[test]
-    fn command_execution_is_never_auto_granted_even_by_previous_session() {
-        for mode in ["ask", "accept_edits", "bypass"] {
-            for command in ["git status", "git pull", "npm test", "git push origin main"] {
-                assert!(matches!(
-                    evaluate_tool_policy(mode, ToolActionKind::Command, command, true),
-                    ApprovalPolicyResult::RequireApproval { .. }
-                ));
-            }
+    fn bypass_mode_auto_approves_non_hardline_commands_and_respects_deny_rules() {
+        for command in ["git status", "git pull", "npm test", "git push origin main"] {
+            assert_eq!(
+                evaluate_tool_policy("bypass", ToolActionKind::Command, command, false),
+                ApprovalPolicyResult::AutoApprove,
+                "bypass mode should auto-approve non-hardline command: {command}"
+            );
         }
-        assert_eq!(
-            evaluate_tool_policy(
-                "accept_edits",
-                ToolActionKind::FileEdit,
-                "src/main.rs",
-                false
-            ),
-            ApprovalPolicyResult::AutoApprove
-        );
+        let rules = LayeredPermissionRules {
+            deny: vec!["Bash(git push*)".to_string()],
+            ..Default::default()
+        };
         assert!(matches!(
-            evaluate_tool_policy("ask", ToolActionKind::FileEdit, "src/main.rs", true),
-            ApprovalPolicyResult::RequireApproval { .. }
+            evaluate_tool_policy_with_rules(
+                "bypass",
+                ToolActionKind::Command,
+                "run_workspace_command",
+                "git push origin main",
+                false,
+                Some(&rules)
+            ),
+            ApprovalPolicyResult::HardBlock(_)
         ));
     }
 
+    #[test]
+    fn accept_edits_smart_mode_auto_approves_safe_commands_and_guards_risky_ones() {
+        assert_eq!(
+            evaluate_tool_policy("accept_edits", ToolActionKind::FileEdit, "src/main.rs", false),
+            ApprovalPolicyResult::AutoApprove
+        );
+        assert_eq!(
+            evaluate_tool_policy("accept_edits", ToolActionKind::Command, "git status", false),
+            ApprovalPolicyResult::AutoApprove
+        );
+        assert_eq!(
+            evaluate_tool_policy("accept_edits", ToolActionKind::Command, "npm test", false),
+            ApprovalPolicyResult::AutoApprove
+        );
+        assert_eq!(
+            evaluate_tool_policy("accept_edits", ToolActionKind::Command, "cargo check --tests", false),
+            ApprovalPolicyResult::AutoApprove
+        );
+        // Chained command injection must NOT be classified as safe
+        assert!(matches!(
+            evaluate_tool_policy("accept_edits", ToolActionKind::Command, "git status && rm -rf dist", false),
+            ApprovalPolicyResult::RequireApproval { risk_level: "high", .. }
+        ));
+        // High-risk command requires approval in accept_edits
+        assert!(matches!(
+            evaluate_tool_policy("accept_edits", ToolActionKind::Command, "git push origin main", false),
+            ApprovalPolicyResult::RequireApproval { risk_level: "high", .. }
+        ));
+    }
+
+    #[test]
+    fn ask_mode_requires_approval_until_session_allowed_or_allow_rule_matches() {
+        assert!(matches!(
+            evaluate_tool_policy("ask", ToolActionKind::FileEdit, "src/main.rs", false),
+            ApprovalPolicyResult::RequireApproval { .. }
+        ));
+        assert!(matches!(
+            evaluate_tool_policy("ask", ToolActionKind::Command, "npm test", false),
+            ApprovalPolicyResult::RequireApproval { risk_level: "low", .. }
+        ));
+        assert_eq!(
+            evaluate_tool_policy("ask", ToolActionKind::Command, "npm test", true),
+            ApprovalPolicyResult::AutoApprove
+        );
+        let rules = LayeredPermissionRules {
+            allow: vec!["Bash(npm test*)".to_string()],
+            ..Default::default()
+        };
+        assert_eq!(
+            evaluate_tool_policy_with_rules(
+                "ask",
+                ToolActionKind::Command,
+                "run_workspace_command",
+                "npm test -- --watch",
+                false,
+                Some(&rules)
+            ),
+            ApprovalPolicyResult::AutoApprove
+        );
+    }
+
+    #[test]
+    fn session_allowlist_is_scoped_per_session() {
+        let state = ToolApprovalState::default();
+        let key = build_session_allow_key("run_workspace_command", ToolActionKind::Command, "npm test -- --watch");
+        assert_eq!(key, "cmd::run_workspace_command::npm test");
+        assert!(!state.is_session_allowed("session-A", &key));
+        state.grant_session_allow("session-A", &key);
+        assert!(state.is_session_allowed("session-A", &key));
+        assert!(!state.is_session_allowed("session-B", &key));
+        state.clear_session_allows("session-A");
+        assert!(!state.is_session_allowed("session-A", &key));
+    }
+
     #[tokio::test]
-    async fn decisions_are_once_only_bound_to_origin_and_revoked_on_drop() {
+    async fn decisions_are_bound_to_origin_and_revoked_on_drop() {
         let state = ToolApprovalState::default();
         let (_guard, rx) = state.register_request("1", "A").unwrap();
         assert!(!state
             .respond("1", "B", ToolApprovalDecision::AllowOnce)
             .unwrap());
-        assert!(state.respond("1", "A", ToolApprovalDecision::Deny).unwrap());
-        assert_eq!(rx.await.unwrap(), ToolApprovalDecision::Deny);
+        assert!(state.respond("1", "A", ToolApprovalDecision::AllowSession).unwrap());
+        assert_eq!(rx.await.unwrap(), ToolApprovalDecision::AllowSession);
         assert!(!state
             .respond("1", "A", ToolApprovalDecision::AllowOnce)
             .unwrap());

@@ -46,6 +46,8 @@ pub struct ProjectSddState {
 }
 
 const RULE_CANDIDATES: &[(&str, bool)] = &[
+    (".hermes.md", true),
+    ("HERMES.md", true),
     ("AGENTS.md", true),
     ("CLAUDE.md", true),
     (".sdd/constitution.md", true),

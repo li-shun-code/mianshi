@@ -16,7 +16,7 @@
           {{ approval.toolName }}
         </span>
       </div>
-      <span class="text-[11px] text-slate-400 shrink-0">仅限本次操作</span>
+      <span class="text-[11px] text-slate-400 shrink-0">审批授权</span>
     </div>
 
     <p class="mt-2 text-sm font-medium text-slate-800 dark:text-slate-100 leading-snug">
@@ -45,6 +45,16 @@
         @click="$emit('decide', 'allow_once')"
       >
         允许一次
+      </button>
+
+      <button
+        type="button"
+        class="inline-flex items-center gap-1.5 rounded-lg border border-[#336699]/40 bg-[#336699]/10 px-3 py-1.5 text-xs font-medium text-[#336699] hover:bg-[#336699]/15 disabled:opacity-50 transition-colors cursor-pointer"
+        :disabled="submitting"
+        data-testid="tool-approval-allow-session"
+        @click="$emit('decide', 'allow_session')"
+      >
+        本会话允许
       </button>
 
       <button

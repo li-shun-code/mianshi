@@ -1263,15 +1263,20 @@ pub(crate) async fn project_chat_workspace_inner(
         .filter(|s| !s.is_empty())
         .unwrap_or("work")
         .to_ascii_lowercase();
-    // Non-interactive third-party CLI adapters cannot forward per-action approvals.
-    // Do not give them write tools under the name of "Ask".
-    let is_work_mode = matches!(mode_norm.as_str(), "work" | "code") && provider.provider_type == "openai_api";
     let perm_norm = permission_mode
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("ask")
         .to_ascii_lowercase();
+    // Built-in openai_api supports real-time per-action approvals across all modes.
+    // Non-interactive CLI adapters (claude_code / codex) cannot forward per-action prompts
+    // in `ask` mode, so they only receive write/exec permissions when the user explicitly
+    // grants `accept_edits` (Smart) or `bypass` (Full Auto).
+    let is_work_intent = matches!(mode_norm.as_str(), "work" | "code");
+    let cli_write_allowed = matches!(provider.provider_type.as_str(), "claude_code" | "codex")
+        && matches!(perm_norm.as_str(), "accept_edits" | "bypass");
+    let is_work_mode = is_work_intent && (provider.provider_type == "openai_api" || cli_write_allowed);
     let (code_dirs, task_repo) = route_chat_roots(
         project_paths, agent_target, desktop_main, is_work_mode, &perm_norm, session_id.as_deref(),
     ).await?;
@@ -1474,6 +1479,10 @@ pub(crate) async fn project_chat_workspace_inner(
     let is_local_native_test_turn = scoped_turn || workspace_test_runner.is_some();
     let app_usage = app.clone();
     let sid_usage = session_key.clone();
+    let session_scope = session_key
+        .rsplit_once(":run:")
+        .map_or(session_key.as_str(), |(s, _)| s)
+        .to_string();
     let opts = ai_engine::StreamOptions {
         temperature: 0.35,
         read_only_tools: !workspace_dirs.is_empty(),
@@ -1487,6 +1496,8 @@ pub(crate) async fn project_chat_workspace_inner(
         writable_dirs: code_dirs,
         explicit_temperature: None,
         approval_requester,
+        approval_state: Some(approval_state),
+        approval_session_scope: Some(session_scope.clone()),
         workspace_test_runner,
         post_edit_hook: post_edit_hook.filter(|_| task_repo.is_none())
             .map(|s| s.trim().to_string())
@@ -1502,7 +1513,7 @@ pub(crate) async fn project_chat_workspace_inner(
                 },
             );
         })),
-        prompt_cache_key: (!scoped_turn).then(|| format!("project-chat:{}", session_key.rsplit_once(":run:").map_or(session_key.as_str(), |(s,_)| s))),
+        prompt_cache_key: (!scoped_turn).then(|| format!("project-chat:{session_scope}")),
         volatile_turn_context: None,
         mcp_servers_json: None,
         task_repo,

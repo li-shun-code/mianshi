@@ -570,10 +570,10 @@ async function handleLaunchTeam(payload: { task: string; stages: MultiEngineStag
 
 // ---- 三模式（聊天 / 工作 / 学习）与权限状态 ----
 const activeMode = ref<AssistantMode>(getDefaultAssistantMode(Boolean(props.projectId)));
-const permissionMode = ref<PermissionMode>(loadPermissionMode() === 'plan' ? 'plan' : 'ask');
+const permissionMode = ref<PermissionMode>(loadPermissionMode());
 const taskTarget = ref<AgentTarget | null>(null);
 const visiblePermissions = computed(() => PERMISSION_MODES.filter(p =>
-  p.id !== 'bypass' && (!taskTarget.value || p.id === 'ask' || p.id === 'plan'),
+  !taskTarget.value || p.id === 'ask' || p.id === 'plan',
 ));
 
 const activeModeMeta = computed(
@@ -625,7 +625,7 @@ function selectPermission(mode: PermissionMode) {
     return;
   }
   permissionMode.value = mode;
-  savePermissionMode(mode === 'plan' ? 'plan' : 'ask');
+  savePermissionMode(mode);
   const meta = PERMISSION_MODES.find((p) => p.id === mode);
   if (meta) {
     ElMessage.success(`权限模式已切换为「${meta.shortLabel}」`);
@@ -836,7 +836,7 @@ watch(currentSessionKey, (session, previous) => {
   sessionDrafts.set(previous, inputText.value);
   inputText.value = sessionDrafts.get(session) || '';
   extraProjectDirs.value = [];
-  permissionMode.value = loadPermissionMode() === 'plan' ? 'plan' : 'ask';
+  permissionMode.value = loadPermissionMode();
   gitDrawerVisible.value = false;
   rewindDialogVisible.value = false;
   if (sending.value && previous === activeStreamSessionKey.value) void stopStreaming();
@@ -1472,16 +1472,15 @@ async function bindLocalProjectDir() {
   try {
     const dir = await tauriApi.pickDirectory();
     if (!dir || !stillHere() || sending.value) return;
-    permissionMode.value = 'ask';
-    if (!isModeLocked.value) selectMode('work');
+    const modeHint = activeMode.value === 'study' ? '（学习模式只读访问）' : activeMode.value === 'chat' ? '（只读检索）' : '';
     if (activeProject.value) {
       updateProject(activeProject.value.id, { projectDir: dir });
       refreshProjectData();
       emit('projects-updated');
-      ElMessage.success(`已绑定本地源码目录：${dir}`);
+      ElMessage.success(`已绑定本地源码目录${modeHint}：${dir}`);
     } else if (!extraProjectDirs.value.includes(dir)) {
       extraProjectDirs.value.push(dir);
-      ElMessage.success(`已挂载目录，工作模式下修改会先询问：${dir}`);
+      ElMessage.success(`已挂载本地目录${modeHint}：${dir}`);
     }
   } catch (err) {
     ElMessage.error(`选择目录失败：${String(err)}`);
@@ -2741,14 +2740,29 @@ async function handleSaveHarnessPolicy(payload: { settingsJson: string; hooksJso
             class="study-companion-bar mb-5 rounded-2xl border border-slate-200/90 bg-white px-4 py-3 space-y-2.5"
           >
             <div class="flex flex-wrap items-center justify-between gap-2">
-              <div class="flex items-center gap-2 text-xs text-slate-700 font-medium">
-                <span class="inline-block w-2 h-2 rounded-full bg-[#336699]" />
+              <div class="flex flex-wrap items-center gap-2 text-xs text-slate-700 font-medium min-w-0">
+                <span class="inline-block w-2 h-2 rounded-full bg-[#336699] shrink-0" />
                 <span>学习模式 · 源码只读伴学</span>
+                <span
+                  v-if="activeRepoDir"
+                  class="inline-flex items-center gap-1 max-w-[240px] truncate rounded-md bg-slate-100 px-2 py-0.5 text-[11px] font-mono font-normal text-slate-600"
+                  :title="activeRepoDir"
+                >
+                  {{ activeRepoDir }}
+                </span>
                 <span v-if="studyProgressStats.total > 0" class="text-[11px] text-slate-500 font-normal">
                   · 已掌握 {{ studyProgressStats.mastered }}/{{ studyProgressStats.total }} 节（{{ studyProgressStats.percent }}%）
                 </span>
               </div>
               <div class="flex flex-wrap items-center gap-1.5">
+                <button
+                  v-if="isTauriRuntime()"
+                  type="button"
+                  class="px-2.5 py-1 rounded-lg border border-slate-200 bg-slate-50/70 hover:border-[#336699]/50 hover:text-[#336699] text-[11px] text-slate-700 transition cursor-pointer"
+                  @click="bindLocalProjectDir"
+                >
+                  {{ activeRepoDir ? '切换项目目录' : '挂载项目目录' }}
+                </button>
                 <button
                   type="button"
                   class="px-2.5 py-1 rounded-lg border border-slate-200 bg-slate-50/70 hover:border-[#336699]/50 hover:text-[#336699] text-[11px] text-slate-700 transition cursor-pointer"
@@ -2808,8 +2822,8 @@ async function handleSaveHarnessPolicy(payload: { settingsJson: string; hooksJso
             <p v-if="!activeProvider" class="mt-2 text-sm text-slate-500">
               尚未配置 AI 模型。<button type="button" class="text-[#336699] underline underline-offset-4" @click="emit('open-settings')">去配置模型</button>
             </p>
-            <p v-else-if="activeMode === 'work' && !activeRepoDir && isTauriRuntime()" class="mt-2 text-sm text-slate-500">
-              <button type="button" class="text-[#336699] underline underline-offset-4" @click="bindLocalProjectDir">打开本地项目</button>后，可以检查文件、运行测试。
+            <p v-else-if="(activeMode === 'work' || activeMode === 'study') && !activeRepoDir && isTauriRuntime()" class="mt-2 text-sm text-slate-500">
+              <button type="button" class="text-[#336699] underline underline-offset-4" @click="bindLocalProjectDir">打开本地项目</button>{{ activeMode === 'study' ? '后，即可只读查阅源码、梳理架构并交互伴学。' : '后，可以检查文件、运行测试。' }}
             </p>
           </div>
 
@@ -3156,7 +3170,7 @@ async function handleSaveHarnessPolicy(payload: { settingsJson: string; hooksJso
           </div>
 
           <TaskRepoPicker
-            v-if="isTauriRuntime() && activeProject?.projectDir && (taskTarget || (activeMode === 'work' && activeProvider?.providerType === 'openai_api'))"
+            v-if="isTauriRuntime() && activeProject?.projectDir && taskTarget"
             :key="JSON.stringify([currentSessionKey, activeRepoDir])"
             :project="activeProject.projectDir"
             :selected="taskTarget"
@@ -3257,7 +3271,7 @@ async function handleSaveHarnessPolicy(payload: { settingsJson: string; hooksJso
                     <button v-if="activeModelCapability.supportsVision" type="button" class="workspace-menu-item" @click="closeComposerTools(); triggerImagePicker()">
                       <el-icon><Picture /></el-icon>添加图片
                     </button>
-                    <button v-if="isTauriRuntime() && activeMode === 'work'" type="button" class="workspace-menu-item" @click="closeComposerTools(); bindLocalProjectDir()">
+                    <button v-if="isTauriRuntime()" type="button" class="workspace-menu-item" @click="closeComposerTools(); bindLocalProjectDir()">
                       <el-icon><FolderOpened /></el-icon>选择项目目录
                     </button>
                     <label v-if="activeModelCapability.supportsThinking" class="workspace-menu-item justify-between">
@@ -3301,8 +3315,8 @@ async function handleSaveHarnessPolicy(payload: { settingsJson: string; hooksJso
                   </template>
                 </el-dropdown>
 
-                <!-- 线程级 Local / Worktree 执行环境切换器（Codex 风格） -->
-                <el-dropdown v-if="activeMode === 'work' && activeRepoDir" trigger="click" @visible-change="(v: boolean) => v && refreshWorktreeChoices()">
+                <!-- 线程级 Worktree 执行环境切换器（仅在已启用或存在额外 Worktree 时按需显示） -->
+                <el-dropdown v-if="activeMode === 'work' && activeRepoDir && (currentSession?.executionTarget?.mode === 'worktree' || worktreeChoices.some((w) => !w.isMain))" trigger="click" @visible-change="(v: boolean) => v && refreshWorktreeChoices()">
                   <button
                     type="button"
                     data-testid="composer-execution-target"
@@ -3376,8 +3390,8 @@ async function handleSaveHarnessPolicy(payload: { settingsJson: string; hooksJso
             </div>
           </div>
 
-          <div v-if="tokenMeter.shouldWarnCompact || (activeMode === 'work' && activeProvider && activeProvider.providerType !== 'openai_api')" class="px-1 pt-2 text-[11px] text-slate-600 flex flex-wrap gap-3">
-            <span v-if="activeMode === 'work' && activeProvider && activeProvider.providerType !== 'openai_api'">此外部引擎未获得工作区写权限。</span>
+          <div v-if="tokenMeter.shouldWarnCompact || (activeMode === 'work' && activeProvider && activeProvider.providerType !== 'openai_api' && permissionMode === 'ask')" class="px-1 pt-2 text-[11px] text-slate-600 flex flex-wrap gap-3">
+            <span v-if="activeMode === 'work' && activeProvider && activeProvider.providerType !== 'openai_api' && permissionMode === 'ask'">外部 CLI 引擎在「逐项审批」下保持只读，切换为「智能放行」或「完全自主」即可开放编辑。</span>
             <button v-if="tokenMeter.shouldWarnCompact" type="button" class="text-amber-800 hover:underline" @click="compactCurrentSession">上下文已用 {{ tokenMeter.percent }}%，压缩上下文</button>
           </div>
         </div>

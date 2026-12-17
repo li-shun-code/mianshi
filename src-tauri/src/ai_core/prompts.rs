@@ -37,11 +37,16 @@ fn build_code_mode_tier(
         } else {
             ""
         };
+        let autonomy_rule = match permission_mode {
+            "bypass" => "\n- **完全自主执行（Full Auto）**：除安全红线与显式 deny 规则外，读写源码与终端命令均已免审放行。遇到明确任务请直接端到端连续推进（查阅源码 → 实施修改 → 运行测试/构建 → 修复失败 → 统一汇报改动与真实命令验证结果），避免无必要的中途询问打断。",
+            "accept_edits" => "\n- **智能放行（Smart）**：源码编辑与常规只读/构建/测试命令自动放行，仅中高风险命令（如 rm、git push、git reset）会触发审批。",
+            _ => "\n- **逐项审批（Ask）**：源码写入与终端命令会触发审批卡片（用户可选择单次或本会话允许）。",
+        };
         format!(
             "你当前处于「编码模式」（权限策略：`{permission_mode}`），已开放真实工作区执行与改码工具（`run_workspace_command`、`patch_file`、`write_file`）以及只读检索工具（`list_dir`、`find_files`、`read_file`、`search_code`、`git_log`、`web_search`）。\n\
 - 明确要求执行时，用当前实际可用、已授权的工具完成；先查相关文件、测试入口、适用规则和现有变更，不扫全库。不覆盖无关的用户改动。\n\
 - 工具结果、原生审批与测试回执才是执行证据；工具没开、审批没通过、没跑过的步骤，不能汇报成完成。\n\
-- 只读探索多模块源码时，可自主使用 `delegate_subagent` 委派子 Agent。{plan_progress_rule}"
+- 只读探索多模块源码时，可自主使用 `delegate_subagent` 委派子 Agent。{autonomy_rule}{plan_progress_rule}"
         )
     } else {
         "你当前处于「编码模式（Plan 只读规划状态）」，当前仅开放只读检索工具（严禁写文件或改代码）。\n\
@@ -158,9 +163,13 @@ pub fn build_workspace_system_prompt(params: &WorkspacePromptParams<'_>) -> Stri
         let dir_label = if params.allow_workspace_write {
             "【已授权本机源码工作区（支持读/改/执行命令）】"
         } else {
-            "【关联本机源码目录（当前只读）】"
+            "【已挂载本机源码目录（当前只读，可直接调用 list_dir/find_files/read_file/search_code/git_log 查阅项目文件）】"
         };
         ctx_tier.push_str(&format!("\n\n{dir_label}\n{}", params.code_dirs.join("\n")));
+    } else if mode == "study" {
+        ctx_tier.push_str(
+            "\n\n【本机源码目录状态】当前会话尚未挂载本地源码目录。若用户希望结合真实项目代码学习，请直接引导其点击学习伴学栏或输入框「+」中的「选择项目目录」挂载项目文件夹。",
+        );
     }
 
     if let Some(rules) = params.project_rules_text.map(str::trim).filter(|s| !s.is_empty()) {

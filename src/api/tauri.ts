@@ -351,7 +351,7 @@ export interface ProjectCheckResult {
   truncated: boolean;
 }
 
-export type ToolApprovalDecision = 'allow_once' | 'deny';
+export type ToolApprovalDecision = 'allow_once' | 'allow_session' | 'deny';
 
 export interface ToolApprovalRequestPayload {
   sessionId: string;

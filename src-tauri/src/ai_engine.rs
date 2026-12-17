@@ -1,6 +1,6 @@
 use crate::ai_core::approval::{
-    evaluate_tool_policy_with_rules, ApprovalPolicyResult,
-    ToolActionKind, ToolApprovalDecision, ToolApprovalRequest,
+    build_session_allow_key, evaluate_tool_policy_with_rules, ApprovalPolicyResult,
+    ToolActionKind, ToolApprovalDecision, ToolApprovalRequest, ToolApprovalState,
 };
 use crate::ai_core::hooks::{load_project_hooks, run_lifecycle_hooks, MAX_VERIFY_REPAIR_ROUNDS};
 use crate::ai_core::task_core::{AgentTestPhase, SourceEditProof};
@@ -1072,6 +1072,8 @@ pub struct StreamOptions {
     pub writable_dirs: Vec<String>,
     pub explicit_temperature: Option<f32>,
     pub approval_requester: Option<ToolApprovalCallback>,
+    pub approval_state: Option<ToolApprovalState>,
+    pub approval_session_scope: Option<String>,
     pub(crate) workspace_test_runner: Option<WorkspaceTestCallback>,
     pub(crate) task_repo: Option<crate::commands::project_targets::TaskRepo>,
     pub post_edit_hook: Option<String>,
@@ -2433,12 +2435,18 @@ pub(crate) async fn maybe_authorize_write_tool(
         .first()
         .or_else(|| opts.workspace_dirs.first())
         .map(|p| load_layered_settings(Some(Path::new(p))));
+    let allow_key = build_session_allow_key(tool_name, kind, target);
+    let session_allowed = opts
+        .approval_state
+        .as_ref()
+        .zip(opts.approval_session_scope.as_deref())
+        .is_some_and(|(state, scope)| state.is_session_allowed(scope, &allow_key));
     match evaluate_tool_policy_with_rules(
         perm,
         kind,
         tool_name,
         target,
-        false,
+        session_allowed,
         layered_rules.as_ref(),
     ) {
         ApprovalPolicyResult::AutoApprove => Ok(()),
@@ -2465,6 +2473,15 @@ pub(crate) async fn maybe_authorize_write_tool(
             on_activity(&format!("approval: 等待用户确认 {summary}"));
             match requester(req).await {
                 Ok(ToolApprovalDecision::AllowOnce) => Ok(()),
+                Ok(ToolApprovalDecision::AllowSession) => {
+                    if let (Some(state), Some(scope)) = (
+                        opts.approval_state.as_ref(),
+                        opts.approval_session_scope.as_deref(),
+                    ) {
+                        state.grant_session_allow(scope, &allow_key);
+                    }
+                    Ok(())
+                }
                 Ok(ToolApprovalDecision::Deny) => Err("用户已拒绝执行该工具操作，请勿重复尝试相同操作，直接向用户说明情况。".to_string()),
                 Err(e) => Err(format!("工具审批失败：{e}")),
             }
@@ -2592,7 +2609,7 @@ async fn execute_async_agent_tool_with_edit_proof(
     on_activity: &mut impl FnMut(&str),
     edit_proof: Option<&mut SourceEditProof>,
 ) -> String {
-    if matches!(fn_name, "web_search" | "browser_fetch" | "memory_write") {
+    if matches!(fn_name, "browser_fetch" | "memory_write") {
         let kind = if fn_name == "memory_write" { ToolActionKind::FileEdit } else { ToolActionKind::Command };
         let details = args_val.to_string();
         if let Err(e) = maybe_authorize_write_tool(opts, fn_name, kind, &details,
@@ -3342,6 +3359,8 @@ async fn run_openai_subagent_task(
     parent_allow_write: bool,
     parent_permission_mode: Option<String>,
     parent_approval_requester: Option<ToolApprovalCallback>,
+    parent_approval_state: Option<ToolApprovalState>,
+    parent_approval_session_scope: Option<String>,
     mut cancel_rx: Option<tokio::sync::watch::Receiver<bool>>,
 ) -> Result<String, String> {
     if writable && !worktree {
@@ -3370,6 +3389,8 @@ async fn run_openai_subagent_task(
                 allow_workspace_write: true,
                 permission_mode: parent_permission_mode,
                 approval_requester: parent_approval_requester,
+                approval_state: parent_approval_state,
+                approval_session_scope: parent_approval_session_scope,
                 ..Default::default()
             };
             (
@@ -4043,6 +4064,8 @@ where
                 let temperature = opts.temperature;
                 let parent_permission_mode = opts.permission_mode.clone();
                 let parent_approval_requester = opts.approval_requester.clone();
+                let parent_approval_state = opts.approval_state.clone();
+                let parent_approval_session_scope = opts.approval_session_scope.clone();
                 async move {
                     let _permit = sem.acquire().await.map_err(|e| format!("并发信号量异常: {e}"))?;
                     let res = run_openai_subagent_task(
@@ -4061,6 +4084,8 @@ where
                         allow_write_tools,
                         parent_permission_mode,
                         parent_approval_requester,
+                        parent_approval_state,
+                        parent_approval_session_scope,
                         cancel_rx,
                     )
                     .await;
@@ -4269,7 +4294,12 @@ where
             if opts.allow_workspace_write && !valid_dirs.is_empty() {
                 if !has_cli_flag(&extra, "--sandbox") {
                     args.push("--sandbox".to_string());
-                    args.push("workspace-write".to_string());
+                    let sandbox = if opts.permission_mode.as_deref() == Some("bypass") {
+                        "danger-full-access"
+                    } else {
+                        "workspace-write"
+                    };
+                    args.push(sandbox.to_string());
                 }
                 if !has_cli_flag(&extra, "-C") && !has_cli_flag(&extra, "--cd") {
                     args.push("-C".to_string());
