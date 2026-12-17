@@ -1,20 +1,11 @@
 {
-  "active_feature": "runtime-and-cli-hardening",
-  "phase": "DONE",
+  "active_feature": "hermes-acp-embedded-react-cutover",
+  "phase": "RELEASE_READY_V2_0_0",
   "spec_approved": true,
   "plan_approved": true,
+  "red_verified": true,
+  "green_verified": true,
+  "current_task": null,
   "current_tasks": [],
-  "completed_tasks": [
-    "T-001",
-    "T-002",
-    "T-003",
-    "T-004",
-    "T-005",
-    "T-006",
-    "T-007",
-    "T-008",
-    "T-009",
-    "T-010",
-    "T-011"
-  ]
+  "updated_at": "2026-12-17T16:48:00+08:00"
 }

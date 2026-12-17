@@ -1,0 +1,61 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  :root {
+    --background: 220 20% 98%; /* #F7F8FA */
+    --foreground: 215 28% 17%;
+    --card: 0 0% 100%; /* #FFFFFF */
+    --card-foreground: 215 28% 17%;
+    --primary: 210 50% 40%; /* #336699 steel-blue */
+    --primary-foreground: 0 0% 100%;
+    --secondary: 214 24% 93%;
+    --secondary-foreground: 215 25% 22%;
+    --muted: 214 20% 94%;
+    --muted-foreground: 215 16% 45%;
+    --accent: 210 35% 92%;
+    --accent-foreground: 210 50% 30%;
+    --destructive: 0 72% 50%;
+    --destructive-foreground: 0 0% 100%;
+    --border: 214 20% 88%;
+    --input: 214 20% 86%;
+    --ring: 210 50% 40%;
+    --radius: 0.5rem;
+  }
+
+  .dark {
+    --background: 218 23% 11%;
+    --foreground: 210 20% 92%;
+    --card: 218 22% 14%;
+    --card-foreground: 210 20% 92%;
+    --primary: 207 58% 54%;
+    --primary-foreground: 218 23% 10%;
+    --secondary: 217 19% 20%;
+    --secondary-foreground: 210 20% 90%;
+    --muted: 217 19% 18%;
+    --muted-foreground: 215 15% 62%;
+    --accent: 212 30% 22%;
+    --accent-foreground: 210 25% 94%;
+    --destructive: 0 68% 56%;
+    --destructive-foreground: 0 0% 100%;
+    --border: 217 18% 23%;
+    --input: 217 18% 25%;
+    --ring: 207 58% 54%;
+  }
+}
+
+@layer base {
+  * {
+    @apply border-border;
+  }
+  body {
+    @apply bg-background text-foreground;
+    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif;
+  }
+}
+
+.mermaid-svg-container svg {
+  max-width: 100%;
+  height: auto;
+}

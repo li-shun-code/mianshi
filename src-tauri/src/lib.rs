@@ -3,6 +3,8 @@ mod ai_engine;
 mod commands;
 mod crypto;
 mod db;
+mod hermes_bridge;
+mod process_util;
 mod project_scanner;
 mod rag;
 mod updater;
@@ -10,11 +12,12 @@ mod web_server;
 
 use ai_core::approval::ToolApprovalState;
 use ai_core::task_core::{init_task_store, TaskRuntime};
-use commands::{ActiveStreamsState, CryptoState};
+use commands::{ActiveStreamsState, CryptoState, HermesRuntimeState};
 use crypto::CryptoService;
 use db::{DbPathState, DbState};
-use std::sync::Mutex;
-use tauri::Manager;
+use hermes_bridge::manager::HermesAcpManager;
+use std::sync::{Arc, Mutex};
+use tauri::{Emitter, Manager};
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -32,7 +35,17 @@ pub fn run() {
             let conn = db::init_db(&data_dir)
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
 
+            let hermes_mgr = Arc::new(HermesAcpManager::new());
+            let mut hermes_rx = hermes_mgr.subscribe();
+            let emit_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                while let Ok(envelope) = hermes_rx.recv().await {
+                    let _ = emit_handle.emit("hermes://event", &envelope);
+                }
+            });
+
             init_task_store(&conn).map_err(std::io::Error::other)?;
+            app.manage(HermesRuntimeState(hermes_mgr));
             app.manage(TaskRuntime::default());
             app.manage(CryptoState(crypto));
             app.manage(ActiveStreamsState::default());
@@ -44,6 +57,16 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            commands::hermes_runtime_status,
+            commands::hermes_session_create,
+            commands::hermes_session_send,
+            commands::hermes_session_cancel,
+            commands::hermes_session_list,
+            commands::hermes_session_close,
+            commands::hermes_permission_respond,
+            commands::hermes_config_get,
+            commands::hermes_config_save,
+            commands::hermes_extensions_list,
             commands::cancel_ai_stream,
             commands::run_project_check,
             commands::project_test_targets,

@@ -1,7 +1,7 @@
 [package]
 name = "zhimian-ai-desktop"
-version = "1.8.0"
-description = "ls-agent 本地 AI 编码与学习工作台，支持兼容模型 API 与本地 CLI"
+version = "2.0.0"
+description = "ls-agent 本地 AI 编码与学习工作台，离线内嵌 Hermes Agent (ACP) 与 React 19 工作台"
 authors = ["Zhimian AI"]
 edition = "2021"
 

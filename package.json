@@ -1,41 +1,50 @@
 {
   "name": "ls-agent",
   "private": true,
-  "version": "1.8.0",
+  "version": "2.0.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "vue-tsc --noEmit && vite build",
+    "build": "tsc --noEmit && vite build",
+    "test": "vitest run",
     "preview": "vite preview",
     "tauri": "tauri",
+    "bundle:hermes:win": "powershell -ExecutionPolicy Bypass -File scripts/bundle-hermes-runtime.ps1",
+    "bundle:hermes:unix": "bash scripts/bundle-hermes-runtime.sh",
     "build:mac": "tauri build --bundles dmg,app",
     "build:mac:universal": "tauri build --target universal-apple-darwin --bundles dmg,app",
     "build:win": "tauri build --bundles nsis,msi"
   },
   "dependencies": {
-    "@element-plus/icons-vue": "^2.3.1",
     "@tailwindcss/typography": "^0.5.20",
     "@tauri-apps/api": "^2.2.0",
     "@tauri-apps/plugin-dialog": "^2.2.0",
     "@tauri-apps/plugin-fs": "^2.2.0",
+    "class-variance-authority": "^0.7.1",
+    "clsx": "^2.1.1",
     "dompurify": "^3.5.1",
-    "echarts": "^6.1.0",
-    "element-plus": "^2.9.5",
     "highlight.js": "^11.13.0",
+    "lucide-react": "^0.475.0",
     "marked": "^15.0.6",
-    "markmap-lib": "^0.18.13",
-    "markmap-view": "^0.18.13",
     "mermaid": "^12.4.1",
-    "vue": "^3.5.13"
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "tailwind-merge": "^2.6.0",
+    "zustand": "^5.0.3"
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2.2.7",
-    "@vitejs/plugin-vue": "^5.2.1",
+    "@testing-library/react": "^16.2.0",
+    "@types/node": "^22.13.0",
+    "@types/react": "^19.0.10",
+    "@types/react-dom": "^19.0.4",
+    "@vitejs/plugin-react": "^4.3.4",
     "autoprefixer": "^10.4.20",
+    "jsdom": "^26.0.0",
     "postcss": "^8.5.1",
     "tailwindcss": "^3.4.17",
     "typescript": "^5.7.3",
     "vite": "^6.0.11",
-    "vue-tsc": "^2.2.0"
+    "vitest": "^3.0.7"
   }
 }
